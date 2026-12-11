@@ -387,7 +387,7 @@ try {
           1,
         );
       } else {
-        await page.getByText(/Plan: sealed/).waitFor();
+        await page.getByText(/Plan: complete/).waitFor();
         assert.equal(
           trace.packets.some((packet) => packet.path === "/api/python-run"),
           false,
@@ -485,7 +485,7 @@ try {
       }
       const partial = page
         .getByRole("status")
-        .filter({ hasText: "Original run: partially published" });
+        .filter({ hasText: "Original run: partly completed" });
       await partial.waitFor();
       assert.equal(
         await partial.evaluate(
@@ -495,10 +495,7 @@ try {
         true,
       );
       await liveStatus.dispose();
-      assert.match(
-        await partial.innerText(),
-        /1 receipt-confirmed committed units · 2 remaining units without a confirmed receipt/,
-      );
+      assert.match(await partial.innerText(), /1 of 3 steps completed/);
       assert.equal(
         await isFocused(
           moveFocus
@@ -527,41 +524,36 @@ try {
       assert.equal(trace.admissions, 2);
       assert.equal(trace.packets.length, 2);
       assert.equal(trace.receiptReads.length, 0);
-      await page
-        .locator("summary")
-        .filter({ hasText: "Workflow checkpoint evidence" })
-        .press("Enter");
-      await page
-        .getByRole("listitem")
-        .filter({ hasText: "Committed with receipt" })
-        .waitFor();
+      const steps = page.getByRole("region", {
+        name: "Step results",
+        exact: true,
+      });
+      await steps.getByText("Completed", { exact: true }).waitFor();
       assert.equal(
-        await page
-          .getByText("Checkpoint recorded without a confirmed receipt", {
-            exact: true,
-          })
+        await steps
+          .getByText("Result not confirmed", { exact: true })
           .isVisible(),
         true,
       );
       assert.equal(
-        await page
-          .getByText("No checkpoint recorded", { exact: true })
+        await steps
+          .getByText("No recorded result", { exact: true })
           .isVisible(),
         true,
       );
       const inspect = page.getByRole("button", {
-        name: "Inspect receipt for step 1",
+        name: "View outcome for step 1",
         exact: true,
       });
       assert.equal(
         await page
-          .getByRole("button", { name: /Inspect receipt for step/ })
+          .getByRole("button", { name: /View outcome for step/ })
           .count(),
         1,
       );
       await inspect.press("Enter");
       const receipt = page.getByRole("region", {
-        name: "Step 1 receipt",
+        name: "Step 1 outcome",
         exact: true,
       });
       await receipt
@@ -569,7 +561,7 @@ try {
         .waitFor();
       assert.equal(
         await receipt
-          .getByRole("heading", { name: "Step 1 receipt", exact: true })
+          .getByRole("heading", { name: "Step 1 outcome", exact: true })
           .evaluate((node) => node === document.activeElement),
         true,
       );
@@ -597,7 +589,7 @@ try {
           exact: true,
         })
         .click();
-      await page.getByText(/Original Plan: sealed/).waitFor();
+      await page.getByText(/Original Plan: complete/).waitFor();
       assert.deepEqual(trace.reads, [originalRead(original)]);
       assert.equal(trace.admissions, 1);
       assert.equal(trace.packets.length, 1);
@@ -617,7 +609,7 @@ try {
           exact: true,
         })
         .click();
-      await page.getByText(/Run: published/).waitFor();
+      await page.getByText(/Run: completed/).waitFor();
       assert.deepEqual(trace.reads, [originalRead(original)]);
       assert.equal(trace.admissions, 2); // Read original Build, then explicit Resume admits its first Run.
       assert.equal(trace.packets.length, 2);

@@ -337,15 +337,10 @@ async function checkScope(browser, base, width, settleAt) {
       );
     }
     async function begin(app) {
-      await main
-        .locator(".analyze-page .page-heading")
+      await page
+        .locator(".topbar .breadcrumbs")
         .getByText(app.summary.name, { exact: true })
         .waitFor();
-      await main
-        .getByRole("button", { name: "Open view", exact: true })
-        .click();
-      const read = main.getByRole("button", { name: "Read grid", exact: true });
-      await read.focus();
       await Promise.all([
         page.waitForRequest((request) => {
           const packet = request.postDataJSON();
@@ -354,7 +349,7 @@ async function checkScope(browser, base, width, settleAt) {
             packet.program?.function === readFunction
           );
         }),
-        page.keyboard.press("Enter"),
+        main.getByRole("button", { name: "Open view", exact: true }).click(),
       ]);
       await status.getByText("Reading grid…", { exact: true }).waitFor();
       if (app === first)
@@ -373,7 +368,7 @@ async function checkScope(browser, base, width, settleAt) {
         .waitFor();
       assert.equal(new URL(page.url()).hash, hash("unavailable"));
       assert.equal(
-        await main.getByRole("heading", { name: "Grid" }).count(),
+        await main.getByRole("heading", { name: "Data views" }).count(),
         0,
       );
       await page.evaluate(() => window.observeScope());
@@ -398,7 +393,7 @@ async function checkScope(browser, base, width, settleAt) {
     if (!throughUnavailable) await page.evaluate(() => window.observeScope());
 
     const configure = main.getByRole("button", {
-      name: "Configure layout",
+      name: "Edit layout",
       exact: true,
     });
     const release = async (app) => {
@@ -409,24 +404,27 @@ async function checkScope(browser, base, width, settleAt) {
     if (firstStatus === 400) {
       await release(second);
       await loaded.waitFor();
-      assert.equal(await loaded.innerText(), "Own input at each member");
+      assert.equal(
+        await loaded.innerText(),
+        "Loaded: Own input at each member",
+      );
     }
     await configure.focus();
     if (settleAt !== "unavailable") await settleObsoleteResponse();
-    assert.equal(await focusText(), "Configure layout");
+    assert.equal(await focusText(), "Edit layout");
     if (firstStatus === 200) {
       assert.equal(await loaded.count(), 0);
       await status.getByText("Reading grid…", { exact: true }).waitFor();
       await release(second);
     }
     await loaded.waitFor();
-    assert.equal(await loaded.innerText(), "Own input at each member");
+    assert.equal(await loaded.innerText(), "Loaded: Own input at each member");
     const cellText = await main
       .locator('[data-grid-row="0"][data-grid-column="0"]')
       .innerText();
     assert.equal(cellText.replaceAll(",", "").trim(), "21438.00000000");
     await main.getByText("SecondMargin", { exact: true }).first().waitFor();
-    assert.equal(await focusText(), "Configure layout");
+    assert.equal(await focusText(), "Edit layout");
     assert.deepEqual(await page.evaluate(() => window.scopeProbe), {
       aborted: true,
       parsedStatus: firstStatus,
@@ -454,7 +452,9 @@ async function checkScope(browser, base, width, settleAt) {
     if (settleAt === "second-loaded") {
       const withdrawTarget = width === 651;
       await configure.press("Enter");
-      await main.getByText("Save current view", { exact: true }).press("Enter");
+      await main
+        .getByText("Name and save view", { exact: true })
+        .press("Enter");
       await main
         .getByLabel("Display name", { exact: true })
         .fill("Draft operating plan");

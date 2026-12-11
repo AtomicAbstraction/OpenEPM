@@ -324,3 +324,22 @@ describe("canonical selection contract", () => {
     ).toEqual(["DE", "CH"]);
   });
 });
+
+it("makes saved-list input values readable while distinguishing empty, null, boolean and exact text", () => {
+  expect(
+    selectorSummary({
+      kind: "member_list",
+      listId: "Review",
+      parameters: {
+        Active: false,
+        Count: 0,
+        Empty: "",
+        None: null,
+        Literal: "Empty text",
+        Rate: "0.1234567890123456789",
+      },
+    }),
+  ).toBe(
+    "Review · Active: False · Count: 0 · Empty: Empty text · None: No value (null) · Literal: “Empty text” · Rate: “0.1234567890123456789”",
+  );
+});

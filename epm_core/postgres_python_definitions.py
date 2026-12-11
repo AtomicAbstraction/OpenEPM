@@ -15,6 +15,29 @@ KINDS = {
 }
 RETIRED_SOURCE_DEFINITIONS = frozenset(('metadata.member_list.save',))
 
+# Project only binding declarations; samples and the executable plan stay private.
+# All source-summary readers use the same sealed-artifact shape (alias a).
+SOURCE_DECLARATION_COLUMNS = """
+        a.canonical_plan#>>'{units,0,operations,0,function}' AS definition_function,
+        COALESCE(a.canonical_plan#>>'{units,0,operations,0,arguments,ruleId}',
+          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,listId}',
+          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,definitionId}') AS definition_id,
+        COALESCE((SELECT jsonb_agg(parameter.value - 'sample' ORDER BY parameter.ordinal)
+          FROM jsonb_array_elements(COALESCE(
+            a.canonical_plan#>'{units,0,operations,0,arguments,definition,parameters}',
+            '[]'::jsonb)) WITH ORDINALITY AS parameter(value,ordinal)),
+          '[]'::jsonb) AS definition_parameters
+"""
+
+
+def source_declaration(row):
+    function = row['definition_function']
+    if function not in KINDS:
+        return {}
+    return {'definition': {'kind': KINDS[function],
+        'definitionId': row['definition_id'],
+        'parameters': row['definition_parameters']}}
+
 def definition_specification(function):
     """Fixed internal validators remain authoritative after JSON authoring retires."""
     if function == 'application.rule.save':

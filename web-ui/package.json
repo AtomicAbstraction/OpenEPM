@@ -14,7 +14,8 @@
   "dependencies": {
     "monaco-editor": "0.57.0",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@testing-library/jest-dom": "6.9.1",
@@ -30,6 +31,6 @@
     "vitest": "5.0.5"
   },
   "overrides": {
-    "dompurify": "3.4.17"
+    "dompurify": "3.5.0"
   }
 }

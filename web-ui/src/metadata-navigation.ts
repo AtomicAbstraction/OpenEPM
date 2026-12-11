@@ -1,5 +1,6 @@
 export type MetadataSection =
   | "dimensions"
+  | "access"
   | "members"
   | "relationships"
   | "tree"
@@ -24,10 +25,11 @@ export type MetadataNavigationDimension = {
 };
 
 export const metadataSectionLabels: Record<MetadataSection, string> = {
+  access: "Model access",
   dimensions: "Dimensions",
   members: "Members",
-  relationships: "Relationships",
-  tree: "Tree",
+  relationships: "Hierarchy table",
+  tree: "Hierarchy tree",
   attributes: "Attributes",
   "security-tags": "Security tags",
   settings: "Properties & access",

@@ -117,6 +117,10 @@ it("reads and explains an exact authorized receipt without raw payload data", as
   );
   expect(screen.getByText("facts.source.publish")).toBeInTheDocument();
   expect(screen.getByText("501")).toBeInTheDocument();
+  const recordedAt = rendered.container.querySelector("time")!;
+  expect(recordedAt).toHaveAttribute("datetime", "2026-11-06T12:00:00Z");
+  expect(recordedAt).toHaveAttribute("title", "2026-11-06T12:00:00Z");
+  expect(recordedAt.textContent).toContain("2026");
   expect(screen.queryByText("analyst-1")).not.toBeInTheDocument();
   expect(screen.queryByText(OPERATION)).not.toBeInTheDocument();
   expect(screen.queryByText("a".repeat(64))).not.toBeInTheDocument();
@@ -237,6 +241,49 @@ it("focuses a replacement receipt and returns to the control that opened it", as
   rerender(view());
   expect(second).toHaveFocus();
 });
+
+it.each(["waiting", "moved focus", "scrolled"])(
+  "reveals a loaded outcome only while the user is %s at its opening position",
+  async (action) => {
+    let respond!: (value: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      ),
+    );
+    render(
+      <>
+        <button>Another task</button>
+        <ReceiptInspector
+          scope={ws}
+          catalog={catalog}
+          operationId={OPERATION}
+          close={() => undefined}
+        />
+      </>,
+    );
+    const panel = screen.getByRole("region", { name: "Activity outcome" });
+    const reveal = vi.fn();
+    panel.scrollIntoView = reveal;
+    if (action === "moved focus")
+      screen.getByRole("button", { name: "Another task" }).focus();
+    if (action === "scrolled") vi.stubGlobal("scrollY", window.scrollY + 100);
+    await act(async () => respond(Response.json({ result: receipt() })));
+    expect(
+      screen.getByRole("heading", { name: "Outcome summary" }),
+    ).toBeInTheDocument();
+    expect(reveal).toHaveBeenCalledTimes(action === "waiting" ? 1 : 0);
+    expect(
+      action === "moved focus"
+        ? screen.getByRole("button", { name: "Another task" })
+        : screen.getByRole("heading", { name: "Activity outcome" }),
+    ).toHaveFocus();
+  },
+);
 
 it("waits for the catalogue and withdraws a loaded outcome if capability is removed", async () => {
   const fetch = vi.fn(async () => Response.json({ result: receipt() }));
@@ -408,7 +455,7 @@ it("explains an outcome containing only undisplayed technical fields", async () 
       close={vi.fn()}
     />,
   );
-  await screen.findByText("No additional safe outcome fields were recorded.");
+  await screen.findByText("No additional outcome details were recorded.");
   expect(screen.queryByText("b".repeat(32))).not.toBeInTheDocument();
 });
 

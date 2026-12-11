@@ -1,6 +1,8 @@
 """Public W09 adapter for direct and durable resolved cube reads."""
 from __future__ import annotations
 
+from openepm._hierarchy_identity import hierarchy_identifier_schema
+
 from psycopg.rows import dict_row
 
 from .cube_aggregate_lifecycle import (
@@ -9,7 +11,7 @@ from .cube_aggregate_lifecycle import (
 from .cube_aggregate_public_contract import (
     CURSOR, DIGEST, ID, REVISION, bounded, mapping, technical_certificate_schema)
 from .cube_view_contract import (
-    FORMAT as VIEW_FORMAT, data_source_schema, structural_schema as cube_view_schema)
+    FORMAT as VIEW_FORMAT, SAVED_VIEW_ID_PATTERN, data_source_schema, structural_schema as cube_view_schema)
 from .metadata_read_contract import obj, read_contract, read_example
 from .persistence_contract import ApplicationScope
 from .postgres_access import VerifiedIdentity
@@ -25,7 +27,7 @@ from .resolved_cube_read_contract import (
 from .selection_contract import (
     FORMAT as SELECTION_FORMAT, MAX_DIMENSIONS, SELECTION_METADATA_STALE, selection_identifier_schema,
     structural_schema_definitions)
-from .cube_view_read_contract import FORMAT as VIEW_READ_FORMAT
+from .cube_view_read_contract import FORMAT as VIEW_READ_FORMAT, SAVED_VIEW_READ_FORMAT
 
 
 REQUEST = "facts.cube.resolved.request"
@@ -45,7 +47,7 @@ SNAPSHOT = obj(dict.fromkeys(("metadataRevision", "dataRevision", "policyRevisio
 def _resolved_query_schema(delivery):
     identifier = selection_identifier_schema()
     max_rows = MAX_PAGE_SIZE if delivery == "direct" else MAX_GROUPS
-    hierarchy = obj({"dimensionId": identifier, "hierarchyId": identifier,
+    hierarchy = obj({"dimensionId": identifier, "hierarchyId": hierarchy_identifier_schema(),
         "hierarchyStateToken": DIGEST,
         "membershipSemantics": {"enum": ["unique_member", "placement"]}})
     effective = obj({"semantics": {"const": "effective"}, "bindingId": identifier,
@@ -105,6 +107,14 @@ def _definition_status_schema():
     return {"anyOf": [obj(status, ["resultDefinitionValid", "resultDefinitionReason"]), {"type": "null"}]}
 
 
+def _presentation_result_schema():
+    return obj({"pageSize": bounded(MAX_PAGE_SIZE), "suppression": SUPPRESSION,
+        "rowCount": bounded(MAX_PAGE_SIZE, minimum=0),
+        "memberOrder": mapping({"type": "array", "maxItems": MAX_PAGE_SIZE,
+            "uniqueItems": True, "items": selection_identifier_schema()},
+            minProperties=1, maxProperties=MAX_DIMENSIONS)})
+
+
 def _direct_result_schema():
     definition = selection_identifier_schema()
     stage_evidence = {
@@ -124,11 +134,14 @@ def _direct_result_schema():
         "sourceRows": bounded(1_000_000, minimum=0), "persisted": {"const": False},
         "rows": {"type": "array", "maxItems": MAX_PAGE_SIZE, "items": _resolved_row_schema()},
         "stages": {"type": "array", "items": {"oneOf": stages}},
-        "presentation": obj({"pageSize": bounded(MAX_PAGE_SIZE), "suppression": SUPPRESSION,
-                             "rowCount": bounded(MAX_PAGE_SIZE, minimum=0)})})
+        "presentation": _presentation_result_schema()})
 
 
-def _view_result_schema():
+def _saved_view_identifier_schema():
+    return {'type': 'string', 'pattern': '^' + SAVED_VIEW_ID_PATTERN.pattern.removesuffix(r'\Z') + r'(?![\s\S])'}
+
+
+def _view_result_schema(*, saved_reference=False):
     layers = {layer: {"type": "array", "minItems": 1, "items": _presence_value({
         "unit": {"type": ["string", "null"]}, "origin": {"const": origin},
         "currentness": {"const": "current"}, "resultStateToken": token})}
@@ -144,12 +157,14 @@ def _view_result_schema():
         "inputRevisionStatus": obj({"matchesAtRead": {"const": True}, "expected": revisions,
             "observed": revisions, "observedCommitRevision": REVISION,
             "revisionMatchesAtRead": BOOLEAN})})
-    fields = {"format": {"const": VIEW_READ_FORMAT},
+    fields = {"format": {"const": SAVED_VIEW_READ_FORMAT if saved_reference else VIEW_READ_FORMAT},
         "viewDigest": DIGEST, "requestDigest": DIGEST, "dataSource": data_source_schema(),
         "readPolicy": obj({"semantics": {"enum": ["stored", "own"]}}),
         "snapshot": SNAPSHOT, "resolutionDigest": DIGEST, "complete": {"const": True},
-        "presentation": obj({"pageSize": bounded(MAX_PAGE_SIZE), "suppression": SUPPRESSION,
-                             "rowCount": bounded(MAX_PAGE_SIZE, minimum=0)}), "calculation": calculation}
+        "presentation": _presentation_result_schema(), "calculation": calculation}
+    if saved_reference:
+        fields['savedView'] = obj({'gridId': _saved_view_identifier_schema(),
+                                  'stateToken': DIGEST, 'canonicalDigest': DIGEST})
     branches = []
     for kind, included in (("raw", ("raw",)), ("calculated", ("calculated",)),
                            ("combined", ("raw", "calculated"))):
@@ -192,6 +207,12 @@ VIEW_EXAMPLE_BINDING = ("Replace the complete example view with the unchanged de
                         "by an authorized grid.definition.read. Choose a current read policy separately.")
 
 
+def _saved_view_example():
+    return {'format': SAVED_VIEW_READ_FORMAT, 'gridId': 'example-view',
+            'expectedStateToken': 'a' * 64, 'readPolicy': {'semantics': 'stored'},
+            'limits': {'maxRows': 500, 'maxSourceRows': 100000, 'timeoutMs': 30000}}
+
+
 def _direct_program_contract():
     view = obj({"format": {"const": VIEW_READ_FORMAT}, "view": cube_view_schema(),
         # The native owner provides actionable domain errors for unsupported
@@ -200,22 +221,31 @@ def _direct_program_contract():
             "description": "Use stored for any layer or own for raw. The native owner checks this policy."}}),
         "limits": obj({"maxRows": bounded(MAX_PAGE_SIZE), "maxSourceRows": bounded(100_000),
                        "timeoutMs": bounded(30_000, minimum=100)})})
+    saved_view = obj({'format': {'const': SAVED_VIEW_READ_FORMAT},
+        'gridId': _saved_view_identifier_schema(), 'expectedStateToken': DIGEST,
+        'readPolicy': view['properties']['readPolicy'], 'limits': view['properties']['limits']})
     arguments = {"type": "object", "required": ["format"],
         "if": {"properties": {"format": {"const": VIEW_READ_FORMAT}}},
-        "then": view, "else": _resolved_query_schema("direct")}
+        "then": view, "else": {
+            'if': {'properties': {'format': {'const': SAVED_VIEW_READ_FORMAT}}},
+            'then': saved_view, 'else': _resolved_query_schema('direct')}}
     examples = [read_example(DIRECT, _resolved_query_example("direct"),
         name="Read the current own values of a small complete selection",
         binding="Rebind every selected axis, member ID and the metadata revision using the authorized application."),
         read_example(DIRECT, _view_example(), name="Read the stored layers of an existing saved view",
-                     binding=VIEW_EXAMPLE_BINDING)]
+                     binding=VIEW_EXAMPLE_BINDING),
+        read_example(DIRECT, _saved_view_example(), name='Read a saved view against the current model',
+            binding='Copy gridId and stateToken from grid.definition.read in this application. The stored definition remains unchanged; its selectors resolve under current authorized metadata.')]
     contract = read_contract(DIRECT, arguments,
-        {"oneOf": [_direct_result_schema(), _view_result_schema()]},
+        {"oneOf": [_direct_result_schema(), _view_result_schema(), _view_result_schema(saved_reference=True)]},
         owner="PostgresResolvedCubeRead", examples=examples, definitions=structural_schema_definitions(),
         semantic_rules=[
             "A direct resolved query uses the full fact grain and an explicit own or effective source. Bind effective reads to the current approved definition and hierarchy state.",
-            "A saved-view read carries the complete canonical view and a separate read policy. Stored supports raw, calculated and combined. Own is available for raw alone. Use a governed binding for effective semantics.",
+            "An inline canonical-view read carries a complete view and requires its exact authoring metadata revision. A saved-reference read pins the current persisted definition by gridId and expectedStateToken, then resolves its unchanged selectors against current metadata without saving or rewriting the definition.",
+            "Saved-reference reads require grid.definition.read authority and views.run object scope in addition to current data-read authority. Missing and protected definitions are indistinguishable. Changed definition tokens fail with SAVED_GRID_STATE_CONFLICT.",
+            "Stored supports raw, calculated and combined. Own is available for raw alone. Use a governed binding for effective semantics.",
             "In group-assigned applications this operation accepts a current, unchanged saved raw view with stored semantics. Its views.run scope must cover the view, and facts.read must cover each returned cell.",
-            "Both forms read one authorized revision cut. Direct results finish within their limits. A successful saved-view result reports complete=true and keeps its raw and calculated values separate.",
+            "Every form reads one authorized revision cut. Direct results finish within their limits. A successful view result reports complete=true and keeps its raw and calculated values separate. Its viewDigest identifies the authored definition; snapshot and resolutionDigest identify this current read. Saved-reference results also echo the exact saved object identity.",
             "Exact text, present zero, absence and stale currentness have distinct meanings. A current read refuses stale calculations. Neither read publishes calculations or saves a view."])
     contract["resultSchema"].pop("$defs")
     contract["programContract"]["recovery"] = (
@@ -297,6 +327,7 @@ def catalog() -> dict[str, dict[str, object]]:
     functions = {
         DIRECT: {**common, "mode": "read", "workClass": "short",
             "canonicalViewRead": VIEW_READ_FORMAT,
+            "currentSavedViewRead": SAVED_VIEW_READ_FORMAT,
             "canonicalViewReadArguments": {
                 "format": VIEW_READ_FORMAT,
                 "view": "unchanged complete openepm-cube-view-v1",
@@ -315,7 +346,7 @@ def catalog() -> dict[str, dict[str, object]]:
                 "delivery": "direct",
                 "presentation": "page size and missing/zero suppression",
                 "limits": "bounded rows, sources and timeout"},
-            "result": "bounded authorized snapshot with typed resolved rows, presentation, origin, currentness and lineage"},
+            "result": "bounded authorized snapshot with typed resolved rows, presentation.memberOrder from the same selection cut restricted to returned members, origin, currentness and lineage"},
         REQUEST: {**common, "mode": "durable_technical_query",
             "workClass": "medium",
             "arguments": {"query": "openepm-resolved-cube-read-v1 with technical_query delivery"},

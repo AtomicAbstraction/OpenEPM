@@ -9,9 +9,14 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { useLayoutEffect, useState } from "react";
 import { MetadataWorkspace } from "./MetadataWorkspace";
+import * as layoutRequests from "./LayoutReplacementRequest";
+import { ViewMemoryProvider } from "./view-memory";
 import type { MetadataDestination } from "./metadata-navigation";
 import type { ApplicationCatalog } from "./types";
-import { installOperationAdmissionFixture } from "./test-setup";
+import {
+  metadataMutationResponse,
+  installOperationAdmissionFixture,
+} from "./test-setup";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -105,6 +110,7 @@ function installApi(
           });
         case "metadata.member.list":
           return response({
+            view: "basic",
             rows: members,
             nextAfterMemberId: null,
             metadataRevision: 7,
@@ -132,6 +138,855 @@ function props(destination: MetadataDestination = { section: "dimensions" }) {
   };
 }
 
+it.each(["missing basic marker", "unexpected custom values"])(
+  "refuses a member index with %s instead of retaining full-roster values",
+  async (kind) => {
+    const calls = installApi((call) => {
+      if (call.body.program.function !== "metadata.member.list") return;
+      return response({
+        ...(kind === "unexpected custom values" ? { view: "basic" } : {}),
+        rows: members.map((member) => ({
+          ...member,
+          ...(kind === "unexpected custom values"
+            ? { custom_values: { Notes: "Full-roster value" } }
+            : {}),
+        })),
+        metadataRevision: 7,
+        nextAfterMemberId: null,
+      });
+    });
+    render(
+      <MetadataWorkspace
+        {...props({ section: "members", dimensionId: "Account" })}
+      />,
+    );
+    await screen.findByText(/member index could not be loaded/);
+    expect(
+      calls.find(
+        (call) => call.body.program.function === "metadata.member.list",
+      )?.body.program.arguments.view,
+    ).toBe("basic");
+    expect(screen.queryByText("Full-roster value")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("table", { name: "Member attribute grid" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+function setupAction(name: string, navigation?: HTMLElement) {
+  const ui = navigation ? within(navigation) : screen;
+  const toggle = ui.getByRole("button", { name: "Setup" });
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+  return ui.getByRole("button", { name });
+}
+
+async function modelAction(name: string) {
+  const toggle = await screen.findByRole("button", { name: "Model actions" });
+  if (toggle.getAttribute("aria-expanded") !== "true") fireEvent.click(toggle);
+  const action = await screen.findByRole("button", { name });
+  await waitFor(() => expect(action).toBeEnabled());
+  return action;
+}
+
+it.each(["relationships", "tree"] as const)(
+  "shares the basic %s roster and loads only displayed member values on entry",
+  async (section) => {
+    const held: Array<{
+      resolve: (value: Response) => void;
+      signal?: AbortSignal | null;
+    }> = [];
+    const calls = installApi((call) => {
+      const { function: name, arguments: args } = call.body.program;
+      if (name === "metadata.attribute-definition.list")
+        return response({
+          rows:
+            args.scope === "Member"
+              ? [
+                  {
+                    attribute_id: "Code",
+                    display_name: "Code",
+                    value_type: "Text",
+                    validation_constraints: {},
+                    status: "Active",
+                    state_token: "c".repeat(64),
+                  },
+                ]
+              : [],
+          nextAfterAttributeId: null,
+          metadataRevision: 7,
+        });
+      if (name !== "metadata.member.list") return;
+      if (args.view === "basic")
+        return response({
+          dimensionId: "Account",
+          rows: members,
+          view: "basic",
+          nextAfterMemberId: null,
+          metadataRevision: 7,
+        });
+      return new Promise<Response>((resolve) =>
+        held.push({ resolve, signal: call.signal }),
+      );
+    });
+    const options = {
+      ...props({ section, dimensionId: "Account" }),
+      catalog: catalog([
+        ...readFunctions,
+        "metadata.attribute-definition.list",
+      ]),
+    };
+    const { container, rerender } = render(<MetadataWorkspace {...options} />);
+    await waitFor(() =>
+      expect(container.querySelector(".metadata-page")).toHaveAttribute(
+        "aria-busy",
+        "false",
+      ),
+    );
+    const reads = () =>
+      calls.filter(
+        (call) => call.body.program.function === "metadata.member.list",
+      );
+    expect(reads()).toHaveLength(1);
+    expect(reads()[0].body.program.arguments).toEqual({
+      dimension: "Account",
+      limit: 500,
+      expectedMetadataRevision: 7,
+      view: "basic",
+    });
+    const header = screen.getByRole("region", {
+      name: "Dimension workspace selector",
+    });
+    rerender(<MetadataWorkspace {...options} section="members" />);
+    await waitFor(() => expect(held).toHaveLength(1));
+    const table = screen.getByRole("table", { name: "Member attribute grid" });
+    expect(table).toBeVisible();
+    expect(table).toHaveAttribute("aria-busy", "true");
+    expect(
+      screen.getByRole("region", { name: "Dimension workspace selector" }),
+    ).toBe(header);
+    expect(
+      within(header).getByRole("heading", { name: "Accounts", level: 1 }),
+    ).toBeInTheDocument();
+    expect(
+      within(header).getByRole("button", { name: "Members" }),
+    ).toHaveAttribute("aria-current", "page");
+    expect(container.querySelector(".metadata-page")).toHaveAttribute(
+      "aria-busy",
+      "false",
+    );
+    expect(reads()[1].body.program.arguments).toMatchObject({
+      dimension: "Account",
+      memberIds: ["Revenue", "Costs"],
+      limit: 2,
+      expectedMetadataRevision: 7,
+    });
+    expect(reads()[1].body.program.arguments).not.toHaveProperty("view");
+    const values = () =>
+      response({
+        dimensionId: "Account",
+        rows: members.map((member) => ({
+          ...member,
+          custom_values: { Code: "Original complete value" },
+        })),
+        nextAfterMemberId: null,
+        metadataRevision: 7,
+      });
+    await act(async () => held[0].resolve(values()));
+    await waitFor(() => expect(table).not.toHaveAttribute("aria-busy", "true"));
+    expect(screen.getByLabelText("Code for Revenue")).toHaveTextContent(
+      "Original complete value",
+    );
+    rerender(<MetadataWorkspace {...options} />);
+    expect(held[0].signal?.aborted).toBe(true);
+    expect(reads()).toHaveLength(2);
+    rerender(<MetadataWorkspace {...options} section="members" />);
+    await waitFor(() => expect(held).toHaveLength(2));
+    expect(reads()).toHaveLength(3);
+    expect(
+      reads().filter((call) => call.body.program.arguments.view === "basic"),
+    ).toHaveLength(1);
+    await act(async () => held[1].resolve(values()));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("table", { name: "Member attribute grid" }),
+      ).not.toHaveAttribute("aria-busy", "true"),
+    );
+    expect(screen.getByLabelText("Code for Revenue")).toHaveTextContent(
+      "Original complete value",
+    );
+  },
+);
+
+it("keeps the basic projection, revision and signed continuation on every structural roster page", async () => {
+  const pageToken = `1.${"a".repeat(64)}`;
+  const calls = installApi(({ body }) => {
+    if (body.program.function !== "metadata.member.list") return;
+    const older = Boolean(body.program.arguments.afterMemberId);
+    return response({
+      rows: [members[older ? 0 : 1]],
+      view: "basic",
+      metadataRevision: 7,
+      nextAfterMemberId: older ? null : "Costs",
+      nextPageToken: older ? null : pageToken,
+    });
+  });
+  const { container } = render(
+    <MetadataWorkspace
+      {...props({ section: "relationships", dimensionId: "Account" })}
+    />,
+  );
+  await waitFor(() =>
+    expect(container.querySelector(".metadata-page")).toHaveAttribute(
+      "aria-busy",
+      "false",
+    ),
+  );
+  const reads = calls.filter(
+    (call) => call.body.program.function === "metadata.member.list",
+  );
+  expect(reads).toHaveLength(2);
+  expect(reads[0].body.program.arguments).toEqual({
+    dimension: "Account",
+    limit: 500,
+    expectedMetadataRevision: 7,
+    view: "basic",
+  });
+  expect(reads[1].body.program.arguments).toEqual({
+    dimension: "Account",
+    limit: 500,
+    afterMemberId: "Costs",
+    expectedMetadataRevision: 7,
+    expectedPageToken: pageToken,
+    view: "basic",
+  });
+});
+
+it.each(["success", "failure"] as const)(
+  "ignores a previous dimension basic roster's late %s after current members are ready",
+  async (outcome) => {
+    const pending: {
+      call: Call;
+      resolve: (value: Response) => void;
+      reject: (reason: Error) => void;
+    }[] = [];
+    installApi((call) => {
+      if (call.body.program.function === "metadata.member.list")
+        return new Promise<Response>((resolve, reject) =>
+          pending.push({ call, resolve, reject }),
+        );
+    });
+    const options = props({ section: "tree", dimensionId: "Account" });
+    const { rerender } = render(<MetadataWorkspace {...options} />);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    expect(pending[0].call.body.program.arguments.view).toBe("basic");
+    rerender(
+      <MetadataWorkspace {...options} section="members" dimensionId="Entity" />,
+    );
+    await waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[0].call.signal?.aborted).toBe(true);
+    expect(pending[1].call.body.program.arguments).toMatchObject({
+      dimension: "Entity",
+      view: "basic",
+    });
+    await act(async () =>
+      pending[1].resolve(
+        response({
+          view: "basic",
+          rows: members,
+          nextAfterMemberId: null,
+          metadataRevision: 7,
+        }),
+      ),
+    );
+    expect(
+      await screen.findByRole("table", { name: "Member attribute grid" }),
+    ).toBeVisible();
+    await act(async () => {
+      if (outcome === "failure")
+        pending[0].reject(new Error("Late discarded basic error"));
+      else
+        pending[0].resolve(
+          response({
+            rows: members,
+            view: "basic",
+            nextAfterMemberId: null,
+            metadataRevision: 7,
+          }),
+        );
+    });
+    expect(
+      screen.getByRole("table", { name: "Member attribute grid" }),
+    ).toBeVisible();
+    expect(screen.queryByText("Late discarded basic error")).toBeNull();
+  },
+);
+
+it("waits for the parent roster before starting hierarchy reads after a view switch during refresh", async () => {
+  let memberReads = 0;
+  const waiting: Array<(value: Response) => void> = [];
+  const calls = installApi((call) => {
+    const fn = call.body.program.function;
+    if (fn === "metadata.member.list" && ++memberReads > 1)
+      return new Promise<Response>((resolve) => waiting.push(resolve));
+    if (fn === "metadata.hierarchy.list")
+      return response({
+        rows: [],
+        dimensionId: "Account",
+        metadataRevision: 7,
+        hasMore: false,
+        nextAfterId: null,
+      });
+    if (fn === "metadata.relationship.list")
+      return response({ rows: [], metadataRevision: 7, nextCursor: null });
+  });
+  const options = props({ section: "members", dimensionId: "Account" });
+  options.catalog = catalog([
+    ...readFunctions,
+    "metadata.relationship.list",
+    "metadata.hierarchy.list",
+    "metadata.hierarchy.members.list",
+  ]);
+  const hierarchyReads = () =>
+    calls.filter(
+      (call) => call.body.program.function === "metadata.hierarchy.list",
+    );
+  const view = render(<MetadataWorkspace {...options} />);
+  await waitFor(() => expect(hierarchyReads()).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(waiting).toHaveLength(1));
+  view.rerender(<MetadataWorkspace {...options} section="tree" />);
+  expect(waiting).toHaveLength(1);
+  expect(hierarchyReads()).toHaveLength(1);
+  await act(async () => {
+    waiting[0](
+      response({
+        rows: members,
+        metadataRevision: 7,
+        nextAfterMemberId: null,
+        view: "basic",
+      }),
+    );
+  });
+  await waitFor(() => expect(hierarchyReads()).toHaveLength(2));
+  expect(
+    hierarchyReads()[1].body.program.arguments.expectedMetadataRevision,
+  ).toBe(7);
+  expect(waiting).toHaveLength(1);
+  expect(hierarchyReads()).toHaveLength(2);
+});
+
+it.each(
+  (["members", "relationships", "tree"] as const).flatMap((section) =>
+    (["pending", "failed"] as const).map((state) => ({ section, state })),
+  ),
+)(
+  "retains one $state basic refresh across a view switch from $section",
+  async ({ section, state }) => {
+    let release!: (response: Response) => void;
+    let reject!: (error: Error) => void;
+    let oldSignal: AbortSignal | null | undefined;
+    let memberReadCount = 0;
+    const calls = installApi((call) => {
+      if (call.body.program.function !== "metadata.member.list") return;
+      memberReadCount++;
+      if (memberReadCount === 2) {
+        oldSignal = call.signal;
+        return new Promise<Response>((resolve, fail) => {
+          release = resolve;
+          reject = fail;
+        });
+      }
+      return response({
+        view: "basic",
+        rows: members.map((member) => ({
+          ...member,
+          name:
+            memberReadCount >= 3 && member.member_id === "Revenue"
+              ? "Current Revenue"
+              : member.name,
+        })),
+        nextAfterMemberId: null,
+        metadataRevision: 7,
+      });
+    });
+    const options = props({ section, dimensionId: "Account" });
+    const { container, rerender } = render(<MetadataWorkspace {...options} />);
+    await waitFor(() =>
+      expect(container.querySelector(".metadata-page")).toHaveAttribute(
+        "aria-busy",
+        "false",
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(memberReadCount).toBe(2));
+    if (state === "failed")
+      await act(async () => reject(new Error("Member index refresh failed")));
+    const next = section === "members" ? "relationships" : "members";
+    rerender(<MetadataWorkspace {...options} section={next} />);
+    expect(memberReadCount).toBe(2);
+    expect(oldSignal?.aborted).toBe(false);
+    if (state === "pending") {
+      expect(container.querySelector(".metadata-page")).toHaveAttribute(
+        "aria-busy",
+        "true",
+      );
+      await act(async () =>
+        release(
+          response({
+            view: "basic",
+            rows: members,
+            nextAfterMemberId: null,
+            metadataRevision: 7,
+          }),
+        ),
+      );
+    } else {
+      expect(
+        await screen.findByText("Member index refresh failed"),
+      ).toBeVisible();
+      expect(
+        document.querySelector(".metadata-workarea[inert]"),
+      ).not.toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await waitFor(() => expect(memberReadCount).toBe(3));
+    }
+    await waitFor(() =>
+      expect(container.querySelector(".metadata-page")).toHaveAttribute(
+        "aria-busy",
+        "false",
+      ),
+    );
+    rerender(<MetadataWorkspace {...options} section="members" />);
+    expect(
+      await screen.findByRole("table", { name: "Member attribute grid" }),
+    ).toBeVisible();
+    expect(memberReadCount).toBe(state === "pending" ? 2 : 3);
+    expect(
+      calls
+        .filter((call) => call.body.program.function === "metadata.member.list")
+        .every((call) => call.body.program.arguments.view === "basic"),
+    ).toBe(true);
+    if (state === "failed")
+      expect(
+        screen.getByText("Current Revenue", {
+          selector: ".metadata-member-name",
+        }),
+      ).toBeVisible();
+    expect(
+      screen.queryByText("Member index refresh failed"),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("refreshes the verified catalogue before publishing a newer model snapshot", async () => {
+  let revision = 7;
+  let release: (() => void) | undefined;
+  const calls = installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.list")
+      return response({
+        rows: dimensions,
+        nextAfterDimensionId: null,
+        metadataRevision: revision,
+      });
+    if (body.program.function === "metadata.member.list")
+      return response({
+        view: "basic",
+        rows: [
+          {
+            member_id: "Revenue",
+            name: `Revenue ${revision}`,
+            status: "Active",
+          },
+        ],
+        nextAfterMemberId: null,
+        metadataRevision: revision,
+      });
+    return undefined;
+  });
+  const changed = vi.fn();
+  const refreshCatalog = vi.fn();
+  function Owner() {
+    const [current, setCurrent] = useState(catalog(readFunctions));
+    return (
+      <MetadataWorkspace
+        {...props({ section: "members", dimensionId: "Account" })}
+        catalog={current}
+        onDimensionsChange={changed}
+        onRefreshCatalog={(signal, background) => {
+          refreshCatalog(signal, background);
+          return new Promise<ApplicationCatalog>((resolve) => {
+            release = () => {
+              const next = {
+                ...current,
+                revisions: {
+                  ...current.revisions,
+                  metadata: revision,
+                  commit: revision,
+                },
+              };
+              setCurrent(next);
+              resolve(next);
+            };
+          });
+        }}
+      />
+    );
+  }
+  render(<Owner />);
+  await screen.findByText("Revenue 7", { selector: ".metadata-member-name" });
+  expect(refreshCatalog).not.toHaveBeenCalled();
+  revision = 8;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(refreshCatalog).toHaveBeenCalledOnce());
+  expect(refreshCatalog).toHaveBeenCalledWith(expect.any(AbortSignal), true);
+  expect(changed).not.toHaveBeenCalledWith(dimensions, 8);
+  expect(
+    calls.filter(
+      (call) =>
+        call.body.program.function === "metadata.member.list" &&
+        call.body.program.arguments.expectedMetadataRevision === 8,
+    ),
+  ).toHaveLength(0);
+  await act(async () => release?.());
+  await screen.findByText("Revenue 8", { selector: ".metadata-member-name" });
+  expect(changed).toHaveBeenLastCalledWith(dimensions, 8);
+  expect(refreshCatalog).toHaveBeenCalledOnce();
+});
+
+it.each(["matching", "changed authority", "missing member permission"])(
+  "publishes a staged model only with its verified context: %s",
+  async (outcome) => {
+    let revision = 7;
+    let dimensionsRead = 0;
+    let release: (() => void) | undefined;
+    let finishFallback: (() => void) | undefined;
+    const token = (revision: number) => String(revision).repeat(64);
+    const calls = installApi(({ body }) => {
+      const name = body.program.function;
+      if (name === "metadata.dimension.list") {
+        dimensionsRead++;
+        const result = {
+          rows: dimensions,
+          nextAfterDimensionId: null,
+          metadataRevision: revision,
+          readContext: token(revision),
+        };
+        if (dimensionsRead > 2)
+          return new Promise<Response>((resolve) => {
+            finishFallback = () => resolve(response(result));
+          });
+        return response(result);
+      }
+      if (name === "metadata.member.list")
+        return response({
+          view: "basic",
+          rows: [
+            {
+              member_id: "Revenue",
+              name: `Revenue ${revision}`,
+              status: "Active",
+            },
+          ],
+          nextAfterMemberId: null,
+          metadataRevision: revision,
+          readContext: token(revision),
+        });
+      return undefined;
+    });
+    const changed = vi.fn();
+    const notifiedContext = vi.fn();
+    const painted: boolean[] = [];
+    function Owner() {
+      const [current, setCurrent] = useState({
+        ...catalog(readFunctions),
+        metadataReadContext: token(7),
+      });
+      useLayoutEffect(() => {
+        painted.push(
+          Boolean(document.querySelector('[aria-label="Member List View"]')),
+        );
+      }, [current]);
+      return (
+        <MetadataWorkspace
+          {...props({ section: "members", dimensionId: "Account" })}
+          catalog={current}
+          onDimensionsChange={(rows, revision) => {
+            changed(rows, revision);
+            notifiedContext(current.metadataReadContext, revision);
+          }}
+          onRefreshCatalog={(_signal, _background, onPublish) =>
+            new Promise((resolve) => {
+              release = () => {
+                const next = {
+                  ...current,
+                  metadataReadContext:
+                    outcome === "changed authority"
+                      ? token(9)
+                      : token(revision),
+                  functions:
+                    outcome === "missing member permission"
+                      ? { "metadata.dimension.list": {} }
+                      : current.functions,
+                  revisions: {
+                    ...current.revisions,
+                    metadata: revision,
+                    commit: revision,
+                  },
+                };
+                setCurrent(next);
+                onPublish?.(next);
+                resolve(next);
+              };
+            })
+          }
+        />
+      );
+    }
+    render(<Owner />);
+    await screen.findByText("Revenue 7", { selector: ".metadata-member-name" });
+    const original = screen.getByRole("group", { name: "Member List View" });
+    revision = 8;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(release).toBeDefined());
+    expect(screen.getByRole("group", { name: "Member List View" })).toBe(
+      original,
+    );
+    expect(document.querySelector(".metadata-workarea[inert]")).not.toBeNull();
+    expect(changed).not.toHaveBeenCalledWith(dimensions, 8);
+    await act(async () => release?.());
+    if (outcome === "matching") {
+      await screen.findByText("Revenue 8", {
+        selector: ".metadata-member-name",
+      });
+      expect(screen.getByRole("group", { name: "Member List View" })).toBe(
+        original,
+      );
+      expect(painted.at(-1)).toBe(true);
+      expect(notifiedContext).toHaveBeenLastCalledWith(token(8), 8);
+      expect(notifiedContext).not.toHaveBeenCalledWith(token(7), 8);
+      expect(document.querySelector(".metadata-workarea[inert]")).toBeNull();
+      expect(dimensionsRead).toBe(2);
+      expect(
+        calls.filter(
+          (call) => call.body.program.function === "metadata.member.list",
+        ),
+      ).toHaveLength(2);
+      expect(changed).toHaveBeenLastCalledWith(dimensions, 8);
+    } else {
+      await waitFor(() => expect(finishFallback).toBeDefined());
+      expect(
+        screen.queryByText("Revenue 8", { selector: ".metadata-member-name" }),
+      ).toBeNull();
+      expect(
+        screen.queryByText("Revenue 7", { selector: ".metadata-member-name" }),
+      ).toBeNull();
+      expect(painted.at(-1)).toBe(false);
+      expect(changed).not.toHaveBeenCalledWith(dimensions, 8);
+    }
+  },
+);
+
+it("ends an inconsistent same-revision read with a visible error instead of indefinite loading", async () => {
+  installApi(({ body }) =>
+    body.program.function === "metadata.dimension.list"
+      ? response({
+          rows: dimensions,
+          nextAfterDimensionId: null,
+          metadataRevision: 7,
+          readContext: "a".repeat(64),
+        })
+      : undefined,
+  );
+  const current = {
+    ...catalog(readFunctions),
+    metadataReadContext: "b".repeat(64),
+  };
+  const refresh = vi.fn(async () => current);
+  render(
+    <MetadataWorkspace
+      {...props()}
+      catalog={current}
+      onRefreshCatalog={refresh}
+    />,
+  );
+  await screen.findByText(
+    "The model changed while its application context was being read. Refresh the model to try again.",
+  );
+  expect(
+    screen.queryByText("Loading the current metadata snapshot…"),
+  ).toBeNull();
+  expect(refresh).toHaveBeenCalledOnce();
+});
+
+it("keeps the last model inactive when its new catalogue cannot be verified", async () => {
+  let revision = 7;
+  const changed = vi.fn();
+  installApi(({ body }) =>
+    body.program.function === "metadata.dimension.list"
+      ? response({
+          rows: dimensions,
+          nextAfterDimensionId: null,
+          metadataRevision: revision,
+        })
+      : undefined,
+  );
+  const refreshCatalog = vi.fn(async () => {
+    throw new Error("Catalogue read unavailable");
+  });
+  render(
+    <MetadataWorkspace
+      {...props()}
+      onDimensionsChange={changed}
+      onRefreshCatalog={refreshCatalog}
+    />,
+  );
+  await waitFor(() => expect(changed).toHaveBeenLastCalledWith(dimensions, 7));
+  revision = 8;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText("Catalogue read unavailable");
+  expect(changed).not.toHaveBeenCalledWith(dimensions, 8);
+  expect(document.querySelector(".metadata-workarea[inert]")).not.toBeNull();
+});
+
+it("does not refresh the catalogue for a late metadata read from the previous dimension", async () => {
+  let release: ((value: Response) => void) | undefined;
+  let first = true;
+  installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.list" && first) {
+      first = false;
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+    }
+    return undefined;
+  });
+  const options = props({ section: "members", dimensionId: "Account" });
+  const refreshCatalog = vi.fn(async () => catalog(readFunctions));
+  const view = render(
+    <MetadataWorkspace {...options} onRefreshCatalog={refreshCatalog} />,
+  );
+  await waitFor(() => expect(release).toBeDefined());
+  view.rerender(
+    <MetadataWorkspace
+      {...options}
+      dimensionId="Entity"
+      onRefreshCatalog={refreshCatalog}
+    />,
+  );
+  await waitFor(() =>
+    expect(options.onDimensionsChange).toHaveBeenLastCalledWith(dimensions, 7),
+  );
+  await act(async () =>
+    release?.(
+      response({
+        rows: dimensions,
+        nextAfterDimensionId: null,
+        metadataRevision: 8,
+      }),
+    ),
+  );
+  expect(refreshCatalog).not.toHaveBeenCalled();
+  expect(options.onDimensionsChange).not.toHaveBeenCalledWith(dimensions, 8);
+});
+
+it.each(["Account", "Entity"])(
+  "carries the current %s dimension into Model access",
+  async (dimensionId) => {
+    installApi();
+    const options = props({ section: "members", dimensionId });
+    render(
+      <MetadataWorkspace
+        {...options}
+        catalog={catalog([...readFunctions, "metadata.classification.list"])}
+      />,
+    );
+    await screen.findByRole("heading", {
+      name: dimensionId === "Account" ? "Accounts" : "Entities",
+      level: 1,
+    });
+    fireEvent.click(await modelAction("Model access"));
+    expect(options.onNavigate).toHaveBeenLastCalledWith({
+      section: "access",
+      dimensionId,
+    });
+  },
+);
+
+it("restores dimension filters and page on return while reading current records and isolating authority", async () => {
+  let name = "Dimension";
+  let metadata = 7;
+  const calls = installApi(({ body }) =>
+    body.program.function === "metadata.dimension.list"
+      ? response({
+          rows: Array.from({ length: 61 }, (_, i) => ({
+            dimension_id: `Dim${i}`,
+            name: `${name} ${i}`,
+            model_role: "Custom",
+            status: "Active",
+          })),
+          nextAfterDimensionId: null,
+          metadataRevision: metadata,
+        })
+      : undefined,
+  );
+  const tree = (visible = true, policy = 1) => (
+    <ViewMemoryProvider identity="owner">
+      {visible && (
+        <MetadataWorkspace
+          {...props()}
+          catalog={{
+            ...catalog(),
+            revisions: { ...catalog().revisions, policy, metadata },
+          }}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree());
+  await screen.findByRole("button", { name: /^Dimension 0/ });
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Find a dimension" }),
+    { target: { value: "Dim" } },
+  );
+  fireEvent.change(screen.getByRole("combobox", { name: "Status" }), {
+    target: { value: "Active" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect(screen.getByText("51–61 of 61 dimensions")).toBeVisible();
+  const before = calls.filter(
+    (call) => call.body.program.function === "metadata.dimension.list",
+  ).length;
+  view.rerender(tree(false));
+  name = "Renamed dimension";
+  metadata = 8;
+  view.rerender(tree());
+  await screen.findByRole("button", {
+    name: /^Renamed dimension 50/,
+  });
+  expect(screen.getByText("51–61 of 61 dimensions")).toBeVisible();
+  expect(
+    screen.getByRole("searchbox", { name: "Find a dimension" }),
+  ).toHaveValue("Dim");
+  expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue(
+    "Active",
+  );
+  expect(
+    calls.filter(
+      (call) => call.body.program.function === "metadata.dimension.list",
+    ),
+  ).toHaveLength(before + 1);
+  view.rerender(tree(true, 2));
+  await screen.findByRole("searchbox", { name: "Find a dimension" });
+  expect(
+    screen.getByRole("searchbox", { name: "Find a dimension" }),
+  ).toHaveValue("");
+  expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("All");
+  await screen.findByRole("button", {
+    name: /^Renamed dimension 0/,
+  });
+  expect(screen.getByText("1–50 of 61 dimensions")).toBeVisible();
+});
+
 it("shows catalogue loading and neutral missing-function availability without inventing denial", async () => {
   const fetch = vi.fn();
   vi.stubGlobal("fetch", fetch);
@@ -152,88 +1007,92 @@ it("shows catalogue loading and neutral missing-function availability without in
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each([
-  [
-    "Dimension",
-    "settings",
-    "security.application.dimension-metadata-tags.read",
-  ],
-  ["Member", "members", "security.application.member-tags.read"],
-] as const)(
-  "opens an exact %s classification link without listing metadata",
-  async (kind, section, fn) => {
-    const args =
-      kind === "Member"
-        ? { dimensionId: "Entity", memberId: "North" }
-        : { dimensionId: "Entity" };
-    let unavailable = false;
-    const calls = installApi((call) => {
-      expect(call.path).toBe("/api/security");
-      expect(call.body.program).toEqual({
-        languageVersion: 2,
-        function: fn,
-        arguments: args,
-      });
-      if (unavailable)
-        return new Response(
-          JSON.stringify({
-            code:
-              kind === "Member"
-                ? "MEMBER_UNAVAILABLE"
-                : "SECURITY_READ_AUTHORIZATION_STALE",
-          }),
-          { status: kind === "Member" ? 400 : 403 },
-        );
-      return response({
-        ...args,
+it("routes a member's parent link to the exact relationship and hierarchy without changing the member-name action", async () => {
+  const calls = installApi(({ body }) => {
+    const fn = body.program.function;
+    const page = (rows: unknown[]) =>
+      response({
+        dimensionId: "Account",
+        rows,
         metadataRevision: 7,
-        securityRevision: 2,
-        securityString: "read=Review;write=",
+        hasMore: false,
+        nextAfterId: null,
       });
-    });
-    const grant = catalog([
-      fn,
-      `metadata.${kind.toLowerCase()}.security-string.set`,
-    ]);
-    const view = render(<MetadataWorkspace {...props()} catalog={grant} />);
-    expect(
-      screen.getByText(
-        "Open a link to the dimension or member you want to classify.",
-      ),
-    ).toBeInTheDocument();
-    view.rerender(
-      <MetadataWorkspace {...props({ section, ...args })} catalog={grant} />,
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "Edit Security String" }),
-    );
-    expect(await screen.findByLabelText(`${kind} Security String`)).toHaveValue(
-      "read=Review;write=",
-    );
-    expect(calls).toHaveLength(1);
-    fireEvent.change(screen.getByLabelText(`${kind} Security String`), {
-      target: { value: "read=Unsaved;write=" },
-    });
-    unavailable = true;
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh current security" }),
-    );
-    await screen.findByRole("alert");
-    expect(screen.queryByLabelText(`${kind} Security String`)).toBeNull();
-    expect(screen.queryByDisplayValue("read=Unsaved;write=")).toBeNull();
-    expect(calls).toHaveLength(2);
-    view.rerender(
-      <MetadataWorkspace
-        {...props({ section, ...args })}
-        catalog={catalog([])}
-      />,
-    );
-    expect(screen.queryByDisplayValue("read=Review;write=")).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "Edit Security String" }),
-    ).toBeNull();
-  },
-);
+    if (fn === "metadata.hierarchy.list")
+      return page([
+        {
+          hierarchyId: "management",
+          name: "Management",
+          isDefault: true,
+          membershipMode: "explicit",
+          status: "Active",
+          stateToken: "a".repeat(64),
+          builtMetadataRevision: 7,
+          current: true,
+        },
+      ]);
+    if (fn === "metadata.hierarchy.members.list")
+      return page(
+        members.map((member) => ({
+          memberId: member.member_id,
+          status: "Active",
+        })),
+      );
+    if (fn === "metadata.relationship.list")
+      return response({
+        hierarchyId: "management",
+        rows: [
+          {
+            relationship_id: "cost-placement",
+            hierarchy_id: "management",
+            dimension_id: "Account",
+            parent_member_id: "Revenue",
+            child_member_id: "Costs",
+            status: "Active",
+          },
+        ],
+        nextCursor: null,
+        metadataRevision: 7,
+      });
+  });
+  const options = props({ section: "members", dimensionId: "Account" });
+  render(
+    <MetadataWorkspace
+      {...options}
+      catalog={catalog([
+        ...readFunctions,
+        "metadata.hierarchy.list",
+        "metadata.hierarchy.members.list",
+        "metadata.relationship.list",
+      ])}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Open placement of Costs under Revenue in Management",
+    }),
+  );
+  expect(options.onNavigate).toHaveBeenLastCalledWith({
+    section: "relationships",
+    dimensionId: "Account",
+    memberId: "Costs",
+    relationshipId: "cost-placement",
+    hierarchyId: "management",
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Select member Costs (Costs)" }),
+  );
+  expect(options.onNavigate).toHaveBeenLastCalledWith(
+    expect.objectContaining({ section: "members", memberId: "Costs" }),
+  );
+  expect(
+    calls.some(
+      (call) =>
+        call.path === "/api/operation-admission" ||
+        call.path === "/api/metadata-action",
+    ),
+  ).toBe(false);
+});
 
 it("rejects an old metadata projection after a same-app security change", async () => {
   let finish!: (value: Response) => void;
@@ -299,7 +1158,7 @@ it.each(["Account", "Removed"])(
       <MetadataWorkspace {...props({ section: "members", dimensionId })} />,
     );
     expect(
-      screen.getByRole("option", { name: "Loading dimensions…" }),
+      screen.getByRole("option", { name: `${dimensionId} · Loading…` }),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Metadata dimension")).toBeDisabled();
     expect(
@@ -322,7 +1181,7 @@ it.each(["Account", "Removed"])(
         expect(screen.getByLabelText("Metadata dimension")).toBeEnabled(),
       );
       expect(
-        screen.getByRole("option", { name: "Accounts" }),
+        screen.getByRole("option", { name: "Accounts (Account)" }),
       ).toBeInTheDocument();
       expect(
         screen.queryByRole("option", { name: "Dimension unavailable" }),
@@ -374,7 +1233,7 @@ it("links metadata ancestors without retaining the selected member or dimension"
   });
   render(<MetadataWorkspace {...options} />);
   const trail = within(
-    screen.getByRole("navigation", { name: "Metadata breadcrumb" }),
+    screen.getByRole("navigation", { name: "Model breadcrumb" }),
   );
   const dimension = await trail.findByRole("link", { name: "Accounts" });
   expect(trail.getByText("Members")).toHaveAttribute("aria-current", "page");
@@ -383,7 +1242,7 @@ it("links metadata ancestors without retaining the selected member or dimension"
     section: "members",
     dimensionId: "Account",
   });
-  fireEvent.click(trail.getByRole("link", { name: "Metadata" }));
+  fireEvent.click(trail.getByRole("link", { name: "Model" }));
   expect(options.onNavigate).toHaveBeenLastCalledWith({
     section: "dimensions",
   });
@@ -410,12 +1269,14 @@ it("opens governed member-attribute authoring beside the member grid", async () 
     />,
   );
   fireEvent.click(
-    await screen.findByRole("button", { name: "+ Add attribute" }),
+    await screen.findByRole("button", { name: "Manage attributes" }),
   );
   const tray = await screen.findByRole("complementary", {
-    name: "Add member attribute",
+    name: "Attribute setup",
   });
-  expect(tray).toHaveTextContent("Add attribute to Accounts");
+  expect(
+    within(tray).getByRole("heading", { name: "Attributes" }),
+  ).toBeVisible();
   expect(within(tray).getByLabelText("Attribute scope")).toHaveValue("Member");
   expect(
     screen.getByRole("table", { name: "Member attribute grid" }),
@@ -424,7 +1285,7 @@ it("opens governed member-attribute authoring beside the member grid", async () 
     within(tray).getByRole("button", { name: "Close attribute tray" }),
   );
   expect(
-    screen.queryByRole("complementary", { name: "Add member attribute" }),
+    screen.queryByRole("complementary", { name: "Attribute setup" }),
   ).toBeNull();
 });
 
@@ -479,6 +1340,8 @@ it("opens the requested member access after accepted selection and keeps it clos
   const grid = await screen.findByRole("table", {
     name: "Member attribute grid",
   });
+  fireEvent.click(screen.getByText("Columns", { selector: "summary" }));
+  fireEvent.click(screen.getByLabelText("Access tags"));
   const costs = within(grid).getByRole("row", { name: /Costs/ });
   fireEvent.click(
     within(costs).getByRole("button", { name: "Edit Security String" }),
@@ -498,12 +1361,12 @@ it("opens the requested member access after accepted selection and keeps it clos
   );
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   expect(
-    await screen.findByRole("button", { name: "Hide member access" }),
+    await screen.findByRole("button", { name: "Member access" }),
   ).toHaveAttribute("aria-expanded", "true");
   expect(
     within(
       screen.getByRole("complementary", { name: "Member properties" }),
-    ).getByRole("heading", { name: "Costs" }),
+    ).getByRole("heading", { name: "Costs", level: 2 }),
   ).toBeInTheDocument();
 });
 
@@ -559,13 +1422,12 @@ it("separates member and dimension-property pages and pins the first member read
   );
   expect(memberRead?.body.program.arguments).toEqual({
     dimension: "Account",
-    limit: 100,
+    limit: 500,
     expectedMetadataRevision: 7,
+    view: "basic",
   });
 
-  fireEvent.click(
-    screen.getByRole("button", { name: "Close member properties" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Back to members" }));
   expect(options.onNavigate).toHaveBeenCalledWith({
     section: "members",
     dimensionId: "Account",
@@ -584,8 +1446,12 @@ it("separates member and dimension-property pages and pins the first member read
     screen.queryByRole("table", { name: "Member attribute grid" }),
   ).toBeNull();
   expect(
-    screen.getByRole("heading", { name: "Properties & access", level: 1 }),
+    screen.getByRole("heading", { name: "Accounts", level: 1 }),
   ).toBeInTheDocument();
+  expect(setupAction("Properties & access")).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
 });
 
 it("reopens an identity-scoped member draft without forcing it through the discard guard", async () => {
@@ -619,6 +1485,7 @@ it("keeps the selected member after a governed mutation and explicit refresh", a
       });
     if (call.body.program.function === "metadata.member.list")
       return response({
+        view: "basic",
         rows: currentMembers,
         nextAfterMemberId: null,
         metadataRevision: revision,
@@ -656,11 +1523,7 @@ it("keeps the selected member after a governed mutation and explicit refresh", a
   fireEvent.change(await screen.findByLabelText("Member display name"), {
     target: { value: "Revenue updated" },
   });
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact member name against the current model.",
-    ),
-  );
+
   fireEvent.click(screen.getByRole("button", { name: "Rename member" }));
   const inspector = await screen.findByRole("complementary", {
     name: "Member properties",
@@ -706,6 +1569,135 @@ it("keeps the selected member after a governed mutation and explicit refresh", a
   ).toHaveAttribute("aria-pressed", "true");
 });
 
+it.each(["metadata", "application", "identity", "dimension"])(
+  "does not let a completed member creation cancel the newer %s context snapshot",
+  async (changedContext) => {
+    let revision = 7;
+    let finishCreate!: (value: Response) => void;
+    let finishCurrent!: (value: Response) => void;
+    const calls = installApi((call) => {
+      if (call.body.program.function === "metadata.member.create")
+        return new Promise<Response>((resolve) => {
+          finishCreate = resolve;
+        });
+      if (
+        call.body.program.function === "metadata.dimension.list" &&
+        revision >= 8
+      )
+        return new Promise<Response>((resolve) => {
+          finishCurrent = resolve;
+        });
+      if (call.body.program.function === "metadata.member.list")
+        return response({
+          view: "basic",
+          rows:
+            revision === 9
+              ? [
+                  ...members,
+                  { member_id: "Margin", name: "Margin", status: "Active" },
+                ]
+              : members,
+          nextAfterMemberId: null,
+          metadataRevision: revision,
+        });
+    });
+    const options = props({ section: "members", dimensionId: "Account" });
+    const view = render(<MetadataWorkspace {...options} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "+ New member" }),
+    );
+    fireEvent.change(screen.getByLabelText("New member stable ID"), {
+      target: { value: "Margin" },
+    });
+    fireEvent.change(screen.getByLabelText("New member name"), {
+      target: { value: "Margin" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create member" }));
+    await waitFor(() => expect(finishCreate).toBeTypeOf("function"));
+    revision = 8;
+    view.rerender(
+      <MetadataWorkspace
+        {...options}
+        app={
+          changedContext === "application"
+            ? { ...app, applicationId: "other-model" }
+            : app
+        }
+        dimensionId={changedContext === "dimension" ? "Entity" : "Account"}
+        catalog={{
+          ...options.catalog,
+          applicationAccess:
+            changedContext === "identity"
+              ? {
+                  ...options.catalog.applicationAccess,
+                  subjectId: "another-user",
+                }
+              : options.catalog.applicationAccess,
+          revisions: { ...options.catalog.revisions, metadata: 8, commit: 8 },
+        }}
+      />,
+    );
+    await waitFor(() => expect(finishCurrent).toBeTypeOf("function"));
+    const currentRead = calls
+      .filter(
+        (call) => call.body.program.function === "metadata.dimension.list",
+      )
+      .at(-1)!;
+
+    await act(async () =>
+      finishCreate(
+        metadataMutationResponse(
+          calls.find(
+            (call) => call.body.program.function === "metadata.member.create",
+          )!.body,
+          9,
+        ),
+      ),
+    );
+    expect(currentRead.signal?.aborted).toBe(false);
+    expect(
+      calls.filter(
+        (call) => call.body.program.function === "metadata.dimension.list",
+      ),
+    ).toHaveLength(2);
+    await act(async () =>
+      finishCurrent(
+        response({
+          rows: dimensions,
+          nextAfterDimensionId: null,
+          metadataRevision: revision,
+        }),
+      ),
+    );
+    expect(
+      await screen.findByRole("button", {
+        name: "Select member Revenue (Revenue)",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Member creation result" }),
+    ).not.toBeInTheDocument();
+    if (changedContext === "metadata") {
+      expect(
+        await screen.findByRole("heading", {
+          name: "Member creation awaiting confirmation",
+        }),
+      ).toBeVisible();
+    } else {
+      expect(
+        screen.queryByRole("heading", {
+          name: "Member creation awaiting confirmation",
+        }),
+      ).toBeNull();
+    }
+    expect(
+      calls.filter(
+        (call) => call.body.program.function === "metadata.member.create",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
 it("retains a failed-refresh grid for orientation but makes its editor workarea inert", async () => {
   let fail = false;
   installApi((call) => {
@@ -726,9 +1718,7 @@ it("retains a failed-refresh grid for orientation but makes its editor workarea 
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Unavailable snapshot",
   );
-  expect(
-    screen.getByRole("button", { name: "+ New member row" }),
-  ).toBeDisabled();
+  expect(screen.getByRole("button", { name: "+ New member" })).toBeDisabled();
   const editor = screen.getByLabelText("Member display name");
   expect(editor.closest(".metadata-workarea")).toHaveAttribute("inert");
   expect(editor).toHaveValue("Revenue");
@@ -753,7 +1743,7 @@ it("requires a settled dimension read before reporting the selected dimension un
       screen.getByText("Loading the current metadata snapshot…"),
     ).toBeVisible();
     expect(
-      screen.getByRole("option", { name: "Loading dimensions…" }),
+      screen.getByRole("option", { name: "Account · Loading…" }),
     ).toBeInTheDocument();
     expect(
       screen.queryByRole("heading", { name: /^This dimension is/ }),
@@ -845,6 +1835,7 @@ it("rejects members read against a different metadata revision", async () => {
   installApi((call) =>
     call.body.program.function === "metadata.member.list"
       ? response({
+          view: "basic",
           rows: members,
           nextAfterMemberId: null,
           metadataRevision: 8,
@@ -863,7 +1854,7 @@ it("rejects members read against a different metadata revision", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Metadata changed while reading members",
   );
-  expect(screen.queryByRole("button", { name: "+ New member row" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "+ New member" })).toBeNull();
   expect(screen.queryByLabelText("Member display name")).toBeNull();
   expect(
     screen.queryByRole("table", { name: "Member attribute grid" }),
@@ -879,6 +1870,7 @@ it("ignores late member responses after changing the selected dimension", async 
         releaseOld = resolve;
       });
     return response({
+      view: "basic",
       rows: [{ member_id: "Europe", name: "Europe entity", status: "Active" }],
       nextAfterMemberId: null,
       metadataRevision: 7,
@@ -899,7 +1891,12 @@ it("ignores late member responses after changing the selected dimension", async 
   ).toBeInTheDocument();
   await act(async () => {
     releaseOld(
-      response({ rows: members, nextAfterMemberId: null, metadataRevision: 7 }),
+      response({
+        view: "basic",
+        rows: members,
+        nextAfterMemberId: null,
+        metadataRevision: 7,
+      }),
     );
   });
   expect(screen.getByLabelText("Metadata dimension")).toHaveValue("Entity");
@@ -959,6 +1956,7 @@ it("commits the new dimension as loading before any passive refresh effect", asy
   await act(async () => {
     finishEntity!(
       response({
+        view: "basic",
         rows: [
           { member_id: "Europe", name: "Europe entity", status: "Active" },
         ],
@@ -987,13 +1985,13 @@ it("does not replace an unavailable explicit dimension with the first accessible
     }),
   ).toBeInTheDocument();
   expect(screen.getByLabelText("Metadata dimension")).toHaveValue("Removed");
-  expect(screen.queryByRole("button", { name: "+ New member row" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "+ New member" })).toBeNull();
   expect(
     calls.some((call) => call.body.program.function === "metadata.member.list"),
   ).toBe(false);
 });
 
-it("delegates navigation and opening an inline creation row to the supplied guards", async () => {
+it("delegates navigation and opening dimension creation to the supplied guards", async () => {
   installApi();
   const options = props();
   const transitions = vi.fn<(action: () => void) => void>();
@@ -1007,12 +2005,12 @@ it("delegates navigation and opening an inline creation row to the supplied guar
     dimensionId: "Account",
     memberId: undefined,
   });
-  fireEvent.click(screen.getByRole("button", { name: "+ New dimension row" }));
+  fireEvent.click(screen.getByRole("button", { name: "+ New dimension" }));
   expect(transitions).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
   act(() => transitions.mock.calls[0][0]());
   expect(screen.getByLabelText("New dimension stable ID")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Cancel row" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel dimension" }));
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
   expect(transitions).toHaveBeenCalledTimes(1);
 });
@@ -1052,7 +2050,7 @@ it("routes a populated dimension draft to a read-only mapping and leaves Currenc
   currentCatalog.revisions.schemaEpoch = 1;
   render(<MetadataWorkspace {...props()} catalog={currentCatalog} />);
   fireEvent.click(
-    await screen.findByRole("button", { name: "+ New dimension row" }),
+    await screen.findByRole("button", { name: "+ New dimension" }),
   );
   await screen.findByRole("region", { name: "Populated layout review" });
   expect(screen.queryByRole("button", { name: "Create dimension" })).toBeNull();
@@ -1089,9 +2087,7 @@ it("routes a populated dimension draft to a read-only mapping and leaves Currenc
       },
     },
   });
-  expect(
-    screen.queryByRole("button", { name: "Download reviewed mapping" }),
-  ).toBeNull();
+  expect(screen.queryByRole("button", { name: "Download mapping" })).toBeNull();
   expect(calls.every((call) => call.path === "/api/read")).toBe(true);
   fireEvent.change(screen.getByLabelText("New dimension model role"), {
     target: { value: "Currency" },
@@ -1101,7 +2097,7 @@ it("routes a populated dimension draft to a read-only mapping and leaves Currenc
   ).toBeNull();
   expect(
     screen.getByRole("button", { name: "Create dimension" }),
-  ).toBeDisabled();
+  ).toBeEnabled();
 });
 
 it.each([null, "2000000000." + "b".repeat(64)])(
@@ -1116,6 +2112,7 @@ it.each([null, "2000000000." + "b".repeat(64)])(
       if (call.body.program.function !== "metadata.member.list") return;
       const next = Boolean(call.body.program.arguments.afterMemberId);
       return response({
+        view: "basic",
         rows: next ? manyMembers.slice(100) : manyMembers.slice(0, 100),
         nextAfterMemberId: next ? null : "M099",
         metadataRevision: 7,
@@ -1131,7 +2128,9 @@ it.each([null, "2000000000." + "b".repeat(64)])(
     const grid = await screen.findByRole("table", {
       name: "Member attribute grid",
     });
-    await screen.findByText("Current model loaded", { exact: true });
+    await waitFor(() =>
+      expect(screen.getByLabelText("Metadata dimension")).toBeEnabled(),
+    );
     expect(within(grid).getAllByRole("row")).toHaveLength(51);
     expect(screen.queryByText("Member 50", { exact: true })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Next rows" }));
@@ -1146,19 +2145,23 @@ it.each([null, "2000000000." + "b".repeat(64)])(
         name: "Relationship placement attribute grid",
       }),
     ).toBeNull();
-    expect(
-      screen.queryByRole("button", { name: "+ New member row" }),
-    ).toBeNull();
+    expect(screen.queryByRole("button", { name: "+ New member" })).toBeNull();
     expect(
       calls
         .filter((call) => call.body.program.function === "metadata.member.list")
         .map((call) => call.body.program.arguments),
     ).toEqual([
-      { dimension: "Account", limit: 100, expectedMetadataRevision: 7 },
       {
         dimension: "Account",
-        limit: 100,
+        limit: 500,
+        expectedMetadataRevision: 7,
+        view: "basic",
+      },
+      {
+        dimension: "Account",
+        limit: 500,
         afterMemberId: "M099",
+        view: "basic",
         expectedMetadataRevision: 7,
         ...(pageToken ? { expectedPageToken: pageToken } : {}),
       },
@@ -1205,21 +2208,19 @@ function DimensionNavigationFixture({
 it("carries the approved Add dimension intent into the Dimensions route once", async () => {
   const calls = installApi();
   render(<DimensionNavigationFixture />);
-  fireEvent.click(
-    await screen.findByRole("button", { name: "+ Add dimension" }),
-  );
+  fireEvent.click(await modelAction("+ Add dimension"));
   await screen.findByLabelText("New dimension stable ID");
   expect(screen.queryByRole("button", { name: "+ Add dimension" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Cancel row" }));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel dimension" }));
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
   fireEvent.click(
     screen.getByRole("button", { name: "Fixture members destination" }),
   );
-  await screen.findByRole("button", { name: "+ Add dimension" });
+  await modelAction("+ Add dimension");
   fireEvent.click(
     screen.getByRole("button", { name: "Fixture dimensions destination" }),
   );
-  await screen.findByRole("button", { name: "+ New dimension row" });
+  await screen.findByRole("button", { name: "+ New dimension" });
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
   expect(
     calls.every((call) => readFunctions.includes(call.body.program.function)),
@@ -1230,9 +2231,7 @@ it("does not install an Add dimension intent until the supplied navigation guard
   installApi();
   const transitions = vi.fn<(action: () => void) => void>();
   render(<DimensionNavigationFixture transition={transitions} />);
-  fireEvent.click(
-    await screen.findByRole("button", { name: "+ Add dimension" }),
-  );
+  fireEvent.click(await modelAction("+ Add dimension"));
   expect(transitions).toHaveBeenCalledOnce();
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
   expect(
@@ -1250,9 +2249,7 @@ it.each(["application", "catalogue"])(
     const view = render(
       <DimensionNavigationFixture currentCatalog={currentCatalog} />,
     );
-    fireEvent.click(
-      await screen.findByRole("button", { name: "+ Add dimension" }),
-    );
+    fireEvent.click(await modelAction("+ Add dimension"));
     await screen.findByLabelText("New dimension stable ID");
     view.rerender(
       <DimensionNavigationFixture
@@ -1272,7 +2269,7 @@ it.each(["application", "catalogue"])(
     await waitFor(() =>
       expect(screen.queryByLabelText("New dimension stable ID")).toBeNull(),
     );
-    await screen.findByRole("button", { name: "+ New dimension row" });
+    await screen.findByRole("button", { name: "+ New dimension" });
   },
 );
 
@@ -1288,9 +2285,7 @@ it("does not carry a pending Add dimension request across an application change"
       onNavigate={navigate}
     />,
   );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "+ Add dimension" }),
-  );
+  fireEvent.click(await modelAction("+ Add dimension"));
   expect(navigate).toHaveBeenCalledWith({ section: "dimensions" });
   view.rerender(
     <MetadataWorkspace
@@ -1302,7 +2297,7 @@ it("does not carry a pending Add dimension request across an application change"
       onNavigate={navigate}
     />,
   );
-  await screen.findByRole("button", { name: "+ New dimension row" });
+  await screen.findByRole("button", { name: "+ New dimension" });
   expect(screen.queryByLabelText("New dimension stable ID")).toBeNull();
 });
 
@@ -1333,6 +2328,7 @@ it("retains the exact shared placement through real Relationships and Tree route
   const calls = installApi((call) => {
     if (call.body.program.function === "metadata.member.list")
       return response({
+        view: "basic",
         rows: placementMembers,
         nextAfterMemberId: null,
         metadataRevision: 7,
@@ -1366,7 +2362,7 @@ it("retains the exact shared placement through real Relationships and Tree route
   }
   render(<RoutedWorkspace />);
   const second = await screen.findByRole("button", {
-    name: "Select placement Cashflow cash",
+    name: /^Select placement of .* — Cashflow cash$/,
   });
   fireEvent.click(second);
   const properties = () =>
@@ -1383,7 +2379,7 @@ it("retains the exact shared placement through real Relationships and Tree route
     name: "Accounts metadata views",
   });
   fireEvent.click(within(views).getByRole("button", { name: "Tree" }));
-  await screen.findByRole("button", {
+  await screen.findByRole("treeitem", {
     name: "Select Cash in hierarchy under Cash Flow",
   });
   await waitFor(() =>
@@ -1391,23 +2387,23 @@ it("retains the exact shared placement through real Relationships and Tree route
   );
   expect(screen.getByLabelText("Relationship")).toHaveValue("cashflow-cash");
   expect(
-    screen.getByRole("button", {
+    screen.getByRole("treeitem", {
       name: "Select Cash in hierarchy under Cash Flow",
     }),
-  ).toHaveClass("selected");
+  ).toHaveAttribute("aria-selected", "true");
   expect(
-    screen.getByRole("button", {
+    screen.getByRole("treeitem", {
       name: "Select Cash in hierarchy under Balance Sheet",
     }),
-  ).not.toHaveClass("selected");
+  ).not.toHaveAttribute("aria-selected", "true");
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   await waitFor(() =>
-    expect(screen.getByText("Current model loaded")).toBeInTheDocument(),
+    expect(screen.getByLabelText("Metadata dimension")).toBeEnabled(),
   );
   expect(properties()).toHaveTextContent("Cash under Cash Flow");
-  fireEvent.click(within(views).getByRole("button", { name: "Relationships" }));
+  fireEvent.click(within(views).getByRole("button", { name: "Table" }));
   await screen.findByRole("button", {
-    name: "Select placement Cashflow cash",
+    name: /^Select placement of .* — Cashflow cash$/,
   });
   await waitFor(() =>
     expect(properties()).toHaveTextContent("Cash under Cash Flow"),
@@ -1418,4 +2414,1089 @@ it("retains the exact shared placement through real Relationships and Tree route
     ),
   );
   expect(calls.every((call) => call.path === "/api/read")).toBe(true);
+});
+
+it.each([false, true])(
+  "focuses an explicitly selected member and returns to its filtered row (relationship reads: %s)",
+  async (relationshipReads) => {
+    installApi();
+    function Routed() {
+      const [d, setD] = useState<MetadataDestination>({
+        section: "members",
+        dimensionId: "Account",
+      });
+      const viewProps = props(d);
+      if (relationshipReads)
+        viewProps.catalog.functions["metadata.relationship.list"] = {};
+      return <MetadataWorkspace {...viewProps} onNavigate={setD} />;
+    }
+    render(
+      <ViewMemoryProvider identity="member-return-owner">
+        <Routed />
+      </ViewMemoryProvider>,
+    );
+    const origin = await screen.findByRole("button", {
+      name: "Select member Revenue (Revenue)",
+    });
+    fireEvent.change(screen.getByLabelText("Search members"), {
+      target: { value: "Revenue" },
+    });
+    fireEvent.click(origin);
+    const inspector = await screen.findByRole("complementary", {
+      name: "Member properties",
+    });
+    expect(
+      within(inspector).getByRole("heading", { name: "Revenue", level: 2 }),
+    ).toHaveFocus();
+    fireEvent.change(screen.getByLabelText("Member display name"), {
+      target: { value: "Retained revenue name" },
+    });
+    const tabs = screen.getByRole("navigation", {
+      name: "Accounts metadata views",
+    });
+    fireEvent.click(setupAction("Properties & access", tabs));
+    await screen.findByLabelText("Dimension display name");
+    fireEvent.click(
+      within(
+        screen.getByRole("navigation", { name: "Accounts metadata views" }),
+      ).getByRole("button", { name: "Members" }),
+    );
+    await screen.findByLabelText("Member display name");
+    const currentRow = await screen.findByRole("button", {
+      name: "Select member Revenue (Revenue)",
+    });
+    expect(currentRow).not.toBe(origin);
+    fireEvent.click(screen.getByRole("button", { name: "Back to members" }));
+    expect(screen.getByLabelText("Search members")).toHaveValue("Revenue");
+    await waitFor(() => expect(currentRow).toHaveFocus());
+    fireEvent.click(currentRow);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Member display name")).toHaveValue(
+        "Retained revenue name",
+      ),
+    );
+  },
+);
+
+function observeMemberList() {
+  const observations: {
+    element: Element;
+    notify: () => void;
+    disconnected: boolean;
+  }[] = [];
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      private observation?: (typeof observations)[number];
+      constructor(private callback: () => void) {}
+      observe(element: Element) {
+        this.observation = {
+          element,
+          notify: this.callback,
+          disconnected: false,
+        };
+        observations.push(this.observation);
+      }
+      disconnect() {
+        if (this.observation) this.observation.disconnected = true;
+      }
+    },
+  );
+  return () => {
+    const observation = observations.findLast((item) =>
+      item.element.classList.contains("metadata-member-list"),
+    );
+    expect(observation).toBeDefined();
+    return observation!;
+  };
+}
+
+it.each([false, true])(
+  "carries interrupted list focus into the visible member without disturbing drafts or other focus (relationship reads: %s)",
+  async (relationshipReads) => {
+    installApi();
+    const observation = observeMemberList();
+    function Routed() {
+      const [d, setD] = useState<MetadataDestination>({
+        section: "members",
+        dimensionId: "Account",
+      });
+      const options = props(d);
+      if (relationshipReads)
+        options.catalog.functions["metadata.relationship.list"] = {};
+      return (
+        <>
+          <button>Other task</button>
+          <MetadataWorkspace {...options} onNavigate={setD} />
+        </>
+      );
+    }
+    render(<Routed />);
+    const origin = await screen.findByRole("button", {
+      name: "Select member Revenue (Revenue)",
+    });
+    const search = screen.getByLabelText("Search members");
+    fireEvent.change(search, { target: { value: "Revenue" } });
+    fireEvent.click(origin);
+    const title = await screen.findByRole("heading", {
+      name: "Revenue",
+      level: 2,
+    });
+    const name = screen.getByLabelText("Member display name");
+    fireEvent.change(name, { target: { value: "Unsaved revenue name" } });
+    const list = observation().element as HTMLElement;
+    act(() => {
+      search.focus();
+      list.style.display = "none";
+      search.blur();
+      observation().notify();
+    });
+    expect(title).toHaveFocus();
+    expect(name).toHaveValue("Unsaved revenue name");
+    for (const other of [
+      screen.getByRole("button", { name: "Other task" }),
+      name,
+    ]) {
+      act(() => {
+        list.style.display = "block";
+        observation().notify();
+        search.focus();
+        other.focus();
+        list.style.display = "none";
+        observation().notify();
+      });
+      expect(other).toHaveFocus();
+    }
+    list.style.display = "block";
+    fireEvent.click(screen.getByRole("button", { name: "Back to members" }));
+    expect(search).toHaveValue("Revenue");
+    expect(origin).toHaveFocus();
+  },
+);
+
+it("retains a deferred focus handoff across repeated size notifications and cancels it on selection change", async () => {
+  installApi();
+  const observation = observeMemberList();
+  const options = props({
+    section: "members",
+    dimensionId: "Account",
+    memberId: "Revenue",
+  });
+  const view = render(<MetadataWorkspace {...options} />);
+  const title = await screen.findByRole("heading", {
+    name: "Revenue",
+    level: 2,
+  });
+  const search = screen.getByLabelText("Search members");
+  const list = observation().element as HTMLElement;
+  const workarea = list.closest(".metadata-workarea")!;
+  const hideWhileReading = () => {
+    list.style.display = "block";
+    observation().notify();
+    search.focus();
+    workarea.setAttribute("inert", "");
+    list.style.display = "none";
+    search.blur();
+    observation().notify();
+    observation().notify();
+  };
+  act(hideWhileReading);
+  expect(document.body).toHaveFocus();
+  act(() => workarea.removeAttribute("inert"));
+  await waitFor(() => expect(title).toHaveFocus());
+
+  act(hideWhileReading);
+  const obsolete = observation();
+  view.rerender(<MetadataWorkspace {...options} memberId="Costs" />);
+  await screen.findByRole("heading", { name: "Costs", level: 2 });
+  expect(obsolete.disconnected).toBe(true);
+  act(() => workarea.removeAttribute("inert"));
+  await act(async () => {});
+  expect(document.body).toHaveFocus();
+  act(() => {
+    list.style.display = "block";
+    search.focus();
+    list.style.display = "none";
+    search.blur();
+    obsolete.notify();
+  });
+  expect(document.body).toHaveFocus();
+  act(() => observation().notify());
+  expect(
+    screen.getByRole("heading", { name: "Costs", level: 2 }),
+  ).toHaveFocus();
+});
+
+it("keeps linked member access mounted when the member becomes readable, then explicitly opens its properties", async () => {
+  let visible = false;
+  let allowTransition = false;
+  const guard = vi.fn((action: () => void) => {
+    if (allowTransition) action();
+  });
+  const calls = installApi(({ body }) => {
+    if (body.program.function === "metadata.member.list")
+      return response({
+        view: "basic",
+        rows: visible
+          ? [
+              ...members,
+              {
+                member_id: "GrossMargin",
+                name: "Gross margin",
+                status: "Active",
+              },
+            ]
+          : members,
+        nextAfterMemberId: null,
+        metadataRevision: 7,
+      });
+    if (body.program.function === "security.application.member-tags.read") {
+      expect(body.program.arguments).toEqual({
+        dimensionId: "Account",
+        memberId: "GrossMargin",
+      });
+      return response({
+        dimensionId: "Account",
+        memberId: "GrossMargin",
+        name: "Gross margin",
+        status: "Active",
+        readTags: [],
+        writeTags: [],
+        securityString: "read=;write=",
+        metadataRevision: 7,
+        securityRevision: 3,
+      });
+    }
+  });
+  const options = props({
+    section: "members",
+    dimensionId: "Account",
+    memberId: "GrossMargin",
+  });
+  function Workspace() {
+    const [destination, setDestination] = useState<MetadataDestination>({
+      section: "members",
+      dimensionId: "Account",
+      memberId: "GrossMargin",
+    });
+    return (
+      <MetadataWorkspace
+        {...options}
+        {...destination}
+        onNavigate={setDestination}
+        onRequestTransition={guard}
+        catalog={catalog([
+          ...readFunctions,
+          "security.application.member-tags.read",
+          "metadata.member.security-string.set",
+        ])}
+      />
+    );
+  }
+  render(<Workspace />);
+  await screen.findByRole("heading", { name: "Accounts", level: 1 });
+  expect(
+    screen.getByRole("navigation", { name: "Accounts metadata views" }),
+  ).toBeVisible();
+  await screen.findByRole("heading", { name: "Gross margin", level: 2 });
+  const editor = (
+    await screen.findByRole("button", { name: "Save access tags" })
+  ).closest("article");
+  expect(editor).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Open member properties" }),
+  ).not.toBeInTheDocument();
+  visible = true;
+  allowTransition = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("button", { name: "Open member properties" });
+  expect(
+    screen.getByRole("button", { name: "Save access tags" }).closest("article"),
+  ).toBe(editor);
+  expect(editor).toBeVisible();
+  allowTransition = false;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open member properties" }),
+  );
+  expect(editor).toBeVisible();
+  allowTransition = true;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open member properties" }),
+  );
+  const properties = await screen.findByRole("complementary", {
+    name: "Member properties",
+  });
+  expect(
+    within(properties).getByRole("heading", { name: "Gross margin", level: 2 }),
+  ).toHaveFocus();
+  expect(editor).not.toBeInTheDocument();
+  fireEvent.click(
+    within(properties).getByRole("button", { name: "Back to members" }),
+  );
+  expect(
+    await screen.findByRole("button", {
+      name: "Select member Gross margin (GrossMargin)",
+    }),
+  ).toHaveFocus();
+  expect(calls.some((call) => call.path === "/api/metadata-action")).toBe(
+    false,
+  );
+});
+
+it.each([
+  "members",
+  "relationships",
+  "tree",
+  "attributes",
+  "security-tags",
+  "settings",
+] as const)(
+  "switches dimension directly while retaining the %s view and current navigation contract",
+  async (section) => {
+    const calls = installApi();
+    const options = props({ section, dimensionId: "Account" });
+    render(<MetadataWorkspace {...options} />);
+    await waitFor(() =>
+      expect(screen.getByLabelText("Metadata dimension")).toBeEnabled(),
+    );
+    expect(screen.getByLabelText("Metadata dimension")).toHaveValue("Account");
+    const context = screen.getByRole("region", {
+      name: "Dimension workspace selector",
+    });
+    expect(within(context).getByLabelText("Metadata dimension")).toBeVisible();
+    expect(within(context).queryByRole("table")).toBeNull();
+    expect(
+      screen.getByRole("option", { name: "Accounts (Account)" }),
+    ).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Metadata dimension"), {
+      target: { value: "Entity" },
+    });
+    expect(options.onNavigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        section,
+        dimensionId: "Entity",
+        memberId: undefined,
+      }),
+    );
+    fireEvent.click(await modelAction("All dimensions"));
+    expect(options.onNavigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        section: "dimensions",
+        dimensionId: "Account",
+        memberId: undefined,
+      }),
+    );
+    expect(calls.every((call) => call.path !== "/api/metadata-action")).toBe(
+      true,
+    );
+    if (["attributes", "security-tags", "settings"].includes(section))
+      expect(
+        calls.some(
+          (call) => call.body.program.function === "metadata.member.list",
+        ),
+      ).toBe(false);
+  },
+);
+
+it("keeps refresh visible and model utilities in a named disclosure that closes after navigation", async () => {
+  const calls = installApi();
+  const options = props({ section: "members", dimensionId: "Account" });
+  const view = render(<MetadataWorkspace {...options} />);
+  await waitFor(() =>
+    expect(screen.getByLabelText("Metadata dimension")).toBeEnabled(),
+  );
+  const toggle = screen.getByRole("button", { name: "Model actions" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(
+    screen.queryByRole("navigation", { name: "Model actions" }),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
+  fireEvent.click(toggle);
+  const actions = screen.getByRole("navigation", { name: "Model actions" });
+  expect(toggle).toHaveAttribute("aria-expanded", "true");
+  expect(within(actions).queryByRole("button", { name: "Refresh" })).toBeNull();
+  expect(
+    within(actions).getByRole("button", { name: "+ Add dimension" }),
+  ).toBeEnabled();
+  expect(
+    within(actions).getByRole("button", { name: "All dimensions" }),
+  ).toBeEnabled();
+  view.rerender(<MetadataWorkspace {...options} section="settings" />);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Model actions" }),
+    ).toHaveAttribute("aria-expanded", "false"),
+  );
+  expect(calls.every((call) => call.path !== "/api/metadata-action")).toBe(
+    true,
+  );
+});
+
+const productDimension = {
+  dimension_id: "Product",
+  name: "Products",
+  model_role: "Custom",
+  status: "Active",
+};
+async function submitProductDimension() {
+  fireEvent.click(
+    await screen.findByRole("button", { name: "+ New dimension" }),
+  );
+  fireEvent.change(screen.getByLabelText("New dimension stable ID"), {
+    target: { value: "Product" },
+  });
+  fireEvent.change(screen.getByLabelText("New dimension name"), {
+    target: { value: "Products" },
+  });
+  const submit = screen.getByRole("button", { name: "Create dimension" });
+  submit.focus();
+  fireEvent.click(submit);
+}
+function installDimensionCreation(
+  options: {
+    visible?: boolean;
+    failRefresh?: boolean;
+    defer?: (body: Call["body"]) => Promise<Response>;
+  } = {},
+) {
+  let created = false;
+  return installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.create") {
+      created = true;
+      return options.defer?.(body) ?? metadataMutationResponse(body);
+    }
+    if (body.program.function === "metadata.dimension.list") {
+      if (created && options.failRefresh)
+        throw new Error("List read interrupted");
+      return response({
+        rows: [
+          ...dimensions,
+          ...(created && options.visible ? [productDimension] : []),
+        ],
+        nextAfterDimensionId: null,
+        metadataRevision: created ? 8 : 7,
+      });
+    }
+  });
+}
+
+it("keeps a created dimension outside the current filter and opens that exact dimension", async () => {
+  installDimensionCreation({ visible: true });
+  const options = props();
+  render(<MetadataWorkspace {...options} />);
+  fireEvent.change(
+    await screen.findByPlaceholderText("Search name, ID or role…"),
+    { target: { value: "Accounts" } },
+  );
+  await submitProductDimension();
+  const result = await screen.findByRole("status", {
+    name: "Dimension creation result",
+  });
+  expect(result).toHaveTextContent("Created ProductsProduct");
+  await waitFor(() =>
+    expect(result).toHaveTextContent("Not in the filtered list."),
+  );
+  expect(result).toHaveFocus();
+  expect(
+    screen.queryByRole("button", { name: "Properties for Products" }),
+  ).toBeNull();
+  fireEvent.click(
+    within(result).getByRole("button", { name: "Open dimension" }),
+  );
+  expect(options.onNavigate).toHaveBeenCalledWith(
+    expect.objectContaining({ section: "members", dimensionId: "Product" }),
+  );
+});
+
+it.each(["write", "read", "none"])(
+  "offers only the current %s access action for a created, hidden dimension",
+  async (access) => {
+    installDimensionCreation();
+    const options = props();
+    render(
+      <MetadataWorkspace
+        {...options}
+        catalog={catalog([
+          ...readFunctions,
+          "metadata.dimension.create",
+          ...(access !== "none"
+            ? ["security.application.dimension-metadata-tags.read"]
+            : []),
+          ...(access === "write"
+            ? ["metadata.dimension.security-string.set"]
+            : []),
+        ])}
+      />,
+    );
+    await submitProductDimension();
+    const result = await screen.findByRole("status", {
+      name: "Dimension creation result",
+    });
+    await waitFor(() =>
+      expect(result).toHaveTextContent(
+        "Not visible in the current dimension list.",
+      ),
+    );
+    expect(
+      within(result).queryByRole("button", { name: "Open dimension" }),
+    ).toBeNull();
+    if (access === "none") {
+      expect(within(result).getAllByRole("button")).toHaveLength(1);
+    } else {
+      fireEvent.click(
+        within(result).getByRole("button", {
+          name:
+            access === "write"
+              ? "Set dimension access"
+              : "View dimension access",
+        }),
+      );
+      expect(options.onNavigate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          section: "settings",
+          dimensionId: "Product",
+        }),
+      );
+    }
+  },
+);
+
+it("retains confirmed creation when refreshing the dimension list fails", async () => {
+  installDimensionCreation({ failRefresh: true });
+  render(<MetadataWorkspace {...props()} />);
+  await submitProductDimension();
+  const result = await screen.findByRole("status", {
+    name: "Dimension creation result",
+  });
+  await waitFor(() =>
+    expect(result).toHaveTextContent(
+      "The dimension list could not be refreshed.",
+    ),
+  );
+  expect(result).toHaveTextContent("Created Products");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "List read interrupted",
+  );
+  expect(screen.queryByText("Unable to create dimension")).toBeNull();
+  fireEvent.click(within(result).getByRole("button", { name: "Dismiss" }));
+  expect(
+    screen.queryByRole("status", { name: "Dimension creation result" }),
+  ).toBeNull();
+});
+
+it.each(["application", "identity"])(
+  "does not publish a late creation result after changing %s",
+  async (kind) => {
+    let release!: (reply: Response) => void;
+    installDimensionCreation({
+      defer: (body) =>
+        new Promise<Response>((resolve) => {
+          release = () => resolve(metadataMutationResponse(body));
+        }),
+    });
+    const options = props();
+    const view = render(<MetadataWorkspace {...options} />);
+    await submitProductDimension();
+    await waitFor(() => expect(release).toBeTypeOf("function"));
+    view.rerender(
+      <MetadataWorkspace
+        {...options}
+        app={kind === "application" ? { ...app, applicationId: "other" } : app}
+        catalog={
+          kind === "identity"
+            ? {
+                ...options.catalog,
+                applicationAccess: {
+                  ...options.catalog.applicationAccess,
+                  subjectId: "other",
+                },
+              }
+            : options.catalog
+        }
+      />,
+    );
+    await act(async () => release(response({ operationId: "created" })));
+    expect(
+      screen.queryByRole("status", { name: "Dimension creation result" }),
+    ).toBeNull();
+  },
+);
+
+it("keeps deliberate focus movement while dimension creation completes", async () => {
+  let release!: (reply: Response) => void;
+  installDimensionCreation({
+    visible: true,
+    defer: (body) =>
+      new Promise<Response>((resolve) => {
+        release = () => resolve(metadataMutationResponse(body));
+      }),
+  });
+  render(
+    <>
+      <button>Independent action</button>
+      <MetadataWorkspace {...props()} />
+    </>,
+  );
+  await submitProductDimension();
+  await waitFor(() => expect(release).toBeTypeOf("function"));
+  const outside = screen.getByRole("button", { name: "Independent action" });
+  outside.focus();
+  await act(async () => release(response({ operationId: "created" })));
+  await screen.findByRole("status", { name: "Dimension creation result" });
+  expect(outside).toHaveFocus();
+});
+
+it("keeps direct dimension access and tag management in place until the user opens the newly visible dimension", async () => {
+  let visible = false;
+  let allowTransition = true;
+  const transitions = vi.fn((action: () => void) => {
+    if (allowTransition) action();
+  });
+  installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.list")
+      return response({
+        rows: [...dimensions, ...(visible ? [productDimension] : [])],
+        nextAfterDimensionId: null,
+        metadataRevision: 7,
+      });
+    if (
+      body.program.function ===
+      "security.application.dimension-metadata-tags.read"
+    ) {
+      expect(body.program.arguments).toEqual({ dimensionId: "Product" });
+      return response({
+        dimensionId: "Product",
+        name: "Products",
+        status: "Active",
+        readTags: [],
+        writeTags: [],
+        securityString: "read=;write=",
+        metadataRevision: 7,
+        securityRevision: 3,
+      });
+    }
+    if (body.program.function === "metadata.security-tag.list")
+      return response({ rows: [], nextAfterTagId: null, metadataRevision: 7 });
+  });
+  function Workspace() {
+    const [destination, setDestination] = useState<MetadataDestination>({
+      section: "settings",
+      dimensionId: "Product",
+    });
+    return (
+      <MetadataWorkspace
+        {...props(destination)}
+        {...destination}
+        onNavigate={setDestination}
+        onRequestTransition={transitions}
+        catalog={catalog([
+          ...readFunctions,
+          "security.application.dimension-metadata-tags.read",
+          "metadata.dimension.security-string.set",
+          "metadata.security-tag.list",
+          "metadata.security-tag.create",
+        ])}
+      />
+    );
+  }
+  render(<Workspace />);
+  await screen.findByRole("heading", { name: "Products", level: 2 });
+  const editor = screen.getByRole("region", {
+    name: "Linked metadata classification",
+  });
+  fireEvent.click(within(editor).getByRole("button", { name: "Manage tags" }));
+  expect(
+    await screen.findByText("New security tag", { exact: true }),
+  ).toBeVisible();
+  fireEvent.click(within(editor).getByRole("button", { name: "Access tags" }));
+  const tagEditor = (
+    await screen.findByRole("button", { name: "Save access tags" })
+  ).closest("article");
+  visible = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  const open = await within(editor).findByRole("button", {
+    name: "Open dimension",
+  });
+  expect(
+    screen.getByRole("button", { name: "Save access tags" }).closest("article"),
+  ).toBe(tagEditor);
+  allowTransition = false;
+  fireEvent.click(open);
+  expect(editor).toBeVisible();
+  allowTransition = true;
+  fireEvent.click(open);
+  expect(
+    await screen.findByRole("searchbox", {
+      name: "Search members",
+    }),
+  ).toBeVisible();
+  expect(editor).not.toBeInTheDocument();
+});
+
+it("keeps one unresolved dimension creation visible and blocks a duplicate launcher across a refreshed snapshot", async () => {
+  let attempts = 0;
+  const calls = installDimensionCreation({
+    defer: async (body) => {
+      attempts++;
+      if (attempts === 1) throw new TypeError("Committed response lost");
+      return metadataMutationResponse(body);
+    },
+  });
+  const options = props();
+  options.catalog = {
+    ...options.catalog,
+    applicationAccess: {
+      ...options.catalog.applicationAccess,
+      authorizationModel: "group_assignments",
+    },
+  };
+  const view = render(<MetadataWorkspace {...options} />);
+  await submitProductDimension();
+  await screen.findByRole("heading", {
+    name: "Dimension creation awaiting confirmation",
+  });
+  expect(
+    screen.getByRole("button", { name: "+ New dimension" }),
+  ).toBeDisabled();
+  view.rerender(
+    <MetadataWorkspace
+      {...options}
+      catalog={{
+        ...options.catalog,
+        revisions: { ...options.catalog.revisions, metadata: 8 },
+      }}
+    />,
+  );
+  const retry = await screen.findByRole("button", {
+    name: "Retry original dimension creation",
+  });
+  await waitFor(() => expect(retry).toBeEnabled());
+  expect(
+    screen.getByRole("button", { name: "+ New dimension" }),
+  ).toBeDisabled();
+  fireEvent.click(retry);
+  expect(
+    await screen.findByRole("status", { name: "Dimension creation result" }),
+  ).toHaveTextContent("Products");
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "+ New dimension" }),
+    ).toBeEnabled(),
+  );
+  const writes = calls.filter(
+    (call) => call.body.program.function === "metadata.dimension.create",
+  );
+  expect(writes).toHaveLength(2);
+  expect(writes[1].body).toEqual(writes[0].body);
+});
+
+it("keeps a completed layout receipt interactive through a delayed or failed catalogue refresh", async () => {
+  const id = "1".repeat(32),
+    generation = "2".repeat(32),
+    activation = "a".repeat(32);
+  const pins = {
+    metadataRevision: 7,
+    dataRevision: 1,
+    policyRevision: 1,
+    schemaEpoch: 1,
+    sourceCommitRevision: 7,
+  };
+  const certificate = {
+    activationEligible: true,
+    validationDigest: "5".repeat(64),
+    pins,
+  };
+  let finishReplacement!: (value: Response) => void;
+  let failCatalogue!: (reason: Error) => void;
+  let dimensionReads = 0;
+  const changedDimensions = [
+    ...dimensions,
+    {
+      dimension_id: "Department",
+      name: "Department",
+      model_role: "Custom",
+      status: "Active",
+    },
+  ];
+  const calls = installApi(({ body }) => {
+    const fn = body.program.function;
+    if (fn === "metadata.dimension.list") {
+      dimensionReads += 1;
+      if (dimensionReads === 2)
+        return new Promise<Response>((_resolve, reject) => {
+          failCatalogue = reject;
+        });
+      return response({
+        rows: dimensionReads > 2 ? changedDimensions : dimensions,
+        nextAfterDimensionId: null,
+        metadataRevision: dimensionReads > 2 ? 8 : 7,
+      });
+    }
+    if (fn.endsWith("replace.read"))
+      return new Promise<Response>((resolve) => {
+        finishReplacement = resolve;
+      });
+    if (fn.endsWith("activate.read"))
+      return response({
+        activationId: activation,
+        requestId: id,
+        targetGenerationId: generation,
+        status: "Activated",
+        stateVersion: 1,
+        targetSchemaEpoch: 2,
+        sourceProjectionGeneration: 1,
+        targetProjectionGeneration: 2,
+        certificate,
+        dependencyDecisions: [],
+        errorCode: null,
+        receipt: {
+          activationId: activation,
+          requestId: id,
+          schemaEpoch: 2,
+          projectionGeneration: 2,
+          committedRevision: 8,
+          historyPreserved: true,
+          addedDimensionId: "Department",
+        },
+      });
+  });
+  const replacement = {
+    busy: false,
+    pending: false,
+    closeRecorded: vi.fn(),
+    recorded: {
+      owner: "owner",
+      acknowledgement: {
+        requestId: id,
+        targetGenerationId: generation,
+        status: "Accepted",
+      },
+      details: {
+        dimensionName: "Department",
+        planDigest: "3".repeat(64),
+        previewDigest: "4".repeat(64),
+        coordinateCount: 3,
+      },
+    },
+  } as unknown as ReturnType<typeof layoutRequests.useLayoutReplacementRequest>;
+  vi.spyOn(layoutRequests, "useLayoutReplacementRequest").mockReturnValue(
+    replacement,
+  );
+  const currentCatalog = catalog([
+    ...readFunctions,
+    "metadata.dimension.create",
+    "metadata.layout.populated.replace.read",
+    "metadata.layout.populated.activate.read",
+    "metadata.layout.populated.activate.request",
+  ]);
+  render(<MetadataWorkspace {...props()} catalog={currentCatalog} />);
+  await screen.findByRole("button", { name: "Accounts Account" });
+  const close = screen.getByRole("button", { name: "Close request view" });
+  close.focus();
+  await act(async () =>
+    finishReplacement(
+      response({
+        requestId: id,
+        targetGenerationId: generation,
+        status: "Validated",
+        stateVersion: 1,
+        planDigest: "3".repeat(64),
+        previewDigest: "4".repeat(64),
+        expectedCoordinateCount: 3,
+        stagedCoordinateCount: 3,
+        automaticProgressionSupported: true,
+        errorCode: null,
+        materialization: null,
+        activationId: activation,
+        pins,
+        dependencyDecisions: [],
+        certificate,
+      }),
+    ),
+  );
+  await waitFor(() => expect(dimensionReads).toBe(2));
+  expect(screen.getByRole("heading", { name: "Model updated" })).toBeVisible();
+  expect(close.closest("[inert]")).toBeNull();
+  expect(close).toHaveFocus();
+  await act(async () => failCatalogue(new Error("Catalogue read unavailable")));
+  expect(
+    await screen.findByText("The model could not be refreshed."),
+  ).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Model updated" })).toBeVisible();
+  expect(close.closest("[inert]")).toBeNull();
+  expect(close).toHaveFocus();
+  const retry = screen.getByRole("button", { name: "Refresh" });
+  retry.focus();
+  fireEvent.click(retry);
+  expect(
+    await screen.findByRole("button", { name: "Department Department" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByText("The model could not be refreshed."),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Model updated" })).toBeVisible();
+  expect(retry).toHaveFocus();
+  expect(dimensionReads).toBe(3);
+  expect(calls.every((call) => call.path === "/api/read")).toBe(true);
+});
+
+it("offers direct hierarchy entry only with its required reads and preserves the original member entry", async () => {
+  installApi();
+  const options = props();
+  const { rerender } = render(<MetadataWorkspace {...options} />);
+  const member = await screen.findByRole("button", {
+    name: "Accounts Account",
+  });
+  expect(
+    screen.queryByRole("button", { name: "Hierarchy for Accounts" }),
+  ).toBeNull();
+  fireEvent.click(member);
+  expect(options.onNavigate).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      section: "members",
+      dimensionId: "Account",
+    }),
+  );
+  const withHierarchy = catalog([
+    ...readFunctions,
+    "metadata.relationship.list",
+  ]);
+  rerender(<MetadataWorkspace {...options} catalog={withHierarchy} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Hierarchy for Accounts" }),
+  );
+  expect(options.onNavigate).toHaveBeenLastCalledWith({
+    section: "tree",
+    dimensionId: "Account",
+    memberId: undefined,
+    relationshipId: undefined,
+    hierarchyId: undefined,
+  });
+});
+
+it("does not reuse a dimension caption across an identity boundary while new reads are pending", async () => {
+  let reads = 0;
+  let release: ((value: Response) => void) | undefined;
+  installApi(({ body }) => {
+    if (body.program.function !== "metadata.dimension.list") return;
+    reads += 1;
+    if (reads > 1)
+      return new Promise<Response>((resolve) => {
+        release = resolve;
+      });
+  });
+  const options = props({ section: "members", dimensionId: "Account" });
+  const { rerender } = render(<MetadataWorkspace {...options} />);
+  await screen.findByRole("table", { name: "Member attribute grid" });
+  expect(
+    screen.getByRole("heading", { name: "Accounts", level: 1 }),
+  ).toBeInTheDocument();
+  const next = catalog();
+  next.applicationAccess = {
+    ...next.applicationAccess,
+    subjectId: "different-user",
+  };
+  rerender(<MetadataWorkspace {...options} catalog={next} />);
+  await waitFor(() => expect(release).toBeTypeOf("function"));
+  expect(
+    screen.queryByRole("heading", { name: "Accounts", level: 1 }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("heading", { name: "Account", level: 1 }),
+  ).toBeInTheDocument();
+  await act(async () =>
+    release!(
+      response({
+        rows: dimensions.map((row) => ({
+          ...row,
+          name:
+            row.dimension_id === "Account"
+              ? "Current authorized accounts"
+              : row.name,
+        })),
+        nextAfterDimensionId: null,
+        metadataRevision: 7,
+      }),
+    ),
+  );
+  expect(
+    await screen.findByRole("heading", {
+      name: "Current authorized accounts",
+      level: 1,
+    }),
+  ).toBeInTheDocument();
+});
+
+it("drops the remembered caption when the completed dimension read no longer contains its ID", async () => {
+  let missing = false;
+  installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.list" && missing)
+      return response({
+        rows: [],
+        nextAfterDimensionId: null,
+        metadataRevision: 7,
+      });
+  });
+  render(
+    <MetadataWorkspace
+      {...props({ section: "members", dimensionId: "Account" })}
+    />,
+  );
+  await screen.findByRole("table", { name: "Member attribute grid" });
+  expect(
+    screen.getByRole("heading", { name: "Accounts", level: 1 }),
+  ).toBeInTheDocument();
+  missing = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("heading", { name: "This dimension is unavailable" });
+  expect(
+    screen.queryByRole("heading", { name: "Accounts", level: 1 }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("heading", { name: "Account", level: 1 }),
+  ).toBeInTheDocument();
+});
+
+it("keeps lifted attribute authoring subject to the canvas read-error gate and restores it only after a successful refresh", async () => {
+  let fail = false;
+  const calls = installApi(({ body }) => {
+    if (body.program.function === "metadata.dimension.list" && fail)
+      throw new Error("Current model read failed");
+    if (body.program.function === "metadata.attribute-definition.list")
+      return response({
+        rows: [],
+        nextAfterAttributeId: null,
+        metadataRevision: 7,
+      });
+  });
+  render(
+    <MetadataWorkspace
+      {...props({ section: "members", dimensionId: "Account" })}
+      catalog={catalog([
+        ...readFunctions,
+        "metadata.attribute-definition.list",
+        "metadata.attribute-definition.create",
+      ])}
+    />,
+  );
+  const add = await screen.findByRole("button", { name: "Manage attributes" });
+  await waitFor(() => expect(add).toBeEnabled());
+  fail = true;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByText("Current model read failed");
+  expect(add).toBeDisabled();
+  fireEvent.click(add);
+  expect(
+    screen.queryByRole("complementary", { name: "Attribute setup" }),
+  ).toBeNull();
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(add).toBeEnabled());
+  fireEvent.click(add);
+  expect(
+    await screen.findByRole("complementary", { name: "Attribute setup" }),
+  ).toBeVisible();
+  expect(calls.every((call) => call.path !== "/api/metadata-action")).toBe(
+    true,
+  );
 });

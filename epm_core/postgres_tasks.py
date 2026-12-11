@@ -25,6 +25,7 @@ _TASK_ID = re.compile(
     r"d:[0-9a-f]{64}|"
     r"[hy]:[0-9a-f]{32}/[A-Za-z0-9][A-Za-z0-9._:@/-]{0,299})")
 _MAX_VISIBILITY_SCAN = 10_000
+TASK_SELECTION_LIMIT = 100
 
 
 class TaskEventRecord(TypedDict):
@@ -69,7 +70,7 @@ _TASK_STATE_JOIN = """CROSS JOIN LATERAL (
 ) recovery CROSS JOIN LATERAL (
     SELECT CASE
         WHEN recovery.recovery_state IS NOT NULL
-          OR t.status IN ('Failed','Interrupted','Rejected','Stale','NeedsInspection')
+          OR t.status IN ('Failed','Interrupted','Rejected','Stale','NeedsInspection','PartiallySucceeded')
             THEN 'attention'
         WHEN t.status IN ('Accepted','Waiting','Queued','Claimed','Running','InterruptRequested','Cancelling')
             THEN 'inProgress'
@@ -107,19 +108,44 @@ class PostgresTaskService:
 
     @lock_busy_boundary
     def list(self, scope: ApplicationScope, *, after_sequence: int = 0,
-             limit: int = 100, attention_only: bool = False) -> dict:
+             limit: int = 100, attention_only: bool = False,
+             include_calculation_steps: bool = True,
+             task_ids: list[str] | None = None) -> dict:
         if (not isinstance(scope, ApplicationScope)
                 or type(after_sequence) is not int or after_sequence < 0
                 or type(limit) is not int or not 1 <= limit <= 500
-                or type(attention_only) is not bool):
+                or type(attention_only) is not bool
+                or type(include_calculation_steps) is not bool):
             raise ValueError("A scoped bounded task cursor is required")
+        if task_ids is not None and (
+                not isinstance(task_ids, list) or not 1 <= len(task_ids) <= TASK_SELECTION_LIMIT
+                or any(not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id)
+                       for task_id in task_ids)
+                or len(set(task_ids)) != len(task_ids)):
+            raise ValueError("TASK_LIST_SELECTION_INVALID")
+        selection_filter = "AND t.task_id=ANY(%s)" if task_ids is not None else ""
+        selection_parameters = (task_ids,) if task_ids is not None else ()
         with connect_postgres(self.dsn, row_factory=dict_row) as db:
             with db.transaction():
                 PostgresNumericFactStore._set_scope(db, scope)
+                PostgresAccessChecker.lock_directory_membership_for_assignment(db)
                 PostgresAccessChecker.lock_workspace(db, scope.workspace_id)
                 PostgresAccessChecker.check_in_transaction(
                     db, self.identity, scope, "read")
                 administrator = self._authorized(db, scope, "admin")
+                step_filter,step_parameters='',()
+                if not include_calculation_steps:
+                    from .postgres_application_rule_workflow import PostgresApplicationRuleWorkflowStore
+                    relation=PostgresApplicationRuleWorkflowStore(
+                        self.dsn,identity=self.identity).task_step_query_in_transaction(db,scope)
+                    if relation is not None:
+                        query,step_parameters=relation
+                        # An actionable child stays visible even before its
+                        # parent has observed the failure or interruption.
+                        step_filter=("AND NOT (t.source_family='Job' "
+                            "AND progress.progress_state<>'attention' AND EXISTS ("
+                            "SELECT 1 FROM ("+query+") calculation_step "
+                            "WHERE calculation_step.job_id=t.source_id))")
                 rows = db.execute(f"""SELECT t.task_id,t.sequence,t.task_class,
                     t.source_family,t.source_id,t.function_name,t.resource_class,t.status,
                     t.interruptible,t.rerun_supported,t.human_occurrence_id,
@@ -132,10 +158,13 @@ class PostgresTaskService:
                         OR (t.issuer=%s AND t.subject_id=%s))
                     AND (%s=0 OR t.sequence<%s)
                     AND (NOT %s OR progress.progress_state='attention')
+                    {selection_filter}
+                    {step_filter}
                     ORDER BY t.sequence DESC LIMIT %s""",
                     (scope.workspace_id, scope.application_id, administrator,
                      self.identity.issuer, self.identity.subject_id, after_sequence,
-                     after_sequence, attention_only, _MAX_VISIBILITY_SCAN + 1)).fetchall()
+                     after_sequence, attention_only, *selection_parameters, *step_parameters,
+                     _MAX_VISIBILITY_SCAN + 1)).fetchall()
                 visible = []
                 # Workflow tasks still require the current assignment check.
                 # The SQL predicate only removes rows known to be invisible.
@@ -150,7 +179,7 @@ class PostgresTaskService:
                     raise ValueError("TASK_VISIBILITY_SEARCH_INCOMPLETE")
                 # Never use an invisible task as a public cursor boundary.
                 next_sequence = page[-1]["sequence"] if page else after_sequence
-                return {"tasks": [self._task_row(row) for row in page],
+                return {"tasks": self._task_rows(db, scope, page),
                         "nextSequence": next_sequence,
                         "hasMore": has_more}
 
@@ -165,6 +194,7 @@ class PostgresTaskService:
         with connect_postgres(self.dsn, row_factory=dict_row) as db:
             with db.transaction():
                 PostgresNumericFactStore._set_scope(db, scope)
+                PostgresAccessChecker.lock_directory_membership_for_assignment(db)
                 PostgresAccessChecker.lock_workspace(db, scope.workspace_id)
                 PostgresAccessChecker.check_in_transaction(
                     db, self.identity, scope, "read")
@@ -190,7 +220,7 @@ class PostgresTaskService:
                     (scope.workspace_id, scope.application_id, task_id,
                      after_event, event_limit + 1)).fetchall()
                 page = events[:event_limit]
-                result = self._task_row(row)
+                result = self._task_rows(db, scope, [row])[0]
                 result["events"] = [self._event_row(event) for event in page]
                 result["nextEvent"] = (page[-1]["event_ordinal"] if page
                                        else after_event)
@@ -497,6 +527,37 @@ class PostgresTaskService:
         if value is None:
             raise ValueError("UNKNOWN_TASK_STATUS")
         return value
+
+    def _task_rows(self, db, scope, rows) -> list[dict]:
+        # Only the returned page is enriched. Native owners control disclosure;
+        # task-administrator access is not authority to read another user's run.
+        from .postgres_application_rule_workflow import PostgresApplicationRuleWorkflowStore
+        rule_ids = [row['source_id'] for row in rows
+                    if row['source_family'] == 'ApplicationRuleWorkflow'
+                    and (row['issuer'], row['subject_id']) ==
+                        (self.identity.issuer, self.identity.subject_id)]
+        subjects = (PostgresApplicationRuleWorkflowStore(self.dsn, identity=self.identity)
+                    .task_subjects_in_transaction(db, scope, rule_ids)
+                    if rule_ids else {})
+        job_ids=[row['source_id'] for row in rows if row['source_family']=='Job']
+        steps=(PostgresApplicationRuleWorkflowStore(self.dsn,identity=self.identity)
+               .task_step_links_in_transaction(db,scope,job_ids) if job_ids else {})
+        from .postgres_application_schedules import PostgresApplicationSchedules
+        occurrence_ids=[row['source_id'] for row in rows
+                        if row['source_family']=='ApplicationScheduleOccurrence']
+        schedules=(PostgresApplicationSchedules(self.dsn,identity=self.identity)
+            .task_links_in_transaction(db,scope,occurrence_ids) if occurrence_ids else {})
+        result=[]
+        for row in rows:
+            task=dict(self._task_row(row),subject=(subjects.get(row['source_id'])
+                if row['source_family']=='ApplicationRuleWorkflow' else None))
+            if row['source_family']=='ApplicationScheduleOccurrence':
+                task.update(schedules.get(row['source_id'],
+                    {'subject':None,'relatedCalculation':None}))
+            elif row['source_family']=='Job':
+                task['relatedCalculation']=steps.get(row['source_id'])
+            result.append(task)
+        return result
 
     @staticmethod
     def _task_row(row) -> dict:

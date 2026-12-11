@@ -1,7 +1,20 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  MetadataPlacementPreview,
+  PlacementMemberIdentity,
+} from "./MetadataPlacementPreview";
+import { validMetadataDescription, validMetadataText } from "./metadata-create";
+import { MetadataTextInput, MetadataTextArea } from "./MetadataTextField";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { metadataViewOwner } from "./metadata-view-memory";
+import { useViewMemory } from "./view-memory";
 import { ApiError, readProgram } from "./api";
-import { MetadataMemberGrid } from "./MetadataMemberGrid";
-import { validMetadataText } from "./MetadataCreate";
+import { COMPLETE_METADATA_PAGE_SIZE } from "./metadata-data";
+import { MetadataHierarchyTree } from "./MetadataHierarchyTree";
+import {
+  MetadataMemberGrid,
+  type MemberCreationNotice,
+} from "./MetadataMemberGrid";
+
 import { MetadataSecurityStringEditor } from "./MetadataSecurityStringEditor";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { usePreservedDraft } from "./unsaved-work";
@@ -35,17 +48,9 @@ import {
   placementApply,
   useHierarchyPlacementRecovery,
   type HierarchyPatchPreview,
+  type HierarchyPatchChange,
   type PlacementDraftAction,
 } from "./hierarchy-placement-recovery";
-
-type HierarchyPatchChange =
-  | {
-      action: "Create";
-      relationshipId: string;
-      parentMemberId: string;
-      childMemberId: string;
-    }
-  | { action: "Deactivate"; relationshipId: string };
 
 type HierarchyPatchArguments = {
   dimensionId: string;
@@ -162,8 +167,10 @@ export function MetadataRelationships({
   onEditMemberSecurityString,
   securityBusy,
   creationDisabled,
-  mode = "all",
+  memberCreationNotice,
+  mode = "relationships",
   showViewToggle = true,
+  readReady = true,
 }: {
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
@@ -178,15 +185,19 @@ export function MetadataRelationships({
   onSelectedMemberIdChange?: (
     memberId: string,
     relationshipId?: string,
+    hierarchyId?: string,
   ) => void;
   onRequestTransition?: (action: () => void) => void;
   onEditMemberSecurityString?: (member: Member) => void;
   securityBusy?: boolean;
   creationDisabled?: boolean;
-  mode?: "members" | "relationships" | "tree" | "all";
+  memberCreationNotice?: MemberCreationNotice;
+  mode?: "members" | "relationships" | "tree";
   showViewToggle?: boolean;
+  readReady?: boolean;
 }) {
   const mutationIntentKey = useStableMutationIntentKey("relationship-ui");
+  const placementFieldId = useId();
   const [storedRelationships, setRelationships] = useState<
     MetadataRelationship[]
   >([]);
@@ -230,12 +241,18 @@ export function MetadataRelationships({
   );
   const relationships =
     loadedContext === relationshipContext ? storedRelationships : [];
-  const visibleHierarchyMembers =
-    loadedContext === relationshipContext ? hierarchyMembers : [];
-  const explicitMemberIds = new Set(
-    visibleHierarchyMembers
-      .filter((row) => row.status === "Active")
-      .map((row) => row.memberId),
+  const visibleHierarchyMembers = useMemo(
+    () => (loadedContext === relationshipContext ? hierarchyMembers : []),
+    [loadedContext, relationshipContext, hierarchyMembers],
+  );
+  const explicitMemberIds = useMemo(
+    () =>
+      new Set(
+        visibleHierarchyMembers
+          .filter((row) => row.status === "Active")
+          .map((row) => row.memberId),
+      ),
+    [visibleHierarchyMembers],
   );
   const hierarchyActive =
     !canReadHierarchies || selectedHierarchy?.status === "Active";
@@ -250,7 +267,11 @@ export function MetadataRelationships({
   const [placementAction, setPlacementAction] =
     useState<PlacementDraftAction>("create");
   const [sourceRelationshipId, setSourceRelationshipId] = useState("");
-  const [patchPreview, setPatchPreview] = useState<{
+  const [placementView, setPlacementView] = useState<
+    "properties" | "change" | null
+  >(null);
+  const [storedPatchPreview, setPatchPreview] = useState<{
+    context: string;
     arguments: HierarchyPatchArguments;
     result: HierarchyPatchPreview;
   } | null>(null);
@@ -258,25 +279,95 @@ export function MetadataRelationships({
     useState("");
   const selectedRelationshipId =
     routedRelationshipId ?? internalSelectedRelationshipId;
-  const [statusReviewed, setStatusReviewed] = useState(false);
+
   const [propertyDraft, setPropertyDraft] = useState<RelationshipDraft | null>(
     null,
   );
-  const [renameReviewed, setRenameReviewed] = useState(false);
-  const [describeReviewed, setDescribeReviewed] = useState(false);
-  const [reviewedBuild, setReviewedBuild] = useState<string | null>(null);
-  const buildPin = JSON.stringify([
-    relationshipContext,
-    metadataRevision,
-    selectedHierarchy?.hierarchyId,
-    selectedHierarchy?.stateToken,
-  ]);
-  const buildReviewed = reviewedBuild === buildPin;
+
   const [draftRevision, setDraftRevision] = useState(metadataRevision);
   const propertyDraftRef = useRef(propertyDraft);
   propertyDraftRef.current = propertyDraft;
   const readGeneration = useRef(0);
-  const [busy, setBusy] = useState(false);
+  const [refreshAfterCommit, setRefreshAfterCommit] = useState<{
+    view: string;
+    message: string;
+    metadataRevision: number | null;
+    phase: "pending" | "failed";
+  } | null>(null);
+  const refreshPendingForCurrentView =
+    refreshAfterCommit?.view === relationshipContext &&
+    refreshAfterCommit.phase === "pending";
+  const refreshFailedForCurrentView =
+    refreshAfterCommit?.view === relationshipContext &&
+    refreshAfterCommit.phase === "failed" &&
+    refreshAfterCommit.metadataRevision === metadataRevision;
+  const relationshipReadOwner = JSON.stringify([
+    relationshipContext,
+    metadataRevision,
+    readReady,
+    !refreshPendingForCurrentView,
+    !refreshFailedForCurrentView,
+  ]);
+  const currentReadOwner = useRef(relationshipReadOwner);
+  currentReadOwner.current = relationshipReadOwner;
+  const [relationshipRead, setRelationshipRead] = useState<{
+    owner: string;
+    status: "loading" | "ready" | "failed";
+  } | null>(null);
+  const readingRelationships =
+    !refreshFailedForCurrentView &&
+    (!readReady ||
+      refreshPendingForCurrentView ||
+      relationshipRead?.owner !== relationshipReadOwner ||
+      relationshipRead.status === "loading");
+  const [previewLoadingContext, setPreviewLoadingContext] = useState<
+    string | null
+  >(null);
+  const previewRequest = useRef<AbortController | null>(null);
+  const previewAttempt = useRef<{ context: string } | null>(null);
+  const [previewFailureContext, setPreviewFailureContext] = useState<
+    string | null
+  >(null);
+  const previewFocusOrigin = useRef<HTMLElement | null>(null);
+  const placementPreviewContext = JSON.stringify([
+    placementView === "change",
+    relationshipContext,
+    catalog?.applicationAccess.role,
+    catalog?.revisions.capability,
+    Boolean(catalog?.functions["metadata.hierarchy.relationships.preview"]),
+    Boolean(catalog?.functions["metadata.hierarchy.relationships.apply"]),
+    metadataRevision,
+    relationshipRevision,
+    draftRevision,
+    selectedHierarchy?.hierarchyId,
+    selectedHierarchy?.stateToken,
+    relationshipId,
+    parentMemberId,
+    childMemberId,
+    placementAction,
+    sourceRelationshipId,
+  ]);
+  // Identity changes even when a context leaves and subsequently returns to
+  // the same values. An old read must never become current again.
+  const currentPreview = useRef({ context: placementPreviewContext });
+  if (currentPreview.current.context !== placementPreviewContext)
+    currentPreview.current = { context: placementPreviewContext };
+  const patchPreview =
+    storedPatchPreview?.context === placementPreviewContext
+      ? storedPatchPreview
+      : null;
+  const previewBusy = previewLoadingContext === placementPreviewContext;
+  const busy = readingRelationships || previewBusy;
+  useEffect(() => {
+    setPatchPreview(null);
+    setPreviewFailureContext(null);
+    setPreviewLoadingContext(null);
+    return () => {
+      previewRequest.current?.abort();
+      previewAttempt.current = null;
+      previewFocusOrigin.current = null;
+    };
+  }, [placementPreviewContext]);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
   const resultStatus = useRef<HTMLParagraphElement>(null);
@@ -284,18 +375,72 @@ export function MetadataRelationships({
   const activeView = useRef(relationshipContext);
   activeView.current = relationshipContext;
   async function refreshRelationshipWorkspace() {
-    await onChanged();
-    if (activeView.current === relationshipContext)
-      setRelationshipRefresh((previous) => previous + 1);
-  }
-  function refreshAfterCommit(message: string) {
+    // The model refresh and the following hierarchy read are one loading
+    // sequence. A pre-commit read must not republish the invalidated snapshot.
+    if (activeView.current !== relationshipContext) {
+      await onChanged();
+      return;
+    }
+    const generation = ++readGeneration.current;
+    readAbort.current?.abort();
     setRelationshipRevision(null);
-    const view = activeView.current;
-    void Promise.resolve()
-      .then(refreshRelationshipWorkspace)
-      .catch(() => {
-        if (activeView.current === view) setError(message);
-      });
+    setError("");
+    setRelationshipRead({ owner: relationshipReadOwner, status: "loading" });
+    try {
+      await onChanged();
+      if (
+        generation === readGeneration.current &&
+        activeView.current === relationshipContext
+      )
+        setRelationshipRefresh((previous) => previous + 1);
+    } catch (reason) {
+      if (
+        generation !== readGeneration.current ||
+        activeView.current !== relationshipContext
+      )
+        return;
+      setRelationshipRead({ owner: relationshipReadOwner, status: "failed" });
+      throw reason;
+    }
+  }
+  function refreshCurrentHierarchy(message: string) {
+    // Confirmation immediately fences reads that started before the commit.
+    readGeneration.current += 1;
+    readAbort.current?.abort();
+    // Publish cleared editor state before the parent can replace this view.
+    setRefreshAfterCommit({
+      view: activeView.current,
+      message,
+      metadataRevision,
+      phase: "pending",
+    });
+  }
+  // A confirmed destination is a navigation hint, not a retained operation.
+  // Keep it through a parent-model publication that remounts this workspace.
+  const emptyRecordedSelection = {
+    context: "",
+    memberId: "",
+    relationshipId: "",
+    hierarchyId: "",
+    previousMemberId: "",
+    previousRelationshipId: "",
+    minimumMetadataRevision: 0,
+  };
+  const [recordedSelection, rememberRecordedSelection] = useViewMemory(
+    metadataViewOwner(app, catalog, dimensionId, hierarchySelection),
+    "metadata-recorded-placement-selection",
+    emptyRecordedSelection,
+  );
+  const recordedPlacement = useRef<typeof recordedSelection | null>(null);
+  recordedPlacement.current = recordedSelection.context
+    ? recordedSelection
+    : null;
+  function setRecordedPlacement(value: typeof recordedSelection | null) {
+    rememberRecordedSelection(() => {
+      // The shared setter rejects callbacks from a departed owner/unmount.
+      recordedPlacement.current = value;
+      return value || emptyRecordedSelection;
+    });
   }
   const placementRecovery = useHierarchyPlacementRecovery(
     app,
@@ -305,21 +450,34 @@ export function MetadataRelationships({
       catalog?.applicationAccess.role,
       catalog?.revisions.capability,
     ]),
-    ({ action, preview }, source) => {
+    (
+      { action, preview, destination, metadataRevision: sourceRevision },
+      source,
+    ) => {
+      setRecordedPlacement({
+        context: relationshipContext,
+        ...destination,
+        hierarchyId: preview.hierarchyId,
+        previousMemberId: currentSelection.current.memberId,
+        previousRelationshipId: currentSelection.current.relationshipId,
+        minimumMetadataRevision: sourceRevision + 1,
+      });
       const label =
         action === "move" ? "move" : action === "copy" ? "copy" : "creation";
       setResult(
         source === "receipt"
           ? `The original placement ${label} was recorded.`
-          : `The reviewed placement ${label} was applied atomically.`,
+          : `The placement ${label} was applied.`,
       );
+      focusReceiptResult.current = true;
       if (patchPreview?.result.previewToken === preview.previewToken) {
+        setPlacementView(null);
         setPlacementAction("create");
         setSourceRelationshipId("");
         setRelationshipId("");
         setPatchPreview(null);
       }
-      refreshAfterCommit(
+      refreshCurrentHierarchy(
         "Placement recorded. Refresh the model to see the current hierarchy.",
       );
     },
@@ -356,17 +514,14 @@ export function MetadataRelationships({
           if (fields[field] === attempt.fields[field]) delete fields[field];
         return Object.keys(fields).length ? { ...current, fields } : null;
       });
-      setStatusReviewed(false);
-      setRenameReviewed(false);
-      setDescribeReviewed(false);
-      setReviewedBuild(null);
+
       focusReceiptResult.current = source === "receipt";
       setResult(
         source === "receipt"
           ? "The original relationship change was recorded."
-          : "The reviewed relationship change was applied.",
+          : "The relationship change was applied.",
       );
-      refreshAfterCommit(
+      refreshCurrentHierarchy(
         "Relationship change recorded. Refresh the model to see the current placement.",
       );
     },
@@ -381,15 +536,13 @@ export function MetadataRelationships({
     ]),
     dimensionId,
     (_attempt, source) => {
-      setStatusReviewed(false);
-      setReviewedBuild(null);
       focusReceiptResult.current = source === "receipt";
       setResult(
         source === "receipt"
           ? "The original hierarchy build was recorded."
-          : "The reviewed hierarchy was built.",
+          : "The hierarchy was built.",
       );
-      refreshAfterCommit(
+      refreshCurrentHierarchy(
         "Hierarchy build recorded. Refresh the model to see the current closure.",
       );
     },
@@ -401,12 +554,19 @@ export function MetadataRelationships({
     propertyRecovery.pending ||
     buildRecovery.busy ||
     buildRecovery.pending;
+  const outcomeReadSettled = Boolean(
+    refreshFailedForCurrentView ||
+      (readReady &&
+        !refreshPendingForCurrentView &&
+        relationshipRead?.owner === relationshipReadOwner &&
+        relationshipRead.status !== "loading"),
+  );
   useEffect(() => {
-    if (result && focusReceiptResult.current) {
+    if (result && focusReceiptResult.current && outcomeReadSettled) {
       focusReceiptResult.current = false;
       return focusWhenInteractive(resultStatus.current);
     }
-  }, [result]);
+  }, [result, outcomeReadSettled]);
   const [editorMode, setEditorMode] = useState<"grid" | "board">(
     mode === "tree" ? "board" : "grid",
   );
@@ -415,12 +575,157 @@ export function MetadataRelationships({
     relationshipId?: string;
   } | null>(null);
   const [internalSelectedMemberId, setInternalSelectedMemberId] = useState("");
-  const [expandedMemberIds, setExpandedMemberIds] = useState<Set<string>>(
-    new Set(),
-  );
   const [relationshipMemberChooser, setRelationshipMemberChooser] = useState<
     "parent" | "child" | null
   >(null);
+  const placementPropertiesOpen = placementView === "properties";
+  const placementChangeOpen = placementView === "change";
+  const placementChangeHeading = useRef<HTMLElement>(null);
+  const placementChangeTitle = useRef<HTMLHeadingElement>(null);
+  const placementChildPicker = useRef<HTMLButtonElement>(null);
+  const placementParentPicker = useRef<HTMLButtonElement>(null);
+  const completedPlacementPicker = useRef<"parent" | "child">("parent");
+  const placementApplyButton = useRef<HTMLButtonElement>(null);
+  const pendingPlacementChoice = useRef<{
+    action: "move" | "copy";
+    relationship: MetadataRelationship;
+    origin: HTMLButtonElement;
+  } | null>(null);
+  const placementPropertiesTitle = useRef<HTMLHeadingElement>(null);
+  const placementPropertiesHeading = useRef<HTMLElement>(null);
+  const placementPropertiesLaunch = useRef<HTMLButtonElement>(null);
+  const placementStartLaunch = useRef<HTMLButtonElement>(null);
+  const placementContinueLaunch = useRef<HTMLButtonElement>(null);
+  const placementOrigin = useRef<HTMLElement | null>(null);
+  const placementFocus = useRef<"open" | "preview" | "return" | null>(null);
+  useEffect(() => {
+    setPlacementView(null);
+    placementFocus.current = null;
+    placementOrigin.current = null;
+    pendingPlacementChoice.current = null;
+    setRelationshipMemberChooser(null);
+  }, [relationshipContext, mode]);
+  function openPlacementProperties(event: {
+    currentTarget: HTMLButtonElement;
+  }) {
+    placementOrigin.current = event.currentTarget;
+    placementFocus.current = "open";
+    setPlacementView("properties");
+  }
+  function closePlacementView() {
+    placementFocus.current = "return";
+    setPlacementView(null);
+  }
+  useEffect(() => {
+    const action = placementFocus.current;
+    if (!action) return;
+    placementFocus.current = null;
+    if (action === "preview" && placementChangeOpen) {
+      const target = !childMemberId
+        ? placementChildPicker.current
+        : !parentMemberId
+          ? placementParentPicker.current
+          : completedPlacementPicker.current === "child"
+            ? placementChildPicker.current
+            : placementParentPicker.current;
+      target?.focus();
+      target?.scrollIntoView?.({ block: "center" });
+    } else if (action === "open" && placementView) {
+      const heading = placementChangeOpen
+        ? placementChangeHeading
+        : placementPropertiesHeading;
+      const title = placementChangeOpen
+        ? placementChangeTitle
+        : placementPropertiesTitle;
+      heading.current?.scrollIntoView?.({ block: "start" });
+      title.current?.focus({ preventScroll: true });
+      title.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (action === "return" && !placementView) {
+      const origin = placementOrigin.current;
+      if (origin?.isConnected) origin.focus();
+      else
+        (
+          placementContinueLaunch.current ||
+          placementStartLaunch.current ||
+          placementPropertiesLaunch.current
+        )?.focus();
+    }
+  }, [placementView, relationshipMemberChooser]);
+  useEffect(() => {
+    const origin = previewFocusOrigin.current;
+    if (
+      !origin ||
+      previewBusy ||
+      (!patchPreview && previewFailureContext !== placementPreviewContext)
+    )
+      return;
+    previewFocusOrigin.current = null;
+    if (
+      placementChangeOpen &&
+      (document.activeElement === origin ||
+        document.activeElement === document.body)
+    ) {
+      const target = patchPreview ? placementApplyButton.current : origin;
+      target?.focus();
+      target?.scrollIntoView?.({ block: "center" });
+    }
+  }, [
+    patchPreview,
+    placementChangeOpen,
+    previewBusy,
+    previewFailureContext,
+    placementPreviewContext,
+  ]);
+  function openPlacementChange(
+    origin?: HTMLElement,
+    next: "open" | "preview" = "open",
+  ) {
+    if (origin) placementOrigin.current = origin;
+    placementFocus.current = next;
+    setPlacementView("change");
+  }
+  function startPlacement(origin: HTMLButtonElement) {
+    const start = () => {
+      setPlacementAction("create");
+      setSourceRelationshipId("");
+      setRelationshipId(newHiddenRelationshipId());
+      setParentMemberId("");
+      setChildMemberId("");
+      invalidateCreate();
+      openPlacementChange(origin, "preview");
+    };
+    if (onRequestTransition && propertyDraft) onRequestTransition(start);
+    else start();
+  }
+  function discardPlacement() {
+    if (changeBlocked) return;
+    setRelationshipId("");
+    setParentMemberId("");
+    setChildMemberId("");
+    setPlacementAction("create");
+    setSourceRelationshipId("");
+    invalidateCreate();
+    setError("");
+    if (!propertyDraft) setDraftRevision(metadataRevision);
+    closePlacementView();
+  }
+  function choosePlacementDestination(
+    action: "move" | "copy",
+    origin: HTMLButtonElement,
+  ) {
+    if (!selectedRelationship) return;
+    const choose = () => {
+      pendingPlacementChoice.current = {
+        action,
+        relationship: selectedRelationship,
+        origin,
+      };
+      setRelationshipMemberChooser("parent");
+    };
+    if (onRequestTransition && (relationshipId || propertyDraft))
+      onRequestTransition(choose);
+    else choose();
+  }
 
   const canRead = Boolean(catalog?.functions["metadata.relationship.list"]);
   const canSetStatus = Boolean(
@@ -438,44 +743,54 @@ export function MetadataRelationships({
   const canSetOperator = Boolean(
     catalog?.functions["metadata.relationship.aggregation-operator.set"],
   );
-  const snapshotCurrent = Boolean(
-    metadataRevision !== null &&
+  const relationshipSnapshotCurrent = Boolean(
+    readReady &&
+      !refreshPendingForCurrentView &&
+      !refreshFailedForCurrentView &&
+      metadataRevision !== null &&
+      relationshipRead?.owner === relationshipReadOwner &&
+      relationshipRead.status === "ready" &&
       loadedContext === relationshipContext &&
-      relationshipRevision === metadataRevision &&
-      draftRevision === metadataRevision,
+      relationshipRevision === metadataRevision,
   );
-  const activeMembers = members.filter(
-    (member) =>
-      member.status === "Active" &&
-      hierarchyActive &&
-      (!canReadHierarchies ||
-        (loadedContext === relationshipContext &&
-          (selectedHierarchy?.membershipMode !== "explicit" ||
-            explicitMemberIds.has(member.member_id)))),
+  const snapshotCurrent =
+    relationshipSnapshotCurrent && draftRevision === metadataRevision;
+  const membershipState = relationshipSnapshotCurrent
+    ? "ready"
+    : readingRelationships
+      ? "loading"
+      : "unavailable";
+  // Preserve snapshot identity across unrelated renders. The attribute grid
+  // uses fresh member rows to retry incomplete reads after a model refresh.
+  const activeMembers = useMemo(
+    () =>
+      members.filter(
+        (member) =>
+          member.status === "Active" &&
+          hierarchyActive &&
+          (!canReadHierarchies ||
+            (loadedContext === relationshipContext &&
+              (selectedHierarchy?.membershipMode !== "explicit" ||
+                explicitMemberIds.has(member.member_id)))),
+      ),
+    [
+      members,
+      hierarchyActive,
+      canReadHierarchies,
+      loadedContext,
+      relationshipContext,
+      selectedHierarchy?.membershipMode,
+      explicitMemberIds,
+    ],
   );
   const activeRelationships = relationships.filter(
     (relationship) => relationship.status === "Active",
   );
-  const placedChildren = new Set(
-    activeRelationships.map((relationship) => relationship.child_member_id),
-  );
-  const placedMembers = new Set(
-    activeRelationships.flatMap((relationship) => [
-      relationship.parent_member_id,
-      relationship.child_member_id,
-    ]),
-  );
-  const rootMembers = activeMembers.filter(
-    (member) => !placedChildren.has(member.member_id),
-  );
-  const unplacedMembers = activeMembers.filter(
-    (member) => !placedMembers.has(member.member_id),
-  );
   const createValid = Boolean(
     snapshotCurrent &&
       validMetadataText(relationshipId) &&
-      parentMemberId &&
-      childMemberId &&
+      activeMembers.some((member) => member.member_id === parentMemberId) &&
+      activeMembers.some((member) => member.member_id === childMemberId) &&
       parentMemberId !== childMemberId &&
       !relationships.some(
         (relationship) => relationship.relationship_id === relationshipId,
@@ -583,8 +898,8 @@ export function MetadataRelationships({
   const describeValid = Boolean(
     snapshotCurrent &&
       selectedRelationship &&
-      relationshipShort.length <= 500 &&
-      relationshipSemantic.length <= 10000 &&
+      validMetadataDescription(relationshipShort, 500) &&
+      validMetadataDescription(relationshipSemantic, 10000) &&
       (relationshipShort !== baseProperties.shortDescription ||
         relationshipSemantic !== baseProperties.detailedDescription),
   );
@@ -603,9 +918,7 @@ export function MetadataRelationships({
       placementAction,
       sourceRelationshipId,
       selectedRelationshipId,
-      statusReviewed,
-      renameReviewed,
-      describeReviewed,
+
       editorMode,
       internalSelectedMemberId,
     },
@@ -620,14 +933,47 @@ export function MetadataRelationships({
       propertyDraftRef.current = draft.propertyDraft;
       setPropertyDraft(draft.propertyDraft);
       setSelectedRelationshipId(draft.selectedRelationshipId);
-      setStatusReviewed(false);
-      setRenameReviewed(false);
-      setDescribeReviewed(false);
-      setReviewedBuild(null);
+
       setEditorMode(draft.editorMode);
       setInternalSelectedMemberId(draft.internalSelectedMemberId);
     },
   );
+
+  useEffect(() => {
+    if (!refreshAfterCommit || refreshAfterCommit.phase !== "pending") return;
+    const pending = refreshAfterCommit;
+    if (activeView.current !== pending.view) {
+      setRefreshAfterCommit((current) =>
+        current === pending ? null : current,
+      );
+      return;
+    }
+    void refreshRelationshipWorkspace().then(
+      () => {
+        setRefreshAfterCommit((current) =>
+          current === pending ? null : current,
+        );
+      },
+      () => {
+        if (activeView.current === pending.view) setError(pending.message);
+        setRefreshAfterCommit((current) =>
+          current === pending ? { ...pending, phase: "failed" } : current,
+        );
+      },
+    );
+  }, [refreshAfterCommit]);
+
+  const previousParentReadReady = useRef(readReady);
+  useEffect(() => {
+    const recoveredParent = readReady && !previousParentReadReady.current;
+    previousParentReadReady.current = readReady;
+    if (recoveredParent)
+      setRefreshAfterCommit((current) =>
+        current?.phase === "failed" && current.view === relationshipContext
+          ? null
+          : current,
+      );
+  }, [readReady, relationshipContext]);
 
   useEffect(() => {
     setRelationships([]);
@@ -641,14 +987,10 @@ export function MetadataRelationships({
     setPatchPreview(null);
     setDraftRevision(metadataRevision);
     setSelectedRelationshipId("");
-    setStatusReviewed(false);
-    setRenameReviewed(false);
-    setDescribeReviewed(false);
-    setReviewedBuild(null);
+
     setError("");
     setResult("");
     setInternalSelectedMemberId("");
-    setExpandedMemberIds(new Set());
   }, [
     app?.workspaceId,
     app?.applicationId,
@@ -671,9 +1013,7 @@ export function MetadataRelationships({
       setPlacementAction("create");
       setSourceRelationshipId("");
       setPatchPreview(null);
-      setRenameReviewed(false);
-      setDescribeReviewed(false);
-      setReviewedBuild(null);
+
       setDraftRevision(metadataRevision);
     }
   }, [selectedHierarchy?.hierarchyId]);
@@ -712,7 +1052,6 @@ export function MetadataRelationships({
         relationship.child_member_id === effectiveSelectedMemberId,
     );
     setSelectedRelationshipId(nextPlacement?.relationship_id || "");
-    setStatusReviewed(false);
   }, [
     effectiveSelectedMemberId,
     relationships,
@@ -721,25 +1060,15 @@ export function MetadataRelationships({
   ]);
 
   useEffect(() => {
-    setRenameReviewed(false);
-    setDescribeReviewed(false);
-  }, [selectedRelationship?.relationship_id, relationshipRevision]);
-
-  useEffect(() => {
-    setParentMemberId((current) =>
-      activeMembers.some((member) => member.member_id === current)
-        ? current
-        : activeMembers[0]?.member_id || "",
-    );
-    setChildMemberId((current) =>
-      activeMembers.some((member) => member.member_id === current)
-        ? current
-        : activeMembers[1]?.member_id || activeMembers[0]?.member_id || "",
-    );
-  }, [members, loadedContext, relationshipContext]);
-
-  useEffect(() => {
-    if (canRead && app && dimensionId && metadataRevision !== null)
+    if (
+      readReady &&
+      !refreshPendingForCurrentView &&
+      !refreshFailedForCurrentView &&
+      canRead &&
+      app &&
+      dimensionId &&
+      metadataRevision !== null
+    )
       void readRelationships();
     return () => {
       readGeneration.current += 1;
@@ -755,17 +1084,22 @@ export function MetadataRelationships({
     hierarchySelection,
     hierarchyContext,
     relationshipRefresh,
+    readReady,
+    refreshPendingForCurrentView,
+    refreshFailedForCurrentView,
   ]);
 
   useEffect(() => {
-    setStatusReviewed(false);
-    setRenameReviewed(false);
-    setDescribeReviewed(false);
-    setReviewedBuild(null);
     if (!relationshipId && !propertyDraft) setDraftRevision(metadataRevision);
   }, [metadataRevision]);
 
   function invalidateCreate() {
+    previewRequest.current?.abort();
+    currentPreview.current = { context: placementPreviewContext };
+    previewAttempt.current = null;
+    previewFocusOrigin.current = null;
+    setPreviewLoadingContext(null);
+    setPreviewFailureContext(null);
     setPatchPreview(null);
     setResult("");
   }
@@ -775,14 +1109,21 @@ export function MetadataRelationships({
     child: string,
     action: PlacementDraftAction = "create",
     sourceId = "",
+    origin?: HTMLElement,
   ) {
     if (!parent || !child || parent === child) return;
-    setParentMemberId(parent);
-    setChildMemberId(child);
-    setPlacementAction(action);
-    setSourceRelationshipId(action === "create" ? "" : sourceId);
-    setRelationshipId(newHiddenRelationshipId());
-    invalidateCreate();
+    const prepare = () => {
+      setParentMemberId(parent);
+      setChildMemberId(child);
+      setPlacementAction(action);
+      setSourceRelationshipId(action === "create" ? "" : sourceId);
+      setRelationshipId(newHiddenRelationshipId());
+      invalidateCreate();
+      openPlacementChange(origin);
+    };
+    if (onRequestTransition && (relationshipId || propertyDraft))
+      onRequestTransition(prepare);
+    else prepare();
   }
 
   function placementLabel(relationship: MetadataRelationship) {
@@ -805,26 +1146,41 @@ export function MetadataRelationships({
     });
   }
 
+  function commitSelection(
+    memberId: string,
+    placementId: string,
+    notify: boolean,
+  ) {
+    currentSelection.current = {
+      ...currentSelection.current,
+      memberId,
+      relationshipId: placementId,
+    };
+    if (placementId !== selectedRelationshipId) setPropertyDraft(null);
+    if (selectedMemberId === undefined) setInternalSelectedMemberId(memberId);
+    if (notify) {
+      if (mode === "members" && placementId)
+        onSelectedMemberIdChange?.(
+          memberId,
+          placementId,
+          selectedHierarchy?.hierarchyId || hierarchySelection || undefined,
+        );
+      else onSelectedMemberIdChange?.(memberId, placementId || undefined);
+    }
+    setSelectedRelationshipId(placementId);
+  }
+
   function selectMember(
     memberId: string,
     relationship?: MetadataRelationship,
     notify = true,
+    accepted?: () => void,
   ) {
     const placementId = relationship?.relationship_id || "";
     const applySelection = () => {
-      currentSelection.current = {
-        ...currentSelection.current,
-        memberId,
-        relationshipId: placementId,
-      };
-      if (placementId !== selectedRelationshipId) setPropertyDraft(null);
-      if (selectedMemberId === undefined) setInternalSelectedMemberId(memberId);
-      if (notify)
-        onSelectedMemberIdChange?.(memberId, placementId || undefined);
-      setSelectedRelationshipId(placementId);
-      setStatusReviewed(false);
-      setRenameReviewed(false);
-      setDescribeReviewed(false);
+      if (notify) setRecordedPlacement(null);
+      commitSelection(memberId, placementId, notify);
+      accepted?.();
     };
     // Placements have independent drafts even when they share a child member
     // and therefore the same route. Guard before changing any local state.
@@ -838,134 +1194,28 @@ export function MetadataRelationships({
     else applySelection();
   }
 
-  function toggleExpanded(memberId: string) {
-    setExpandedMemberIds((current) => {
-      const next = new Set(current);
-      if (next.has(memberId)) next.delete(memberId);
-      else next.add(memberId);
-      return next;
-    });
-  }
-
-  function hierarchyNode(
-    memberId: string,
-    ancestry: Set<string>,
-    placement?: MetadataRelationship,
-  ): ReactNode {
-    const member = activeMembers.find((item) => item.member_id === memberId);
-    if (!member || ancestry.has(memberId)) return null;
-    const next = new Set(ancestry).add(memberId);
-    const childPlacements = activeRelationships.filter(
-      (item) => item.parent_member_id === memberId,
-    );
-    const expanded = expandedMemberIds.has(memberId);
-    return (
-      <li
-        key={placement?.relationship_id || `root/${memberId}`}
-        role="treeitem"
-        aria-expanded={childPlacements.length > 0 ? expanded : undefined}
-      >
-        <div className="hierarchy-tree-row">
-          {childPlacements.length > 0 ? (
-            <button
-              type="button"
-              className="hierarchy-disclosure"
-              onClick={() => toggleExpanded(memberId)}
-              aria-label={`${expanded ? "Collapse" : "Expand"} ${member.name}`}
-            >
-              {expanded ? "−" : "+"}
-            </button>
-          ) : (
-            <span className="hierarchy-disclosure-spacer" aria-hidden="true" />
-          )}
-          <button
-            type="button"
-            className={`hierarchy-tree-node ${
-              effectiveSelectedMemberId === memberId &&
-              (!placement ||
-                selectedRelationshipId === placement.relationship_id)
-                ? "selected"
-                : ""
-            }`}
-            draggable
-            onDragStart={() =>
-              setDraggedPlacement({
-                memberId,
-                ...(placement
-                  ? { relationshipId: placement.relationship_id }
-                  : {}),
-              })
-            }
-            onDragEnd={() => setDraggedPlacement(null)}
-            onDragOver={(event) => event.preventDefault()}
-            onDrop={(event) => {
-              event.preventDefault();
-              if (!draggedPlacement) return;
-              const source = draggedPlacement.relationshipId
-                ? relationships.find(
-                    (item) =>
-                      item.relationship_id === draggedPlacement.relationshipId,
-                  )
-                : undefined;
-              prepareRelationship(
-                memberId,
-                draggedPlacement.memberId,
-                source ? "move" : "create",
-                source?.relationship_id,
-              );
-              setDraggedPlacement(null);
-            }}
-            onClick={() => selectMember(memberId, placement)}
-            onKeyDown={(event) => {
-              if (event.key === "ArrowRight" && childPlacements.length > 0) {
-                event.preventDefault();
-                setExpandedMemberIds((current) =>
-                  new Set(current).add(memberId),
-                );
-              }
-              if (event.key === "ArrowLeft" && childPlacements.length > 0) {
-                event.preventDefault();
-                setExpandedMemberIds((current) => {
-                  const nextIds = new Set(current);
-                  nextIds.delete(memberId);
-                  return nextIds;
-                });
-              }
-            }}
-            aria-label={`Select ${member.name} in hierarchy${placement ? ` under ${members.find((item) => item.member_id === placement.parent_member_id)?.name || placement.parent_member_id}` : ""}`}
-          >
-            <strong>{member.name}</strong>
-            <small>{member.member_id}</small>
-          </button>
-        </div>
-        {childPlacements.length > 0 && expanded && (
-          <ul role="group">
-            {childPlacements.map((childPlacement) =>
-              hierarchyNode(
-                childPlacement.child_member_id,
-                next,
-                childPlacement,
-              ),
-            )}
-          </ul>
-        )}
-      </li>
-    );
-  }
-
   async function readRelationships() {
-    if (!app || !dimensionId || !canRead) return;
+    if (
+      !app ||
+      !dimensionId ||
+      !canRead ||
+      !readReady ||
+      refreshPendingForCurrentView ||
+      refreshFailedForCurrentView ||
+      currentReadOwner.current !== relationshipReadOwner
+    )
+      return;
     const generation = ++readGeneration.current;
-    setBusy(true);
+    setRelationshipRead({ owner: relationshipReadOwner, status: "loading" });
     setError("");
+    readAbort.current?.abort();
+    const controller = new AbortController();
+    readAbort.current = controller;
     try {
       const scope = {
         workspaceId: app.workspaceId,
         applicationId: app.applicationId,
       };
-      readAbort.current?.abort();
-      const controller = new AbortController();
-      readAbort.current = controller;
       if (hierarchySelection && !canReadHierarchies)
         throw new Error("Named hierarchy read access is unavailable.");
       let selected: MetadataHierarchy | undefined;
@@ -982,7 +1232,11 @@ export function MetadataRelationships({
               controller.signal,
             ),
         );
-        if (generation !== readGeneration.current || controller.signal.aborted)
+        if (
+          generation !== readGeneration.current ||
+          controller.signal.aborted ||
+          currentReadOwner.current !== relationshipReadOwner
+        )
           return;
         setHierarchyCatalogue({
           context: hierarchyContext,
@@ -1013,6 +1267,12 @@ export function MetadataRelationships({
           nodes = membership.rows;
         }
       }
+      if (
+        generation !== readGeneration.current ||
+        controller.signal.aborted ||
+        currentReadOwner.current !== relationshipReadOwner
+      )
+        return;
       const collected =
         selected?.status === "Inactive"
           ? { rows: [], finalPage: { metadataRevision } }
@@ -1027,20 +1287,60 @@ export function MetadataRelationships({
                   controller.signal,
                 ),
               selected?.hierarchyId,
+              COMPLETE_METADATA_PAGE_SIZE,
             );
-      if (generation !== readGeneration.current || controller.signal.aborted)
+      if (
+        generation !== readGeneration.current ||
+        controller.signal.aborted ||
+        currentReadOwner.current !== relationshipReadOwner
+      )
         return;
       setHierarchyMembers(nodes);
       setLoadedContext(relationshipContext);
       const found = collected.rows;
       setRelationships(found);
       setRelationshipRevision(collected.finalPage.metadataRevision);
-      setExpandedMemberIds(
-        new Set(found.map((relationship) => relationship.parent_member_id)),
-      );
+      setRelationshipRead({ owner: relationshipReadOwner, status: "ready" });
       // Refresh data without replacing a more recent selection. A member can
       // have several parent placements, so preserve the exact surviving one.
       const latestSelection = currentSelection.current;
+      const recorded = recordedPlacement.current;
+      const recordedRevisionCurrent = Boolean(
+        recorded &&
+          collected.finalPage.metadataRevision !== null &&
+          collected.finalPage.metadataRevision >=
+            recorded.minimumMetadataRevision,
+      );
+      const recordedReadCurrent = Boolean(
+        recorded &&
+          recorded.context === relationshipContext &&
+          selected?.hierarchyId === recorded.hierarchyId &&
+          recordedRevisionCurrent,
+      );
+      // An older read cannot consume a destination created by a later commit.
+      if (
+        recorded &&
+        (recorded.context !== relationshipContext || recordedRevisionCurrent)
+      )
+        setRecordedPlacement(null);
+      if (
+        recorded &&
+        recordedReadCurrent &&
+        !propertyDraftRef.current &&
+        latestSelection.memberId === recorded.previousMemberId &&
+        latestSelection.relationshipId === recorded.previousRelationshipId
+      ) {
+        const destination = found.find(
+          (row) =>
+            row.relationship_id === recorded.relationshipId &&
+            row.child_member_id === recorded.memberId &&
+            row.status === "Active",
+        );
+        if (destination) {
+          commitSelection(recorded.memberId, destination.relationship_id, true);
+          return;
+        }
+      }
       const selectedMemberAfterRead = latestSelection.members.some(
         (member) => member.member_id === latestSelection.memberId,
       )
@@ -1060,12 +1360,13 @@ export function MetadataRelationships({
           : undefined);
       if (!propertyDraftRef.current)
         selectMember(selectedMemberAfterRead, selectedPlacement, false);
-      setStatusReviewed(false);
-      setRenameReviewed(false);
-      setDescribeReviewed(false);
-      setReviewedBuild(null);
     } catch (reason) {
-      if (generation !== readGeneration.current) return;
+      if (
+        generation !== readGeneration.current ||
+        controller.signal.aborted ||
+        currentReadOwner.current !== relationshipReadOwner
+      )
+        return;
       if (
         reason instanceof ApiError &&
         (reason.kind === "authorization" ||
@@ -1088,15 +1389,11 @@ export function MetadataRelationships({
           ? reason.message
           : "Unable to read relationships",
       );
-    } finally {
-      if (generation === readGeneration.current) setBusy(false);
+      setRelationshipRead({ owner: relationshipReadOwner, status: "failed" });
     }
   }
 
-  async function executePropertyChange(
-    functionName: RelationshipEdit,
-    confirmation: string,
-  ) {
+  async function executePropertyChange(functionName: RelationshipEdit) {
     const actorId = catalog?.applicationAccess.subjectId;
     if (
       !app ||
@@ -1105,8 +1402,7 @@ export function MetadataRelationships({
       metadataRevision === null ||
       busy ||
       changeBlocked ||
-      !snapshotCurrent ||
-      !window.confirm(confirmation)
+      !snapshotCurrent
     )
       return;
     const fields = Object.fromEntries(
@@ -1128,10 +1424,7 @@ export function MetadataRelationships({
     };
     setError("");
     setResult("");
-    setStatusReviewed(false);
-    setRenameReviewed(false);
-    setDescribeReviewed(false);
-    setReviewedBuild(null);
+
     await propertyRecovery.submit(
       metadataActionBody(
         app,
@@ -1162,9 +1455,7 @@ export function MetadataRelationships({
       metadataRevision === null ||
       busy ||
       changeBlocked ||
-      !snapshotCurrent ||
-      !buildReviewed ||
-      !window.confirm(`Build the reviewed ${dimensionId} hierarchy?`)
+      !snapshotCurrent
     )
       return;
     const args = {
@@ -1175,7 +1466,7 @@ export function MetadataRelationships({
       expectedMetadataRevision: metadataRevision,
       ...(stateToken !== null ? { expectedStateToken: stateToken } : {}),
     };
-    setReviewedBuild(null);
+
     setError("");
     setResult("");
     await buildRecovery.submit(
@@ -1199,9 +1490,11 @@ export function MetadataRelationships({
     );
   }
 
-  async function previewPlacementChangeset() {
+  async function previewPlacementChangeset(retryOrigin?: HTMLElement) {
     if (
       !app ||
+      !placementChangeOpen ||
+      relationshipMemberChooser ||
       busy ||
       changeBlocked ||
       !hierarchyPatchValid ||
@@ -1216,7 +1509,17 @@ export function MetadataRelationships({
       expectedMetadataRevision: metadataRevision,
       expectedHierarchyStateToken: selectedHierarchy.stateToken,
     };
-    setBusy(true);
+    previewRequest.current?.abort();
+    const controller = new AbortController();
+    previewRequest.current = controller;
+    const context = currentPreview.current;
+    previewAttempt.current = context;
+    previewFocusOrigin.current = retryOrigin ?? null;
+    const isCurrent = () =>
+      !controller.signal.aborted &&
+      previewRequest.current === controller &&
+      currentPreview.current === context;
+    setPreviewLoadingContext(placementPreviewContext);
     setError("");
     setResult("");
     try {
@@ -1227,19 +1530,42 @@ export function MetadataRelationships({
         },
         "metadata.hierarchy.relationships.preview",
         args,
+        controller.signal,
       );
-      setPatchPreview({ arguments: args, result: preview });
+      if (!isCurrent()) return;
+      setPreviewFailureContext(null);
+      setPatchPreview({
+        context: placementPreviewContext,
+        arguments: args,
+        result: preview,
+      });
     } catch (reason) {
+      if (!isCurrent()) return;
       setPatchPreview(null);
+      setPreviewFailureContext(placementPreviewContext);
       setError(
         reason instanceof Error
           ? reason.message
           : "Unable to preview the hierarchy placement changeset.",
       );
     } finally {
-      setBusy(false);
+      if (isCurrent()) setPreviewLoadingContext(null);
     }
   }
+
+  // The exact draft identity owns one automatic read. Failure waits for an
+  // explicit retry; rerenders and unrelated state changes must not poll.
+  useEffect(() => {
+    if (
+      placementChangeOpen &&
+      !relationshipMemberChooser &&
+      hierarchyPatchValid &&
+      !busy &&
+      !changeBlocked &&
+      previewAttempt.current !== currentPreview.current
+    )
+      void previewPlacementChangeset();
+  });
 
   async function applyPlacementChangeset() {
     const actorId = catalog?.applicationAccess.subjectId;
@@ -1247,6 +1573,7 @@ export function MetadataRelationships({
       !app ||
       !actorId ||
       !patchPreview ||
+      !hierarchyPatchValid ||
       !snapshotCurrent ||
       busy ||
       changeBlocked
@@ -1256,18 +1583,8 @@ export function MetadataRelationships({
       ...patchPreview.arguments,
       previewToken: patchPreview.result.previewToken,
     };
-    const parentName =
-      members.find((member) => member.member_id === parentMemberId)?.name ||
-      parentMemberId;
-    const childName =
-      members.find((member) => member.member_id === childMemberId)?.name ||
-      childMemberId;
-    if (
-      !window.confirm(
-        `${placementAction === "move" ? "Move" : placementAction === "copy" ? "Copy" : "Create"} the reviewed placement ${childName} under ${parentName}?`,
-      )
-    )
-      return;
+    const created = args.changes.find((change) => change.action === "Create");
+    if (!created) return;
     setError("");
     setResult("");
     await placementRecovery.submit(
@@ -1285,6 +1602,10 @@ export function MetadataRelationships({
       {
         action: placementAction,
         actorId,
+        destination: {
+          memberId: created.childMemberId,
+          relationshipId: created.relationshipId,
+        },
         preview: patchPreview.result,
         metadataRevision: args.expectedMetadataRevision,
       },
@@ -1308,11 +1629,35 @@ export function MetadataRelationships({
           members={members}
           relationships={relationships}
           metadataRevision={metadataRevision}
+          hierarchyId={selectedHierarchy?.hierarchyId || hierarchySelection}
+          relationshipsReady={
+            readReady && loadedContext === relationshipContext
+          }
+          placementContext={{
+            label:
+              selectedHierarchy?.name ||
+              hierarchySelection ||
+              "Default hierarchy",
+            state: error
+              ? "unavailable"
+              : readingRelationships || loadedContext !== relationshipContext
+                ? "loading"
+                : selectedHierarchy?.status === "Inactive"
+                  ? "inactive"
+                  : "ready",
+            includedMemberIds:
+              selectedHierarchy?.membershipMode === "explicit"
+                ? explicitMemberIds
+                : undefined,
+          }}
           selectedMemberId={effectiveSelectedMemberId}
+          selectedRelationshipId={selectedRelationshipId}
           onSelectedMember={selectMember}
           onChanged={onChanged}
           onEditSecurityString={onEditMemberSecurityString}
           securityBusy={securityBusy}
+          creationDisabled={creationDisabled}
+          memberCreationNotice={memberCreationNotice}
           mode="members"
         />
       </section>
@@ -1321,33 +1666,36 @@ export function MetadataRelationships({
 
   return (
     <section
-      className="metadata-create"
+      className="metadata-create metadata-relationships-workspace embedded"
       aria-labelledby="metadata-relationships-heading"
+      data-placement-properties={placementPropertiesOpen ? "open" : undefined}
+      data-placement-change={placementChangeOpen ? "open" : undefined}
     >
       <div className="section-heading-row">
         <div>
-          <small>VERSIONED HIERARCHY</small>
-          <h3 id="metadata-relationships-heading">
+          <h3 id="metadata-relationships-heading" className="sr-only">
             {mode === "relationships"
               ? "Hierarchy placements"
               : mode === "tree"
                 ? "Hierarchy tree"
                 : "Relationships"}
           </h3>
-          <p>
-            Edit parent-child placements in the grid or tree. Both views share
-            one reviewed draft and the fixed core publishes the hierarchy
-            atomically.
-          </p>
         </div>
-        <span className="automatic-read-status">
-          {busy ? "Refreshing relationships…" : "Loaded automatically"}
-        </span>
+        {readingRelationships && !canReadHierarchies && (
+          <span className="automatic-read-status" role="status">
+            Refreshing relationships…
+          </span>
+        )}
       </div>
       {error && (
         <div className="inline-error" role="alert">
           {error}
         </div>
+      )}
+      {result && (
+        <p role="status" tabIndex={-1} ref={resultStatus}>
+          {result}
+        </p>
       )}
       <MetadataReceiptRecovery
         object="placement"
@@ -1364,7 +1712,6 @@ export function MetadataRelationships({
         recovery={propertyRecovery}
         onClose={() => {
           if (propertyRecovery.closeRecovery()) {
-            setRelationshipRevision(null);
             void refreshRelationshipWorkspace().catch(() =>
               setError(
                 "Refresh the model before reviewing another relationship change.",
@@ -1378,13 +1725,13 @@ export function MetadataRelationships({
         recovery={buildRecovery}
         onClose={() => {
           if (buildRecovery.closeRecovery())
-            refreshAfterCommit(
+            refreshCurrentHierarchy(
               "Refresh the model before reviewing another hierarchy build.",
             );
         }}
       />
-      {relationshipRevision !== null && (
-        <p role="status">
+      {relationshipSnapshotCurrent && (
+        <p role="status" className={snapshotCurrent ? "sr-only" : undefined}>
           {relationships.length} current relationships
           {!snapshotCurrent && " · refresh the dimension/member snapshot"}
         </p>
@@ -1393,24 +1740,20 @@ export function MetadataRelationships({
         <div className="inline-error" role="status">
           <p>
             Metadata changed since this draft began. Your entries are retained;
-            review them against the current model before saving.
+            update this draft to the current model before saving.
           </p>
           <button
             type="button"
             onClick={() => {
               setDraftRevision(metadataRevision);
-              setStatusReviewed(false);
-              setRenameReviewed(false);
-              setDescribeReviewed(false);
-              setReviewedBuild(null);
             }}
           >
-            Review against current metadata
+            Update draft to current model
           </button>
         </div>
       )}
       {canReadHierarchies && (
-        <>
+        <div className="metadata-hierarchy-bar">
           <label>
             Hierarchy
             <select
@@ -1448,32 +1791,376 @@ export function MetadataRelationships({
           </label>
           {selectedHierarchy && (
             <p role="status">
-              {selectedHierarchy.membershipMode === "explicit"
-                ? `${visibleHierarchyMembers.filter((row) => row.status === "Active").length} declared members, including isolated roots`
-                : "All active dimension members"}{" "}
-              ·{" "}
-              {selectedHierarchy.current &&
-              selectedHierarchy.builtMetadataRevision === metadataRevision
-                ? "hierarchy build is current"
-                : "hierarchy build is not current"}
+              {membershipState !== "ready" ? (
+                membershipState === "loading" ? (
+                  "Loading hierarchy members…"
+                ) : (
+                  "Hierarchy members unavailable"
+                )
+              ) : (
+                <>
+                  {selectedHierarchy.membershipMode === "explicit"
+                    ? `${visibleHierarchyMembers.filter((row) => row.status === "Active").length} declared members`
+                    : "All active members"}
+                  {" · "}
+                  {selectedHierarchy.current &&
+                  selectedHierarchy.builtMetadataRevision === metadataRevision
+                    ? "Build current"
+                    : "Build not current"}
+                </>
+              )}
             </p>
           )}
-          <MetadataHierarchyEditor
-            key={`${hierarchyContext}:${selectedHierarchy?.hierarchyId || "none"}`}
-            app={app}
-            catalog={catalog}
-            dimensionId={dimensionId}
-            metadataRevision={metadataRevision}
-            hierarchy={selectedHierarchy}
-            hierarchies={hierarchies}
-            members={members}
-            memberships={visibleHierarchyMembers}
-            current={snapshotCurrent && !changeBlocked}
-            onChanged={refreshRelationshipWorkspace}
-          />
-        </>
+          {canBuild &&
+            hierarchyActive &&
+            (selectedHierarchy || relationshipRevision !== null) && (
+              <div className="reviewed-inline-action">
+                <button
+                  disabled={busy || changeBlocked || !snapshotCurrent}
+                  onClick={() => void buildHierarchy()}
+                >
+                  Build hierarchy
+                </button>
+              </div>
+            )}
+          {canPatchRelationships && hierarchyActive && !relationshipId && (
+            <button
+              type="button"
+              disabled={
+                busy ||
+                changeBlocked ||
+                !snapshotCurrent ||
+                activeMembers.length < 2
+              }
+              ref={placementStartLaunch}
+              onClick={(event) => startPlacement(event.currentTarget)}
+            >
+              Add placement…
+            </button>
+          )}
+          {!selectedRelationship && relationships.length > 0 && (
+            <button
+              type="button"
+              ref={placementPropertiesLaunch}
+              onClick={openPlacementProperties}
+            >
+              Placement properties
+            </button>
+          )}
+          {relationshipId && !placementChangeOpen && (
+            <button
+              type="button"
+              ref={placementContinueLaunch}
+              onClick={(event) => openPlacementChange(event.currentTarget)}
+            >
+              Continue placement change
+            </button>
+          )}
+          {hierarchyCatalogue?.context === hierarchyContext && (
+            <MetadataHierarchyEditor
+              key={`${hierarchyContext}:${selectedHierarchy?.hierarchyId || "none"}`}
+              app={app}
+              catalog={catalog}
+              dimensionId={dimensionId}
+              metadataRevision={metadataRevision}
+              hierarchy={selectedHierarchy}
+              hierarchies={hierarchies}
+              members={members}
+              memberships={visibleHierarchyMembers}
+              membershipState={membershipState}
+              current={snapshotCurrent && !changeBlocked}
+              onChanged={refreshRelationshipWorkspace}
+            />
+          )}
+        </div>
       )}
-      {showViewToggle && (mode === "all" || mode === "relationships") && (
+      {!canReadHierarchies &&
+        !selectedRelationship &&
+        relationships.length > 0 && (
+          <button
+            type="button"
+            ref={placementPropertiesLaunch}
+            onClick={openPlacementProperties}
+          >
+            Placement properties
+          </button>
+        )}
+      <section
+        className="metadata-placement-properties"
+        hidden={!placementPropertiesOpen}
+        aria-label="Placement properties and access"
+      >
+        <header
+          className="metadata-placement-properties-heading"
+          ref={placementPropertiesHeading}
+        >
+          <button type="button" onClick={closePlacementView}>
+            Back to {editorMode === "board" ? "hierarchy" : "relationships"}
+          </button>
+          <div>
+            <h3 tabIndex={-1} ref={placementPropertiesTitle}>
+              {selectedRelationship
+                ? placementLabel(selectedRelationship)
+                : "Choose a placement"}
+            </h3>
+            {selectedRelationship && (
+              <p>
+                {selectedRelationship.relationship_id} ·{" "}
+                {selectedHierarchy?.name || "Default hierarchy"}
+              </p>
+            )}
+          </div>
+        </header>
+        {selectedRelationship && (
+          <dl className="metadata-placement-readonly">
+            {selectedRelationship.semantic_description &&
+              selectedRelationship.semantic_description !==
+                baseProperties.detailedDescription && (
+                <>
+                  <dt>Legacy semantic description</dt>
+                  <dd>{selectedRelationship.semantic_description}</dd>
+                </>
+              )}
+            {!canSetStatus && (
+              <>
+                <dt>Status</dt>
+                <dd>{selectedRelationship.status}</dd>
+              </>
+            )}
+            {!canRename && (
+              <>
+                <dt>Name</dt>
+                <dd>{baseProperties.name}</dd>
+              </>
+            )}
+            {!canSetOperator && (
+              <>
+                <dt>Aggregation operator</dt>
+                <dd>
+                  {baseProperties.aggregationOperatorOverride ||
+                    "Inherit member operator"}
+                </dd>
+              </>
+            )}
+            {!canDescribe && (
+              <>
+                <dt>Short description</dt>
+                <dd>{baseProperties.shortDescription || "—"}</dd>
+                <dt>Detailed description</dt>
+                <dd>{baseProperties.detailedDescription || "—"}</dd>
+              </>
+            )}
+          </dl>
+        )}
+        {canSetStatus && relationships.length > 0 && (
+          <fieldset
+            className="metadata-placement-status"
+            disabled={changeBlocked}
+          >
+            <legend>Relationship status</legend>
+            <div className="metadata-create-fields">
+              <label>
+                Relationship
+                <select
+                  value={selectedRelationship?.relationship_id || ""}
+                  onChange={(event) => {
+                    const selected = relationships.find(
+                      (item) => item.relationship_id === event.target.value,
+                    );
+                    if (selected)
+                      selectMember(selected.child_member_id, selected);
+                  }}
+                >
+                  {!selectedRelationship && (
+                    <option value="">
+                      {routedRelationshipId !== undefined
+                        ? "Unavailable placement"
+                        : "Choose a placement"}
+                    </option>
+                  )}
+                  {relationships.map((relationship) => (
+                    <option
+                      key={relationship.relationship_id}
+                      value={relationship.relationship_id}
+                    >
+                      {placementLabel(relationship)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                New status
+                <select
+                  value={selectedStatus}
+                  onChange={(event) => {
+                    editProperty(
+                      "status",
+                      event.target.value as "Active" | "Inactive",
+                    );
+                  }}
+                >
+                  <option>Active</option>
+                  <option>Inactive</option>
+                </select>
+              </label>
+            </div>
+            <div className="reviewed-inline-action">
+              <button
+                disabled={busy || changeBlocked || !statusValid}
+                onClick={() =>
+                  void executePropertyChange("metadata.relationship.status.set")
+                }
+              >
+                Set relationship status
+              </button>
+            </div>
+          </fieldset>
+        )}
+        {selectedRelationship &&
+          (canRename || canDescribe || canSetOperator) && (
+            <fieldset
+              className="metadata-placement-editor"
+              disabled={changeBlocked}
+            >
+              <legend>Selected placement editor</legend>
+              {canRename && (
+                <div className="maintenance-action">
+                  <label>
+                    Relationship display name
+                    <MetadataTextInput
+                      aria-label="Relationship display name"
+                      value={relationshipName}
+                      limit={200}
+                      onValueChange={(value) => {
+                        editProperty("name", value);
+
+                        setResult("");
+                      }}
+                    />
+                  </label>
+                  <div className="reviewed-inline-action">
+                    <button
+                      disabled={busy || changeBlocked || !renameValid}
+                      onClick={() =>
+                        void executePropertyChange(
+                          "metadata.relationship.rename",
+                        )
+                      }
+                    >
+                      Rename relationship
+                    </button>
+                  </div>
+                </div>
+              )}
+              {canSetOperator && (
+                <div className="maintenance-action">
+                  <label>
+                    Placement aggregation operator
+                    <select
+                      value={relationshipOperator}
+                      onChange={(event) => {
+                        editProperty(
+                          "aggregationOperatorOverride",
+                          event.target.value,
+                        );
+                      }}
+                    >
+                      <option value="">Inherit member operator</option>
+                      {[
+                        "Add",
+                        "Subtract",
+                        "Ignore",
+                        "NeverAggregate",
+                        "Formula",
+                      ].map((value) => (
+                        <option key={value} value={value}>
+                          {value}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    disabled={
+                      busy ||
+                      changeBlocked ||
+                      !snapshotCurrent ||
+                      relationshipOperator ===
+                        (selectedRelationship.aggregation_operator_override ||
+                          "")
+                    }
+                    onClick={() =>
+                      void executePropertyChange(
+                        "metadata.relationship.aggregation-operator.set",
+                      )
+                    }
+                  >
+                    Save placement operator
+                  </button>
+                </div>
+              )}
+
+              {canDescribe && (
+                <div className="maintenance-action">
+                  <div className="metadata-placement-description">
+                    <label htmlFor={`${placementFieldId}-short`}>
+                      Relationship short description
+                    </label>
+                    <MetadataTextArea
+                      aria-label="Relationship short description"
+                      id={`${placementFieldId}-short`}
+                      value={relationshipShort}
+                      limit={500}
+                      onValueChange={(value) => {
+                        editProperty("shortDescription", value);
+
+                        setResult("");
+                      }}
+                    />
+                  </div>
+                  <div className="metadata-placement-description">
+                    <label htmlFor={`${placementFieldId}-detailed`}>
+                      Relationship detailed description
+                    </label>
+                    <MetadataTextArea
+                      aria-label="Relationship detailed description"
+                      id={`${placementFieldId}-detailed`}
+                      value={relationshipSemantic}
+                      limit={10000}
+                      onValueChange={(value) => {
+                        editProperty("detailedDescription", value);
+
+                        setResult("");
+                      }}
+                    />
+                  </div>
+                  <div className="reviewed-inline-action">
+                    <button
+                      disabled={busy || changeBlocked || !describeValid}
+                      onClick={() =>
+                        void executePropertyChange(
+                          "metadata.relationship.describe",
+                        )
+                      }
+                    >
+                      Save relationship descriptions
+                    </button>
+                  </div>
+                </div>
+              )}
+            </fieldset>
+          )}
+        <MetadataSecurityStringEditor
+          key={`Relationship:${selectedRelationshipId}`}
+          app={app}
+          catalog={catalog}
+          targetKind="Relationship"
+          contextual={Boolean(selectedRelationship)}
+          targetId={selectedRelationshipId}
+          onChanged={refreshRelationshipWorkspace}
+          showEditor={placementPropertiesOpen}
+        />
+      </section>
+      {showViewToggle && mode === "relationships" && (
         <div
           className="metadata-editor-tabs"
           role="group"
@@ -1495,484 +2182,488 @@ export function MetadataRelationships({
           </button>
         </div>
       )}
-      {editorMode === "grid" && members.length > 0 && (
-        <MetadataMemberGrid
-          app={app}
-          catalog={catalog}
-          dimensionId={dimensionId}
-          members={mode === "relationships" ? activeMembers : members}
-          relationships={relationships}
-          metadataRevision={metadataRevision}
-          selectedMemberId={effectiveSelectedMemberId}
-          onSelectedMember={selectMember}
-          onChanged={onChanged}
-          onEditSecurityString={onEditMemberSecurityString}
-          securityBusy={securityBusy}
-          creationDisabled={creationDisabled}
-          mode={mode === "tree" ? "relationships" : mode}
-        />
-      )}
-      {editorMode === "board" && (
-        <div className="hierarchy-board" aria-label="Metadata Tree View">
-          <p>
-            Drag an unplaced member onto a parent to create a placement. Drag an
-            existing placement onto another parent to prepare an atomic move.
-            Nothing is saved until the exact changeset is previewed and applied.
-          </p>
-          <div className="metadata-tree-workspace">
-            <div>
-              <h4>Hierarchy</h4>
-              <ul className="hierarchy-tree" role="tree">
-                {rootMembers.map((member) =>
-                  hierarchyNode(member.member_id, new Set()),
-                )}
-              </ul>
-            </div>
-            <div>
-              <h4>Member List</h4>
-              <p>Drag an unplaced member into the hierarchy.</p>
-              <div className="hierarchy-member-board">
-                {unplacedMembers.map((member) => (
-                  <button
-                    type="button"
-                    key={member.member_id}
-                    className="hierarchy-member-card"
-                    draggable
-                    onDragStart={() =>
-                      setDraggedPlacement({ memberId: member.member_id })
+      {editorMode === "grid" &&
+        members.length > 0 &&
+        loadedContext === relationshipContext && (
+          <MetadataMemberGrid
+            app={app}
+            catalog={catalog}
+            dimensionId={dimensionId}
+            // Reference attributes may target any authorized member in the
+            // dimension. Hierarchy membership limits placements, not references.
+            members={members}
+            relationships={relationships}
+            metadataRevision={metadataRevision}
+            hierarchyId={selectedHierarchy?.hierarchyId || hierarchySelection}
+            relationshipsReady={loadedContext === relationshipContext}
+            selectedMemberId={effectiveSelectedMemberId}
+            selectedRelationshipId={selectedRelationshipId}
+            onSelectedMember={selectMember}
+            onChanged={onChanged}
+            onEditSecurityString={onEditMemberSecurityString}
+            securityBusy={securityBusy}
+            creationDisabled={creationDisabled}
+            memberCreationNotice={memberCreationNotice}
+            mode={mode === "tree" ? "relationships" : mode}
+          />
+        )}
+      <div
+        className={
+          editorMode === "board"
+            ? `metadata-hierarchy-workbench${selectedMember ? " has-selection" : ""}`
+            : undefined
+        }
+      >
+        {(editorMode === "board" || showViewToggle) && (
+          <div
+            hidden={editorMode !== "board"}
+            className="hierarchy-board"
+            role="group"
+            aria-label="Metadata Tree View"
+            aria-busy={membershipState === "loading"}
+          >
+            {mode !== "tree" && (
+              <details className="metadata-tree-help">
+                <summary>Arranging the hierarchy</summary>
+                <p>
+                  Members without a parent are hierarchy roots. Drag a root onto
+                  another member to give it a parent. Drag an existing placement
+                  onto another parent to prepare a move. You can also select a
+                  placement and use Move or Copy. Review the preview before
+                  applying your changes. Arrow keys browse the tree; Enter or
+                  Space selects a member. Type a name to move within expanded
+                  branches.
+                </p>
+              </details>
+            )}
+            {membershipState === "loading" && (
+              <div className="metadata-tree-loading" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+            )}
+            {membershipState === "unavailable" && (
+              <div className="metadata-tree-read-error">
+                <button
+                  type="button"
+                  disabled={busy || changeBlocked}
+                  onClick={() =>
+                    refreshCurrentHierarchy(
+                      "Unable to refresh the hierarchy. Try the read again.",
+                    )
+                  }
+                >
+                  Retry hierarchy read
+                </button>
+              </div>
+            )}
+            {relationshipSnapshotCurrent && (
+              <div className="metadata-tree-workspace">
+                <div>
+                  <MetadataHierarchyTree
+                    viewOwner={metadataViewOwner(
+                      app,
+                      catalog,
+                      dimensionId,
+                      selectedHierarchy?.hierarchyId || hierarchySelection,
+                    )}
+                    key={metadataViewOwner(
+                      app,
+                      catalog,
+                      dimensionId,
+                      selectedHierarchy?.hierarchyId || hierarchySelection,
+                    )}
+                    members={activeMembers}
+                    relationships={activeRelationships}
+                    selectedMemberId={effectiveSelectedMemberId}
+                    selectedRelationshipId={selectedRelationshipId}
+                    onSelect={(memberId, relationship, accepted) =>
+                      selectMember(memberId, relationship, true, accepted)
+                    }
+                    onDragStart={(memberId, relationship) =>
+                      setDraggedPlacement({
+                        memberId,
+                        ...(relationship
+                          ? { relationshipId: relationship.relationship_id }
+                          : {}),
+                      })
                     }
                     onDragEnd={() => setDraggedPlacement(null)}
-                    onClick={() => selectMember(member.member_id)}
-                  >
-                    <strong>{member.name}</strong>
-                    <small>{member.member_id}</small>
-                  </button>
-                ))}
+                    onDrop={(memberId, origin) => {
+                      if (!draggedPlacement) return;
+                      const source = draggedPlacement.relationshipId
+                        ? relationships.find(
+                            (row) =>
+                              row.relationship_id ===
+                              draggedPlacement.relationshipId,
+                          )
+                        : undefined;
+                      prepareRelationship(
+                        memberId,
+                        draggedPlacement.memberId,
+                        source ? "move" : "create",
+                        source?.relationship_id,
+                        origin,
+                      );
+                      setDraggedPlacement(null);
+                    }}
+                  />
+                </div>
               </div>
-            </div>
-          </div>
-          <p className="hierarchy-draft" role="status">
-            Draft:{" "}
-            {placementAction === "move"
-              ? "Move"
-              : placementAction === "copy"
-                ? "Copy"
-                : "Create"}{" "}
-            {members.find((member) => member.member_id === childMemberId)
-              ?.name ||
-              childMemberId ||
-              "child"}{" "}
-            under{" "}
-            {members.find((member) => member.member_id === parentMemberId)
-              ?.name ||
-              parentMemberId ||
-              "parent"}
-          </p>
-        </div>
-      )}
-      {routedRelationshipId !== undefined &&
-        !selectedRelationship &&
-        loadedContext === relationshipContext &&
-        relationshipRevision !== null &&
-        !busy && (
-          <p role="status">
-            The selected placement is unavailable for this member and hierarchy.
-            Choose a current placement.
-          </p>
-        )}
-      {selectedMember && (
-        <aside
-          className="metadata-property-pane"
-          aria-label="Selected metadata properties"
-        >
-          {mode === "all" && (
-            <div>
-              <small>MEMBER PROPERTIES</small>
-              <h4>{selectedMember.name}</h4>
-              <dl>
-                <dt>Stable ID</dt>
-                <dd>{selectedMember.member_id}</dd>
-                <dt>Status</dt>
-                <dd>{selectedMember.status}</dd>
-                <dt>Short description</dt>
-                <dd>{selectedMember.short_description || "—"}</dd>
-                <dt>Semantic description</dt>
-                <dd>{selectedMember.detailed_description || "—"}</dd>
-                <dt>Numeric kind</dt>
-                <dd>{selectedMember.numeric_value_kind || "Unspecified"}</dd>
-              </dl>
-            </div>
-          )}
-          <div>
-            <small>PLACEMENT PROPERTIES</small>
-            {selectedRelationship ? (
-              <>
-                <h4>{placementLabel(selectedRelationship)}</h4>
-                <dl>
-                  <dt>Name</dt>
-                  <dd>
-                    {selectedRelationship.name ||
-                      placementLabel(selectedRelationship)}
-                  </dd>
-                  <dt>Parent</dt>
-                  <dd>
-                    {members.find(
-                      (member) =>
-                        member.member_id ===
-                        selectedRelationship.parent_member_id,
-                    )?.name || selectedRelationship.parent_member_id}
-                  </dd>
-                  <dt>Child</dt>
-                  <dd>
-                    {members.find(
-                      (member) =>
-                        member.member_id ===
-                        selectedRelationship.child_member_id,
-                    )?.name || selectedRelationship.child_member_id}
-                  </dd>
-                  <dt>Status</dt>
-                  <dd>{selectedRelationship.status}</dd>
-                  <dt>Hierarchy</dt>
-                  <dd>{selectedHierarchy?.name || "Default"}</dd>
-                  <dt>Aggregation operator</dt>
-                  <dd>
-                    {selectedRelationship.aggregation_operator_override ||
-                      "Inherit member operator"}
-                  </dd>
-                  <dt>Short description</dt>
-                  <dd>{selectedRelationship.short_description || "—"}</dd>
-                  <dt>Semantic description</dt>
-                  <dd>{baseProperties.detailedDescription || "—"}</dd>
-                  {selectedRelationship.semantic_description &&
-                    selectedRelationship.semantic_description !==
-                      baseProperties.detailedDescription && (
-                      <>
-                        <dt>Legacy semantic description</dt>
-                        <dd>{selectedRelationship.semantic_description}</dd>
-                      </>
-                    )}
-                </dl>
-                {canPatchRelationships &&
-                  selectedRelationship.status === "Active" && (
-                    <div className="reviewed-inline-action">
-                      <button
-                        type="button"
-                        disabled={busy || changeBlocked}
-                        onClick={() => {
-                          setPlacementAction("move");
-                          setSourceRelationshipId(
-                            selectedRelationship.relationship_id,
-                          );
-                          setChildMemberId(
-                            selectedRelationship.child_member_id,
-                          );
-                          setRelationshipId("");
-                          setPatchPreview(null);
-                          setRelationshipMemberChooser("parent");
-                        }}
-                      >
-                        Move placement…
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy || changeBlocked}
-                        onClick={() => {
-                          setPlacementAction("copy");
-                          setSourceRelationshipId(
-                            selectedRelationship.relationship_id,
-                          );
-                          setChildMemberId(
-                            selectedRelationship.child_member_id,
-                          );
-                          setRelationshipId("");
-                          setPatchPreview(null);
-                          setRelationshipMemberChooser("parent");
-                        }}
-                      >
-                        Copy placement…
-                      </button>
-                    </div>
-                  )}
-              </>
-            ) : (
-              <p>This member has no selected parent-child placement.</p>
             )}
           </div>
-        </aside>
-      )}
-      {selectedRelationship && (canRename || canDescribe || canSetOperator) && (
-        <fieldset
-          className="metadata-placement-editor"
-          disabled={changeBlocked}
-        >
-          <legend>Selected placement editor</legend>
-          {canSetOperator && (
-            <div className="maintenance-action">
-              <label>
-                Placement aggregation operator
-                <select
-                  value={relationshipOperator}
-                  onChange={(event) => {
-                    editProperty(
-                      "aggregationOperatorOverride",
-                      event.target.value,
-                    );
-                  }}
-                >
-                  <option value="">Inherit member operator</option>
-                  {[
-                    "Add",
-                    "Subtract",
-                    "Ignore",
-                    "NeverAggregate",
-                    "Formula",
-                  ].map((value) => (
-                    <option key={value} value={value}>
-                      {value}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <button
-                disabled={
-                  busy ||
-                  changeBlocked ||
-                  !snapshotCurrent ||
-                  relationshipOperator ===
-                    (selectedRelationship.aggregation_operator_override || "")
-                }
-                onClick={() =>
-                  void executePropertyChange(
-                    "metadata.relationship.aggregation-operator.set",
-                    `Save the aggregation operator for ${placementLabel(selectedRelationship)}?`,
-                  )
-                }
-              >
-                Save placement operator
-              </button>
-            </div>
+        )}
+        {routedRelationshipId !== undefined &&
+          !selectedRelationship &&
+          loadedContext === relationshipContext &&
+          relationshipRevision !== null &&
+          !busy && (
+            <p role="status">
+              The selected placement is unavailable for this member and
+              hierarchy. Choose a current placement.
+            </p>
           )}
-
-          {canRename && (
-            <div className="maintenance-action">
-              <label>
-                Relationship display name
-                <input
-                  value={relationshipName}
-                  maxLength={200}
-                  onChange={(event) => {
-                    editProperty("name", event.target.value);
-                    setRenameReviewed(false);
-                    setResult("");
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                <label className="review-check">
-                  <input
-                    type="checkbox"
-                    checked={renameReviewed}
-                    disabled={!renameValid}
-                    onChange={(event) =>
-                      setRenameReviewed(event.target.checked)
-                    }
-                  />
-                  I reviewed this exact relationship name against the current
-                  model.
-                </label>
+        {selectedMember && (
+          <aside
+            className="metadata-property-pane"
+            aria-label="Selected metadata properties"
+            tabIndex={0}
+          >
+            <div>
+              <small>
+                {selectedRelationship
+                  ? "PLACEMENT PROPERTIES"
+                  : "HIERARCHY MEMBER"}
+              </small>
+              {selectedRelationship && (
                 <button
-                  disabled={
-                    busy || changeBlocked || !renameReviewed || !renameValid
-                  }
-                  onClick={() =>
-                    void executePropertyChange(
-                      "metadata.relationship.rename",
-                      `Rename ${placementLabel(selectedRelationship)} to ${relationshipName}?`,
-                    )
-                  }
+                  className="metadata-placement-open"
+                  ref={placementPropertiesLaunch}
+                  type="button"
+                  onClick={openPlacementProperties}
                 >
-                  Rename relationship
+                  Placement properties
                 </button>
-              </div>
+              )}
+              {selectedRelationship ? (
+                <>
+                  <h4>{placementLabel(selectedRelationship)}</h4>
+                  {canPatchRelationships &&
+                    selectedRelationship.status === "Active" && (
+                      <div className="reviewed-inline-action">
+                        <button
+                          type="button"
+                          disabled={busy || changeBlocked}
+                          onClick={(event) =>
+                            choosePlacementDestination(
+                              "move",
+                              event.currentTarget,
+                            )
+                          }
+                        >
+                          Move placement…
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || changeBlocked}
+                          onClick={(event) =>
+                            choosePlacementDestination(
+                              "copy",
+                              event.currentTarget,
+                            )
+                          }
+                        >
+                          Copy placement…
+                        </button>
+                      </div>
+                    )}
+                  <dl>
+                    <dt>Name</dt>
+                    <dd>
+                      {selectedRelationship.name ||
+                        placementLabel(selectedRelationship)}
+                    </dd>
+                    <dt>Parent</dt>
+                    <dd>
+                      {members.find(
+                        (member) =>
+                          member.member_id ===
+                          selectedRelationship.parent_member_id,
+                      )?.name || selectedRelationship.parent_member_id}
+                    </dd>
+                    <dt>Child</dt>
+                    <dd>
+                      {members.find(
+                        (member) =>
+                          member.member_id ===
+                          selectedRelationship.child_member_id,
+                      )?.name || selectedRelationship.child_member_id}
+                    </dd>
+                    <dt>Status</dt>
+                    <dd>{selectedRelationship.status}</dd>
+                    <dt>Hierarchy</dt>
+                    <dd>{selectedHierarchy?.name || "Default"}</dd>
+                    <dt>Aggregation operator</dt>
+                    <dd>
+                      {selectedRelationship.aggregation_operator_override ||
+                        "Inherit member operator"}
+                    </dd>
+                    <dt>Short description</dt>
+                    <dd>{selectedRelationship.short_description || "—"}</dd>
+                    <dt>Semantic description</dt>
+                    <dd>{baseProperties.detailedDescription || "—"}</dd>
+                    {selectedRelationship.semantic_description &&
+                      selectedRelationship.semantic_description !==
+                        baseProperties.detailedDescription && (
+                        <>
+                          <dt>Legacy semantic description</dt>
+                          <dd>{selectedRelationship.semantic_description}</dd>
+                        </>
+                      )}
+                  </dl>
+                </>
+              ) : (
+                <>
+                  <h4>{selectedMember.name}</h4>
+                  {selectedMember.name !== selectedMember.member_id && (
+                    <small>{selectedMember.member_id}</small>
+                  )}
+                  <p>
+                    {!relationshipSnapshotCurrent
+                      ? readingRelationships
+                        ? "Loading hierarchy placement…"
+                        : "Hierarchy placement unavailable."
+                      : routedRelationshipId !== undefined
+                        ? "The selected placement is unavailable."
+                        : !activeMembers.some(
+                              (member) =>
+                                member.member_id === selectedMember.member_id,
+                            )
+                          ? "Not included in this hierarchy."
+                          : activeRelationships.some(
+                                (relationship) =>
+                                  relationship.child_member_id ===
+                                  selectedMember.member_id,
+                              )
+                            ? "Select a parent placement to view its properties."
+                            : "Hierarchy root · No parent placement."}
+                  </p>
+                </>
+              )}
             </div>
-          )}
-          {canDescribe && (
-            <div className="maintenance-action">
-              <label>
-                Relationship short description
-                <textarea
-                  value={relationshipShort}
-                  maxLength={500}
-                  onChange={(event) => {
-                    editProperty("shortDescription", event.target.value);
-                    setDescribeReviewed(false);
-                    setResult("");
-                  }}
-                />
-              </label>
-              <label>
-                Relationship semantic description
-                <textarea
-                  value={relationshipSemantic}
-                  maxLength={10000}
-                  onChange={(event) => {
-                    editProperty("detailedDescription", event.target.value);
-                    setDescribeReviewed(false);
-                    setResult("");
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                <label className="review-check">
-                  <input
-                    type="checkbox"
-                    checked={describeReviewed}
-                    disabled={!describeValid}
-                    onChange={(event) =>
-                      setDescribeReviewed(event.target.checked)
-                    }
-                  />
-                  I reviewed these exact relationship descriptions against the
-                  current model.
-                </label>
-                <button
-                  disabled={
-                    busy || changeBlocked || !describeReviewed || !describeValid
-                  }
-                  onClick={() =>
-                    void executePropertyChange(
-                      "metadata.relationship.describe",
-                      `Save reviewed descriptions for ${placementLabel(selectedRelationship)}?`,
-                    )
-                  }
-                >
-                  Save relationship descriptions
-                </button>
-              </div>
-            </div>
-          )}
-        </fieldset>
-      )}
-      {canPatchRelationships && hierarchyActive && (
+          </aside>
+        )}
+      </div>
+      {canPatchRelationships && hierarchyActive && placementChangeOpen && (
         <fieldset
           className="metadata-placement-changeset"
           disabled={changeBlocked}
         >
-          <legend>Placement changeset</legend>
-          <div className="react-grid-scroll">
-            <table className="react-cube-grid metadata-inline-grid">
-              <thead>
-                <tr>
-                  <th>Change</th>
-                  <th>Parent member</th>
-                  <th>Child member</th>
-                  <th>Review</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    {placementAction === "move"
-                      ? "Move placement"
-                      : placementAction === "copy"
-                        ? "Copy placement"
-                        : "Create placement"}
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      className="metadata-member-picker"
-                      aria-label="Parent member"
-                      disabled={!app || !catalog || metadataRevision === null}
-                      onClick={() => setRelationshipMemberChooser("parent")}
-                    >
-                      {activeMembers.find(
-                        (member) => member.member_id === parentMemberId,
-                      )?.name || "Choose parent"}
-                      <span aria-hidden="true">▾</span>
-                    </button>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      className="metadata-member-picker"
-                      aria-label="Child member"
-                      disabled={
-                        !app ||
-                        !catalog ||
-                        metadataRevision === null ||
-                        placementAction !== "create"
+          <legend className="sr-only">Placement change</legend>
+          <header
+            className="metadata-placement-change-heading"
+            ref={placementChangeHeading}
+          >
+            {placementChangeOpen && (
+              <button type="button" onClick={closePlacementView}>
+                {editorMode === "board"
+                  ? "Back to hierarchy"
+                  : "Back to relationships"}
+              </button>
+            )}
+            <div>
+              <h3 ref={placementChangeTitle} tabIndex={-1}>
+                {placementAction === "move"
+                  ? "Move placement"
+                  : placementAction === "copy"
+                    ? "Copy placement"
+                    : "Create placement"}
+              </h3>
+              <p>
+                {selectedHierarchy?.name || "Default hierarchy"} · {dimensionId}
+              </p>
+            </div>
+          </header>
+          <div className="metadata-placement-change-fields">
+            <div>
+              <span className="field-label">Member</span>
+              {placementAction !== "create" ? (
+                <PlacementMemberIdentity
+                  memberId={childMemberId}
+                  name={
+                    members.find((member) => member.member_id === childMemberId)
+                      ?.name
+                  }
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="metadata-member-picker"
+                  ref={placementChildPicker}
+                  disabled={
+                    !app ||
+                    !catalog ||
+                    metadataRevision === null ||
+                    placementAction !== "create"
+                  }
+                  onClick={(event) => {
+                    if (!placementChangeOpen)
+                      placementOrigin.current = event.currentTarget;
+                    setRelationshipMemberChooser("child");
+                  }}
+                >
+                  <span className="sr-only">Child member:</span>{" "}
+                  {childMemberId ? (
+                    <PlacementMemberIdentity
+                      memberId={childMemberId}
+                      name={
+                        members.find(
+                          (member) => member.member_id === childMemberId,
+                        )?.name
                       }
-                      onClick={() => setRelationshipMemberChooser("child")}
-                    >
-                      {activeMembers.find(
-                        (member) => member.member_id === childMemberId,
-                      )?.name || "Choose child"}
-                      <span aria-hidden="true">▾</span>
-                    </button>
-                  </td>
-                  <td>
-                    <button
-                      type="button"
-                      disabled={busy || !hierarchyPatchValid}
-                      onClick={() => void previewPlacementChangeset()}
-                    >
-                      Preview exact changes
-                    </button>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          {patchPreview && !placementRecovery.pending && (
-            <div className="metadata-changeset-review" role="status">
-              <h4>Exact server preview</h4>
-              <table className="react-cube-grid">
-                <thead>
-                  <tr>
-                    <th>Before</th>
-                    <th>After</th>
-                    <th>Effect</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td>
-                      {sourceRelationship
-                        ? `${placementLabel(sourceRelationship)}${placementAction === "copy" ? " (retained)" : ""}`
-                        : "No placement"}
-                    </td>
-                    <td>
-                      {members.find(
-                        (member) => member.member_id === childMemberId,
-                      )?.name || childMemberId}{" "}
-                      under{" "}
-                      {members.find(
-                        (member) => member.member_id === parentMemberId,
-                      )?.name || parentMemberId}
-                    </td>
-                    <td>
-                      {patchPreview.result.edgeCount} active placements ·{" "}
-                      {patchPreview.result.affectedPathCount} affected hierarchy
-                      paths
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+                    />
+                  ) : (
+                    "Choose child"
+                  )}
+                  <span aria-hidden="true">▾</span>
+                </button>
+              )}
+            </div>
+            {sourceRelationship && (
+              <div className="metadata-placement-source">
+                <span className="field-label">
+                  {placementAction === "copy"
+                    ? "Original placement stays under"
+                    : "Move from"}
+                </span>
+                <PlacementMemberIdentity
+                  memberId={sourceRelationship.parent_member_id}
+                  name={
+                    members.find(
+                      (member) =>
+                        member.member_id ===
+                        sourceRelationship.parent_member_id,
+                    )?.name
+                  }
+                />
+              </div>
+            )}
+            <div>
+              <span className="field-label">
+                {placementAction === "create" ? "Parent" : "New parent"}
+              </span>
               <button
                 type="button"
-                className="primary"
-                disabled={
-                  busy ||
-                  !snapshotCurrent ||
-                  !catalog?.applicationAccess.subjectId
-                }
-                onClick={() => void applyPlacementChangeset()}
+                className="metadata-member-picker"
+                ref={placementParentPicker}
+                disabled={!app || !catalog || metadataRevision === null}
+                onClick={(event) => {
+                  if (!placementChangeOpen)
+                    placementOrigin.current = event.currentTarget;
+                  setRelationshipMemberChooser("parent");
+                }}
               >
-                Apply reviewed changeset
+                <span className="sr-only">Parent member:</span>{" "}
+                {parentMemberId ? (
+                  <PlacementMemberIdentity
+                    memberId={parentMemberId}
+                    name={
+                      members.find(
+                        (member) => member.member_id === parentMemberId,
+                      )?.name
+                    }
+                  />
+                ) : (
+                  "Choose parent"
+                )}
+                <span aria-hidden="true">▾</span>
               </button>
             </div>
-          )}
+          </div>
+          {snapshotCurrent &&
+            [parentMemberId, childMemberId].some(
+              (id) =>
+                id && !activeMembers.some((member) => member.member_id === id),
+            ) && (
+              <p role="status">
+                A selected member is no longer available in this hierarchy.
+                Choose a current member before previewing.
+              </p>
+            )}
+          {relationshipId &&
+            parentMemberId &&
+            childMemberId &&
+            parentMemberId === childMemberId && (
+              <p role="status">
+                Choose a different parent. A member cannot be placed under
+                itself.
+              </p>
+            )}
+          {relationshipId &&
+            parentMemberId !== childMemberId &&
+            activeRelationships.some(
+              (row) =>
+                row.parent_member_id === parentMemberId &&
+                row.child_member_id === childMemberId,
+            ) && (
+              <p role="status">
+                This member is already placed under the selected parent. Choose
+                another parent.
+              </p>
+            )}
+          {previewBusy && <p role="status">Preparing placement preview…</p>}
+          {patchPreview &&
+            hierarchyPatchValid &&
+            !placementRecovery.pending && (
+              <MetadataPlacementPreview
+                members={members}
+                relationships={relationships}
+                changes={patchPreview.arguments.changes}
+                preview={patchPreview.result}
+              />
+            )}
+          <div className="metadata-placement-change-actions">
+            {patchPreview &&
+              hierarchyPatchValid &&
+              !placementRecovery.pending && (
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={
+                    busy ||
+                    !snapshotCurrent ||
+                    !catalog?.applicationAccess.subjectId
+                  }
+                  ref={placementApplyButton}
+                  onClick={() => void applyPlacementChangeset()}
+                >
+                  {placementAction === "move"
+                    ? "Move placement"
+                    : placementAction === "copy"
+                      ? "Copy placement"
+                      : "Create placement"}
+                </button>
+              )}
+            {previewFailureContext === placementPreviewContext && (
+              <button
+                type="button"
+                disabled={busy || !hierarchyPatchValid}
+                onClick={(event) =>
+                  void previewPlacementChangeset(event.currentTarget)
+                }
+              >
+                Retry preview
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={discardPlacement}
+              disabled={changeBlocked}
+            >
+              Discard placement change
+            </button>
+          </div>
         </fieldset>
       )}
       {relationshipMemberChooser &&
@@ -1983,6 +2674,13 @@ export function MetadataRelationships({
             app={app}
             catalog={catalog}
             request={{
+              title:
+                relationshipMemberChooser === "parent"
+                  ? pendingPlacementChoice.current?.relationship
+                      .child_member_id || childMemberId
+                    ? `Choose a parent for ${members.find((member) => member.member_id === (pendingPlacementChoice.current?.relationship.child_member_id || childMemberId))?.name || childMemberId}`
+                    : "Choose a parent"
+                  : "Choose a member to place",
               dimensionId,
               dimensionName: dimensionId,
               metadataRevision,
@@ -2013,141 +2711,45 @@ export function MetadataRelationships({
             }}
             members={activeMembers}
             onCancel={() => {
-              if (!relationshipId) {
-                setPlacementAction("create");
-                setSourceRelationshipId("");
-              }
+              pendingPlacementChoice.current = null;
               setRelationshipMemberChooser(null);
             }}
             onApply={(result) => {
               if (result.include.kind !== "member") return;
-              if (!relationshipId) setRelationshipId(newHiddenRelationshipId());
+              if (relationshipMemberChooser)
+                completedPlacementPicker.current = relationshipMemberChooser;
+              const pending = pendingPlacementChoice.current;
+              if (pending) {
+                setPlacementAction(pending.action);
+                setSourceRelationshipId(pending.relationship.relationship_id);
+                setChildMemberId(pending.relationship.child_member_id);
+                setRelationshipId(newHiddenRelationshipId());
+              } else if (!relationshipId)
+                setRelationshipId(newHiddenRelationshipId());
               if (relationshipMemberChooser === "parent")
                 setParentMemberId(result.include.memberId);
               else setChildMemberId(result.include.memberId);
               invalidateCreate();
+              openPlacementChange(pending?.origin, "preview");
+              pendingPlacementChoice.current = null;
               setRelationshipMemberChooser(null);
             }}
           />
         )}
-      {canSetStatus && relationships.length > 0 && (
-        <fieldset disabled={changeBlocked}>
-          <legend>Relationship status</legend>
-          <div className="metadata-create-fields">
-            <label>
-              Relationship
-              <select
-                value={selectedRelationship?.relationship_id || ""}
-                onChange={(event) => {
-                  const selected = relationships.find(
-                    (item) => item.relationship_id === event.target.value,
-                  );
-                  if (selected)
-                    selectMember(selected.child_member_id, selected);
-                }}
+      {!canReadHierarchies && (
+        <>
+          {canBuild && hierarchyActive && relationshipRevision !== null && (
+            <div className="reviewed-inline-action">
+              <button
+                disabled={busy || changeBlocked || !snapshotCurrent}
+                onClick={() => void buildHierarchy()}
               >
-                {!selectedRelationship && (
-                  <option value="">
-                    {routedRelationshipId !== undefined
-                      ? "Unavailable placement"
-                      : "Choose a placement"}
-                  </option>
-                )}
-                {relationships.map((relationship) => (
-                  <option
-                    key={relationship.relationship_id}
-                    value={relationship.relationship_id}
-                  >
-                    {placementLabel(relationship)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label>
-              New status
-              <select
-                value={selectedStatus}
-                onChange={(event) => {
-                  editProperty(
-                    "status",
-                    event.target.value as "Active" | "Inactive",
-                  );
-                  setStatusReviewed(false);
-                }}
-              >
-                <option>Active</option>
-                <option>Inactive</option>
-              </select>
-            </label>
-          </div>
-          <div className="reviewed-inline-action">
-            <label className="review-check">
-              <input
-                type="checkbox"
-                checked={statusReviewed}
-                disabled={!statusValid}
-                onChange={(event) => setStatusReviewed(event.target.checked)}
-              />
-              I reviewed this exact relationship status against the current
-              model.
-            </label>
-            <button
-              disabled={
-                busy || changeBlocked || !statusReviewed || !statusValid
-              }
-              onClick={() =>
-                void executePropertyChange(
-                  "metadata.relationship.status.set",
-                  `Set ${selectedRelationship ? placementLabel(selectedRelationship) : "this placement"} to ${selectedStatus}?`,
-                )
-              }
-            >
-              Set relationship status
-            </button>
-          </div>
-        </fieldset>
+                Build hierarchy
+              </button>
+            </div>
+          )}
+        </>
       )}
-      <MetadataSecurityStringEditor
-        key={`Relationship:${selectedRelationshipId}`}
-        app={app}
-        catalog={catalog}
-        targetKind="Relationship"
-        targetId={selectedRelationshipId}
-        onChanged={refreshRelationshipWorkspace}
-      />
-      {canBuild && hierarchyActive && relationshipRevision !== null && (
-        <div className="reviewed-inline-action">
-          <label className="review-check">
-            <input
-              type="checkbox"
-              checked={buildReviewed}
-              disabled={!snapshotCurrent || changeBlocked}
-              onChange={(event) =>
-                setReviewedBuild(event.target.checked ? buildPin : null)
-              }
-            />
-            I reviewed this dimension and relationship snapshot for hierarchy
-            build.
-          </label>
-          <button
-            disabled={
-              busy || changeBlocked || !buildReviewed || !snapshotCurrent
-            }
-            onClick={() => void buildHierarchy()}
-          >
-            Build hierarchy
-          </button>
-        </div>
-      )}
-      {result && (
-        <p role="status" tabIndex={-1} ref={resultStatus}>
-          {result}
-        </p>
-      )}
-      <p className="authority-note">
-        Cycle checks, dependency guards, closure construction and publication
-        remain fixed-core responsibilities.
-      </p>
     </section>
   );
 }

@@ -128,3 +128,1436 @@
     width: 100%;
   }
 }
+
+/* Reading/authoring one definition needs source and actions together. The
+   catalogue remains mounted behind an explicit return action. */
+.calculation-rules-workspace {
+  border-radius: 5px;
+  padding: 12px;
+}
+.calculation-rules-workspace [hidden] {
+  display: none !important;
+}
+.calculation-rules-workspace > .section-heading-row {
+  margin-bottom: 8px;
+  gap: 12px;
+}
+.calculation-rules-workspace > .section-heading-row h2 {
+  margin: 0;
+  font-size: 16px;
+}
+.calculation-rules-workspace > .section-heading-row > div:last-child {
+  display: flex;
+  gap: 8px;
+}
+.calculation-rules-workspace button,
+.calculation-rules-workspace label,
+.calculation-rules-workspace input,
+.calculation-rules-workspace select {
+  font-size: 13px;
+}
+.calculation-rules-workspace .rule-exact-lookup {
+  margin: 0 0 8px;
+  font-size: 13px;
+}
+.calculation-rules-workspace .rule-exact-lookup summary {
+  cursor: pointer;
+  color: var(--accent);
+  width: fit-content;
+  padding: 4px 0;
+}
+.calculation-rules-workspace .rule-exact-lookup form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  margin: 8px 0;
+}
+.calculation-rules-workspace .rule-exact-lookup form label {
+  flex: 1 1 200px;
+  display: grid;
+  gap: 4px;
+}
+.calculation-rule-library > label {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+.calculation-rule-library input {
+  min-height: 32px;
+}
+.calculation-rule-library .react-grid-scroll {
+  max-height: min(65vh, 700px);
+  border-radius: 4px;
+  border: 1px solid var(--line);
+}
+.calculation-rule-library .react-cube-grid th,
+.calculation-rule-library .react-cube-grid td {
+  text-align: left;
+  font-size: 13px;
+  padding: 5px 10px;
+}
+.calculation-rule-library .react-cube-grid th {
+  background: #eaf0f7;
+  color: #465267;
+}
+.calculation-rule-library .react-cube-grid tbody th {
+  background: #f6f8fb;
+}
+.calculation-rule-library .react-cube-grid tbody th button {
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 3px 0;
+  min-height: 32px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 520px;
+  font-weight: 600;
+  color: #243e61;
+}
+.calculation-rule-library .react-cube-grid tbody th button:hover {
+  text-decoration: underline;
+}
+.calculation-rule-library > button {
+  margin: 8px 8px 0 0;
+}
+.calculation-rules-workspace .calculation-rule-detail {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.calculation-rule-detail-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.calculation-rule-detail-heading :is(h1, h2) {
+  margin: 0;
+  font-size: 19px;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 68px;
+}
+.calculation-rule-detail-heading button {
+  flex: 0 0 auto;
+}
+.calculation-rule-detail > [aria-label="Current rule availability"] {
+  margin: 5px 0 14px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.calculation-rule-detail
+  [aria-label="ApplicationRule Python source"]
+  > :is(h3, h4) {
+  margin: 10px 0;
+  font-size: 14px;
+}
+.calculation-rule-detail .definition-source-main > p {
+  margin: 5px 0;
+  font-size: 12px;
+}
+.calculation-rule-detail .definition-source-main > :is(h3, h4) {
+  margin: 10px 0;
+  font-size: 14px;
+  scroll-margin-top: 20px;
+}
+.definition-source-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  min-width: 0;
+  margin: 0 0 10px;
+  padding: 12px;
+  border: 1px solid var(--line, #cbd5e3);
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.definition-source-fields > *,
+.definition-source-environment > label {
+  min-width: 0;
+}
+.definition-source-fields > * {
+  flex: 1 1 22rem;
+}
+.definition-source-fields :is(input, select, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+.definition-source-fields > label > span,
+.definition-source-environment > p {
+  margin: 6px 0;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+.definition-source-fields > .definition-source-settings {
+  flex-basis: 100%;
+}
+.definition-source-fields > .python-environment-setup {
+  flex-basis: 100%;
+}
+.calculation-rule-detail [hidden] {
+  display: none !important;
+}
+.rule-task-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  margin: 10px 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-soft, #eaf0f7);
+}
+.rule-task-tabs [role="tab"] {
+  min-height: 34px;
+  padding: 6px 14px;
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--ink);
+}
+.rule-task-tabs [aria-selected="true"] {
+  background: var(--surface, white);
+  border-color: var(--control-border, #91a5bf);
+  color: var(--accent, #2458a5);
+  font-weight: 600;
+}
+.rule-background-run {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-soft, #f0f4f9);
+}
+.rule-background-run button {
+  margin-inline-start: auto;
+}
+.rule-run-workspace {
+  display: grid;
+  gap: 14px;
+  align-items: start;
+}
+.rule-run-workspace > section {
+  min-width: 0;
+}
+.rule-run-workspace [aria-label="Original rule execution recovery"] {
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-soft, #f0f4f9);
+}
+.rule-run-workspace [aria-label="Original rule execution recovery"] > h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+.definition-source-settings > summary {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 6px 0;
+}
+.source-execution-note {
+  margin: 0 0 8px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.calculation-rule-detail .definition-source-layout {
+  gap: 14px;
+}
+.calculation-rule-detail .definition-source-outcome {
+  padding-inline-start: 14px;
+  border-inline-start: 1px solid var(--line);
+}
+.calculation-rule-detail .python-rule-editor__source {
+  font-size: 13px;
+  font-weight: 400;
+}
+.calculation-rule-detail [aria-label="Run rule"] {
+  margin: 0 0 14px;
+  padding: 10px;
+  border: 1px solid #cbd5e3;
+  border-radius: 4px;
+  background: #eaf0f7;
+}
+.calculation-rule-detail [aria-label="Run rule"] .parameter-fields {
+  margin: 0 0 10px;
+}
+.calculation-rule-detail
+  [aria-label="Run rule"]
+  > button:not([aria-disabled="true"]):not(:disabled) {
+  color: white;
+  background: #2458a5;
+  border-color: #2458a5;
+}
+.grouped-calculation-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  padding: 4px;
+}
+.calculation-nav-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+.calculation-nav-group > span {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 4px 8px;
+}
+.calculation-nav-group + .calculation-nav-group {
+  border-left: 1px solid #c3cddd;
+  padding-left: 12px;
+}
+.grouped-calculation-nav button {
+  padding: 6px 8px;
+}
+@media (max-width: 700px) {
+  .calculation-nav-group + .calculation-nav-group {
+    border-left: 0;
+    border-top: 1px solid #c3cddd;
+    padding-left: 0;
+  }
+  .calculation-rule-detail-heading {
+    flex-wrap: wrap;
+  }
+}
+
+/* Calculations keep definition identity and target above both local views. */
+.calculated-members [hidden] {
+  display: none !important;
+}
+.calculated-members :is(button, input, select, label, p, li, dd) {
+  font-size: 13px;
+}
+.calculated-members .section-heading-row {
+  gap: 10px;
+  align-items: start;
+  flex-wrap: wrap;
+}
+.calculated-members .section-heading-row > :is(div, h1, h2):first-child {
+  flex: 1 1 280px;
+  min-width: 0;
+}
+.calculated-members .section-heading-row :is(h1, h2) {
+  font-size: 19px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 68px;
+}
+.calculated-member-library .workspace-list-toolbar {
+  margin: 10px 0;
+  gap: 12px;
+}
+.calculated-member-library .workspace-list-toolbar label {
+  flex-basis: 420px;
+}
+.calculated-members .react-cube-grid :is(th, td) {
+  font-size: 13px;
+  padding: 6px 10px;
+  text-align: left;
+}
+.calculated-members .react-cube-grid th {
+  background: #eaf0f7;
+  color: #465267;
+}
+.calculated-members .react-cube-grid tbody th {
+  background: #f6f8fb;
+}
+.calculated-member-library .react-cube-grid tbody th button {
+  font-size: 13px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 420px;
+  min-height: 32px;
+  padding: 2px 0;
+  background: none;
+  border: 0;
+  color: #243e61;
+  font-weight: 600;
+}
+.calculated-member-library .react-cube-grid tbody th button:hover {
+  text-decoration: underline;
+}
+.calculated-members .calculated-member-inspector {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 8px;
+}
+.calculated-member-inspector > p {
+  color: var(--muted);
+}
+.calculated-member-inspector .calculated-member-facts {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding: 10px 12px;
+  background: #f0f4f9;
+  border: 1px solid #d5dfea;
+  border-radius: 4px;
+}
+.calculation-dependencies {
+  font-size: 13px;
+}
+.calculation-dependencies summary {
+  padding: 4px 0;
+  cursor: pointer;
+  width: fit-content;
+  color: var(--accent);
+}
+.calculation-dependencies ul {
+  margin: 6px 0;
+  padding-left: 24px;
+  overflow-wrap: anywhere;
+}
+.calculation-dependencies li > button {
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: inherit;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.calculation-dependencies li > button:hover {
+  text-decoration: underline;
+}
+.calculation-inspection-return {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.calculation-inspection-return button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.calculation-detail-tabs {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid #c3cddd;
+}
+.calculation-detail-tabs [role="tab"] {
+  background: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  min-height: 36px;
+  padding: 6px 12px;
+  color: #465267;
+}
+.calculation-detail-tabs [aria-selected="true"] {
+  border-bottom-color: #2458a5;
+  color: #1e4786;
+  font-weight: 600;
+  background: #edf3fc;
+}
+.calculated-member-inspector [role="tabpanel"] {
+  min-width: 0;
+}
+.calculated-member-inspector [role="tabpanel"] > h3,
+.calculated-member-inspector
+  [aria-label="CalculatedMember Python source"]
+  > h3 {
+  font-size: 14px;
+  margin: 8px 0 10px;
+}
+.calculated-member-inspector .definition-source-layout {
+  gap: 14px;
+}
+.calculated-member-inspector .definition-source-main > p {
+  margin: 5px 0;
+}
+.calculated-member-inspector .definition-source-outcome {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 14px;
+}
+.calculated-member-inspector .python-rule-editor__source {
+  font-size: 13px;
+  font-weight: 400;
+}
+.calculated-member-inspector .calculation-impact-summary {
+  margin-top: 12px;
+  padding: 12px;
+  background: #f0f4f9;
+  border: 1px solid #d5dfea;
+  border-radius: 4px;
+}
+@media (min-width: 1150px) {
+  .calculated-member-inspector
+    .definition-source-layout:has(.definition-source-outcome:not(:empty)) {
+    grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr);
+  }
+}
+@media (max-width: 1149px) {
+  .calculated-member-inspector .definition-source-outcome {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+  }
+}
+@media (max-width: 650px) {
+  .calculated-member-inspector .calculated-member-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* A program's local source draft and saved-source actions share one workspace. */
+.python-workspace [hidden] {
+  display: none !important;
+}
+.python-workspace .python-library-heading,
+.python-workspace .python-object-heading {
+  gap: 10px;
+  margin: 0 0 8px;
+  flex-wrap: wrap;
+}
+.python-workspace .python-library-heading > div:first-child,
+.python-workspace .python-object-heading > :is(h1, h2) {
+  flex: 1 1 280px;
+}
+.python-workspace .python-library-heading :is(h1, h2),
+.python-workspace .python-object-heading :is(h1, h2),
+.python-workspace .python-authoring :is(h1, h2) {
+  font-size: 19px;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.python-program-library .workspace-list-toolbar {
+  margin: 10px 0;
+}
+.python-program-library .workspace-list-toolbar label {
+  flex: 0 1 440px;
+}
+.python-program-library :is(input, label, span, button),
+.python-program-library .python-program-grid :is(th, td) {
+  font-size: 13px;
+}
+.python-program-library .python-program-grid :is(th, td) {
+  padding: 6px 10px;
+  text-align: left;
+}
+.python-program-library .python-program-grid th {
+  background: #eaf0f7;
+  color: #465267;
+}
+.python-program-library .python-program-grid tbody th {
+  background: #f6f8fb;
+}
+.python-program-library .python-program-grid .table-link {
+  min-height: 32px;
+  max-width: 480px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.python-workspace .python-program-detail {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  scroll-margin-top: 68px;
+}
+.python-program-detail > p {
+  margin: 4px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.python-object-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  margin-top: 12px;
+}
+.python-object-layout > * {
+  min-width: 0;
+}
+.python-object-layout :is(h3, h4) {
+  font-size: 14px;
+  margin: 0 0 10px;
+}
+.python-object-layout :is(button, label, p, input, select, textarea, summary) {
+  font-size: 13px;
+}
+.python-object-source > [hidden] {
+  display: none;
+}
+.python-object-source .python-rule-editor__source {
+  font-size: 13px;
+  font-weight: 400;
+}
+.python-object-actions {
+  border-inline-start: 1px solid var(--line);
+  padding-inline-start: 14px;
+}
+.python-object-actions .python-source-validation,
+.python-object-actions > section {
+  margin: 0 0 14px;
+}
+.python-workspace .python-authoring {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  gap: 8px;
+  scroll-margin-top: 68px;
+}
+.python-authoring .workspace-help {
+  margin: 8px 0 0;
+}
+.python-authoring .workspace-help summary {
+  font-size: 13px;
+  cursor: pointer;
+}
+.python-workspace .python-authoring .python-authoring-fields {
+  gap: 12px;
+}
+@media (min-width: 1150px) {
+  .python-object-layout:has(> .python-object-actions) {
+    grid-template-columns: minmax(0, 1.7fr) minmax(280px, 1fr);
+  }
+}
+@media (max-width: 1149px) {
+  .python-object-actions {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+    border-top: 1px solid var(--line);
+    padding-top: 12px;
+  }
+}
+.python-workspace .python-draft-resume {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border: 1px solid #c3d1e5;
+  border-radius: 4px;
+  background: #edf3fc;
+  font-size: 13px;
+}
+.python-workspace .python-authoring .section-heading-row > div:first-child {
+  flex: 1 1 280px;
+}
+
+/* Scheduling keeps saved context and lifecycle visible across definition and runs. */
+.schedule-workspace [hidden] {
+  display: none !important;
+}
+.schedule-workspace
+  :is(button, input, select, label, p, summary, td, th, dd, dt) {
+  font-size: 13px;
+}
+.schedule-workspace .react-cube-grid :is(td, th) {
+  padding: 8px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.schedule-workspace .react-cube-grid th[scope="row"] {
+  min-width: 180px;
+  max-width: 360px;
+}
+.schedule-search {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.schedule-search input {
+  flex: 1 1 240px;
+  max-width: 440px;
+}
+.schedule-search span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.schedule-workspace .schedule-object {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.schedule-object > .rule-editor-heading {
+  margin: 0 0 10px;
+}
+.schedule-object :is(h1, h2) {
+  font-size: 19px;
+  overflow-wrap: anywhere;
+  margin: 0;
+  scroll-margin-top: 68px;
+}
+.schedule-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 0 0 10px;
+  padding: 10px 12px;
+  background: #edf1f6;
+  border: 1px solid #cbd5e3;
+  border-radius: 4px;
+}
+.schedule-context div {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.schedule-context dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.schedule-context dd {
+  margin: 3px 0 0;
+  overflow-wrap: anywhere;
+}
+.schedule-lifecycle {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: 8px 0 12px;
+}
+.schedule-lifecycle > p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.schedule-lifecycle .review-row {
+  border: 0;
+  padding: 0;
+}
+.schedule-object .governed-action-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+.schedule-object .governed-action-card {
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  gap: 12px;
+}
+.schedule-object .governed-action-card h3 {
+  font-size: 15px;
+}
+.schedule-object .parameter-fields {
+  border-radius: 4px;
+  margin: 0;
+}
+.schedule-object .schedule-timing {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.schedule-object .schedule-recurrence {
+  background: #f2f5f9;
+}
+.schedule-object .parameter-field small {
+  font-size: 12px;
+}
+.schedule-object .calculation-detail-tabs {
+  margin-bottom: 14px;
+}
+.schedule-object [aria-label="Schedule occurrences"] > h3 {
+  font-size: 15px;
+}
+@media (min-width: 1150px) {
+  .schedule-object .governed-action-grid {
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  }
+  .schedule-object .schedule-timing {
+    border-top: 0;
+    border-inline-start: 1px solid var(--line);
+    padding-top: 0;
+    padding-inline-start: 18px;
+  }
+}
+
+.schedule-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-bottom: 8px;
+}
+.schedule-summary .schedule-context {
+  flex: 1 1 520px;
+  margin: 0;
+}
+.schedule-summary .schedule-context div {
+  flex-basis: 120px;
+}
+.schedule-summary .schedule-lifecycle {
+  margin: 0;
+}
+.schedule-summary:has(.inline-error) .schedule-lifecycle {
+  flex-basis: 100%;
+}
+.schedule-object .parameter-fields > p {
+  text-align: left;
+  margin: 6px 0 10px;
+}
+.schedule-object .parameter-field {
+  margin-bottom: 8px;
+}
+.schedule-runs-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin: 8px 0;
+}
+.schedule-runs-toolbar p {
+  margin: 0;
+  color: var(--muted);
+}
+
+/* Program schedules start from definitions; source selection belongs inside the form. */
+.python-schedules [hidden] {
+  display: none !important;
+}
+.python-workspace .python-schedules {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.python-schedules
+  :is(input, button, label, p, select, textarea, summary, td, th) {
+  font-size: 13px;
+}
+.python-schedules .program-schedules-heading {
+  margin-bottom: 8px;
+}
+.python-schedules .program-schedules-heading :is(h1, h2) {
+  font-size: 19px;
+  margin: 0;
+  scroll-margin-top: 68px;
+}
+.python-schedules .management-catalog {
+  min-width: 0;
+}
+.python-schedules .management-detail {
+  margin: 14px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.python-schedules .react-cube-grid :is(th, td) {
+  font-size: 13px;
+  padding: 8px 10px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.python-schedules .react-cube-grid th[scope="row"] {
+  max-width: 320px;
+}
+.program-schedule-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin: 12px 0;
+}
+.program-schedule-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 280px;
+}
+.program-schedule-toolbar input {
+  min-width: 120px;
+  flex: 1;
+  max-width: 400px;
+}
+.program-schedule-toolbar span {
+  font-size: 13px;
+  color: var(--muted);
+}
+.program-schedule-detail .section-heading-row h3 {
+  font-size: 18px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 68px;
+}
+.program-schedule-saved-context {
+  padding: 10px 12px;
+  background: #edf1f6;
+  border: 1px solid #cbd5e3;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+.program-schedule-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  margin: 14px 0;
+}
+.program-schedule-form > div {
+  min-width: 0;
+}
+.program-schedule-form h4 {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+.program-schedule-form .python-authoring-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.program-schedule-form .parameter-fields {
+  border-radius: 4px;
+}
+.program-schedule-form .authority-summary {
+  background: transparent;
+  padding: 0;
+  border: 0;
+}
+.program-schedule-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.program-schedule-review {
+  padding: 12px;
+  border: 1px solid #bccde4;
+  border-radius: 4px;
+  background: #edf3fc;
+}
+.program-schedule-review h4,
+.program-schedule-review p {
+  margin: 0 0 10px;
+}
+.program-schedule-review button + button {
+  margin-left: 8px;
+}
+.program-runs-table [aria-selected="true"] {
+  background: #edf3fc;
+}
+@media (min-width: 1150px) {
+  .program-schedule-form {
+    grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  }
+  .program-schedule-timing {
+    border-left: 1px solid var(--line);
+    padding-left: 18px;
+  }
+}
+
+/* Authority comparison uses the full canvas; creation and inspection are distinct states. */
+.execution-authorities [hidden] {
+  display: none !important;
+}
+.python-workspace .execution-authorities {
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.execution-authorities
+  :is(input, button, label, p, select, textarea, summary, td, th, dd, dt) {
+  font-size: 13px;
+}
+.authority-workspace-heading h2 {
+  font-size: 19px;
+  margin: 0;
+  scroll-margin-top: 68px;
+}
+.execution-authorities .authority-grid {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 960px;
+}
+.execution-authorities .authority-grid :is(td, th) {
+  font-size: 13px;
+  padding: 9px 10px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.authority-grid th:nth-child(1) {
+  width: 19%;
+}
+.authority-grid th:nth-child(2) {
+  width: 9%;
+}
+.authority-grid th:nth-child(3) {
+  width: 22%;
+}
+.authority-grid th:nth-child(4) {
+  width: 21%;
+}
+.authority-grid th:nth-child(5) {
+  width: 21%;
+}
+.authority-grid th:nth-child(6) {
+  width: 8%;
+}
+.authority-validity time {
+  white-space: nowrap;
+}
+.authority-validity span {
+  display: inline;
+  margin-right: 4px;
+}
+.authority-validity span {
+  color: var(--muted);
+}
+.authority-detail {
+  margin-top: 16px;
+}
+.authority-detail .section-heading-row h3 {
+  margin: 0;
+  font-size: 18px;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 68px;
+}
+.authority-create {
+  max-width: 850px;
+}
+.authority-create .python-authoring-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.authority-create .authority-scope {
+  margin-top: 16px;
+  padding: 12px;
+  border: 1px solid #cbd5e3;
+  background: #f2f5f9;
+}
+.authority-action-review {
+  margin: 16px 0 0;
+  padding: 14px 0 0;
+  border-top: 1px solid var(--line);
+}
+.authority-action-review .review-check {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  margin: 0 0 12px;
+}
+.authority-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: #edf1f6;
+  border: 1px solid #cbd5e3;
+  border-radius: 4px;
+  margin: 12px 0;
+}
+.authority-facts div {
+  min-width: 0;
+  padding: 12px 16px;
+}
+.authority-facts dt {
+  margin: 0 0 5px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.authority-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 800px) {
+  .authority-create .python-authoring-fields,
+  .authority-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.authority-schedule-binding {
+  display: block;
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.authority-retained-scope {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-left: 3px solid #b8c8df;
+  background: #f2f5f9;
+}
+.authority-retained-scope p {
+  margin: 4px 0;
+}
+.authority-inspection > button {
+  margin-right: 8px;
+}
+
+.python-workspace .execution-authorities .authority-workspace-heading {
+  margin: 0 0 8px;
+  flex-wrap: wrap;
+}
+.python-workspace .execution-authorities .authority-workspace-heading h2 {
+  margin: 0;
+}
+.execution-authorities .program-schedule-toolbar {
+  margin: 8px 0 12px;
+}
+
+/* One working heading below the shared Logic / Automation destinations. */
+.calculation-context-heading
+  :is(
+    .section-heading-row,
+    .calculation-rule-detail-heading,
+    .rule-editor-heading
+  ) {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.calculation-context-heading h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 68px;
+}
+.calculation-context-heading .capability-heading-actions {
+  flex: 0 1 auto;
+  margin-left: auto;
+}
+.schedule-object-fields {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.calculation-area-menu {
+  min-width: 0;
+}
+.calculation-area-toggle {
+  display: none;
+}
+@media (max-width: 700px) {
+  .calculation-area-menu {
+    margin-bottom: 10px;
+  }
+  .calculation-area-toggle {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    width: 100%;
+    padding: 10px 12px;
+    border: 1px solid #c3cddd;
+    border-radius: 5px;
+    background: #eaf0f7;
+    color: var(--ink);
+    text-align: left;
+  }
+  .calculation-area-toggle > span:first-child {
+    color: var(--muted);
+  }
+  .calculation-area-toggle > span:last-child {
+    margin-left: auto;
+  }
+  .calculation-area-menu[data-open="false"] > nav {
+    display: none;
+  }
+  .calculation-area-menu[data-open="true"] > nav {
+    margin: 6px 0 0;
+  }
+  .calculation-area-menu .calculation-nav-group {
+    width: 100%;
+  }
+}
+
+/* A test is a working sequence, not a narrow source-code annotation. */
+.python-test-workspace {
+  grid-column: 1 / -1;
+  min-width: 0;
+  border-top: 1px solid #cbd5e3;
+  padding-top: 12px;
+}
+.python-test-workspace:empty {
+  display: none;
+}
+.python-test-workspace > .python-program-test {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px 16px;
+  align-items: start;
+}
+.python-test-workspace > .python-program-test > :not(.parameter-fields) {
+  grid-column: 1 / -1;
+}
+.python-test-workspace > .python-program-test > :is(h4, p) {
+  margin: 0;
+}
+.python-test-workspace > .python-program-test > button {
+  justify-self: start;
+}
+.python-test-workspace > .python-program-test > .parameter-fields {
+  margin: 0;
+  min-width: 0;
+}
+.python-test-workspace .react-cube-grid {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.python-test-workspace [aria-label="Python test impact"] > p {
+  margin: 8px 0;
+}
+.python-test-activation,
+.python-test-workspace > .reviewed-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.python-test-activation:empty {
+  display: none;
+}
+@media (max-width: 800px) {
+  .python-test-workspace > .python-program-test {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.python-environment-setup {
+  min-width: 0;
+}
+.python-environment-setup > section {
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-soft);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.python-environment-setup > section > :is(h4, p, label) {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.python-environment-setup label {
+  display: grid;
+  gap: 4px;
+}
+.python-environment-setup select {
+  width: 100%;
+  min-width: 0;
+}
+.python-environment-comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  width: 100%;
+  margin: 0;
+  background: var(--line);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.python-environment-comparison > div {
+  min-width: 0;
+  padding: 8px 10px;
+  background: var(--surface);
+  overflow-wrap: anywhere;
+}
+.python-environment-comparison dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+.python-environment-comparison dd {
+  margin: 4px 0 0;
+  font-weight: 600;
+}
+
+.rule-run-inputs pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.definition-source-identity {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 16px;
+  margin: 6px 0 10px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.definition-source-identity > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.calculation-rule-detail
+  .rule-source-workspace
+  .definition-source-layout:has(.definition-source-outcome) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.calculation-rule-detail
+  .rule-source-workspace
+  .definition-source-outcome:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  gap: 8px 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-soft, #f0f4f9);
+}
+.rule-source-workspace .definition-source-outcome > :is(p, details) {
+  margin: 0;
+}
+.rule-source-workspace .definition-source-outcome > [role="alert"] {
+  flex-basis: 100%;
+}
+.rule-source-workspace [aria-label="Validate saved source"] {
+  flex: 1 1 400px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.rule-source-workspace
+  [aria-label="Validate saved source"]
+  > .parameter-fields {
+  flex: 1 1 260px;
+  min-width: 0;
+  margin: 0;
+}
+.rule-source-workspace [aria-label="Validate saved source"] > :is(p, div) {
+  flex-basis: 100%;
+}
+
+/* Result coordinates are divided into shared context and varying row axes. */
+.python-result-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  background: var(--surface-subtle, #f3f6fb);
+  border: 1px solid var(--line);
+  border-bottom: 0;
+}
+.python-result-context > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.python-result-context dt {
+  color: var(--muted);
+}
+.python-result-context dd {
+  margin: 0;
+  font-weight: 600;
+}
+.python-result-grid thead th,
+.python-result-grid tbody th,
+.python-result-grid td {
+  vertical-align: top;
+}
+.python-result-grid tbody th {
+  position: static;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 24rem;
+}
+.python-result-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+}
+.python-result-pages > span {
+  margin-right: auto;
+}
+.python-result-summary {
+  font-weight: 600;
+}
+.python-test-impact > [aria-label="Test result"] > h5 {
+  font-size: inherit;
+  margin: 12px 0 8px;
+}
+
+.python-test-impact .react-cube-grid {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.python-test-impact .python-result-grid :is(th, td).python-result-axis,
+.python-test-impact .python-result-grid :is(th, td).python-result-label {
+  text-align: left;
+}
+.python-impact-text {
+  display: block;
+  min-width: 16rem;
+  max-width: 28rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.python-impact-grid details {
+  min-width: 16rem;
+  max-width: 28rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
+.python-test-impact .python-result-grid :is(th, td).python-result-number {
+  text-align: right;
+}
+
+/* Program execution follows its shared inputs and keeps authority selection local. */
+.python-execution-workspace {
+  grid-column: 1 / -1;
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.python-execution-workspace:empty {
+  display: none;
+}
+.python-run-authority {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  margin-bottom: 12px;
+}
+.python-run-authority > label {
+  display: grid;
+  gap: 6px;
+  flex: 0 1 420px;
+  min-width: 0;
+}
+.python-run-authority select {
+  width: 100%;
+  min-width: 0;
+}
+.python-run-authority > p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.python-execution-workspace .python-program-run {
+  padding: 12px;
+  border: 1px solid #cbd5e3;
+  border-radius: 4px;
+  background: #eaf0f7;
+}

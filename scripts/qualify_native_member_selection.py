@@ -29,6 +29,12 @@ from scripts.audit_disposable_docker_cleanup_candidates import (
     CleanupError, OwnedDockerRun, bound_command, docker, write_json)
 
 TEST_SUITES = {
+    'owned-job-directory': ('tests.test_owned_job_directory_postgres',
+                            'OwnedJobDirectoryPostgresTests',
+                            'openepm-owned-job-directory-qualification-v1'),
+    'metadata-member-filter': ('tests.test_metadata_member_filter_postgres',
+                               'MetadataMemberFilterPostgresTests',
+                               'openepm-metadata-member-filter-qualification-v1'),
     'metadata-security-tag-authoring': ('tests.test_public_mutation_contracts_postgres',
                                        'PublicMutationContractsPostgresTests',
                                        'openepm-metadata-security-tag-authoring-qualification-v1'),
@@ -264,6 +270,7 @@ TEST_SUITES = {
                           'openepm-receipt-retention-qualification-v1'),
 }
 TEST_CASES = {
+    'owned-job-directory': ('tests.test_owned_job_directory_postgres.OwnedJobDirectoryPostgresTests',),
     'legacy-sequence-upgrade': (
         'tests.test_definition_owner_lifecycle_postgres.'
         'DefinitionOwnerLifecyclePostgresTests.'
@@ -751,6 +758,10 @@ TEST_CASES = {
 }
 TEST_MODULE = TEST_SUITES['native-selection'][0]
 SOURCE_FILES = (
+    'tests/test_owned_job_directory_postgres.py',
+    'tests/test_metadata_member_filter_postgres.py',
+    'tests/test_group_authoring_context_postgres.py',
+    'tests/test_group_python_environments_postgres.py',
     'tests/test_cell_editability_postgres.py',
     'tests/test_public_mutation_contracts_postgres.py',
     'tests/test_public_contract_diagnostics_postgres.py',

@@ -160,9 +160,7 @@ it("creates a native user through the reviewed platform write envelope", async (
   fireEvent.change(form.getByLabelText("Display name"), {
     target: { value: "Bob" },
   });
-  fireEvent.click(
-    form.getByLabelText("I reviewed the exact user identity and descriptions."),
-  );
+
   fireEvent.click(form.getByRole("button", { name: "Create native user" }));
   await waitFor(() => expect(writes).toHaveLength(1));
   expect(writes[0]).toEqual({
@@ -305,41 +303,46 @@ it("retries a missing directory receipt with the original packet and key", async
   expect(writes[1]).toEqual(writes[0]);
 });
 
-it.each(["PLATFORM_WRITE_ARGUMENTS_INVALID", "DIRECTORY_USER_UPDATE_INVALID"])(
-  "lets the operator correct %s under a new key",
-  async (error) => {
-    const normal = directoryFetch([]);
-    const writes: Array<Record<string, unknown>> = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const body = JSON.parse(String(init?.body));
-        if (body.program.function !== "identity.native-user.update")
-          return normal(input, init);
-        writes.push(body);
-        return writes.length === 1
-          ? new Response(JSON.stringify({ error }), { status: 400 })
-          : new Response(JSON.stringify({ status: "Active" }));
-      }),
-    );
-    render(<ServerAdministration functions={functions} />);
-    await screen.findByText("Alice");
-    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-    const name = screen.getByLabelText("Display name");
-    fireEvent.change(name, { target: { value: "First edit" } });
-    fireEvent.submit(name.closest("form")!);
-    expect(await screen.findByRole("alert")).toHaveTextContent(error);
-    expect(
-      screen.queryByRole("region", { name: "Directory change recovery" }),
-    ).toBeNull();
-    expect(name).toHaveValue("First edit");
-    fireEvent.change(name, { target: { value: "Corrected edit" } });
-    fireEvent.submit(name.closest("form")!);
-    await screen.findByText("Updated Corrected edit.");
-    expect(writes).toHaveLength(2);
-    expect(writes[0].idempotencyKey).not.toBe(writes[1].idempotencyKey);
-  },
-);
+it.each([
+  "PLATFORM_WRITE_ARGUMENTS_INVALID",
+  "DIRECTORY_USER_UPDATE_INVALID",
+  "DIRECTORY_DISPLAY_NAME_INVALID",
+])("lets the operator correct %s under a new key", async (error) => {
+  const normal = directoryFetch([]);
+  const writes: Array<Record<string, unknown>> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function !== "identity.native-user.update")
+        return normal(input, init);
+      writes.push(body);
+      return writes.length === 1
+        ? new Response(JSON.stringify({ error }), { status: 400 })
+        : new Response(JSON.stringify({ status: "Active" }));
+    }),
+  );
+  render(<ServerAdministration functions={functions} />);
+  await screen.findByText("Alice");
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const name = screen.getByLabelText("Display name");
+  fireEvent.change(name, { target: { value: "First edit" } });
+  fireEvent.submit(name.closest("form")!);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    error === "DIRECTORY_DISPLAY_NAME_INVALID"
+      ? "Retype the display name to remove hidden control characters. Descriptions can contain line breaks."
+      : error,
+  );
+  expect(
+    screen.queryByRole("region", { name: "Directory change recovery" }),
+  ).toBeNull();
+  expect(name).toHaveValue("First edit");
+  fireEvent.change(name, { target: { value: "Corrected edit" } });
+  fireEvent.submit(name.closest("form")!);
+  await screen.findByText("Updated Corrected edit.");
+  expect(writes).toHaveLength(2);
+  expect(writes[0].idempotencyKey).not.toBe(writes[1].idempotencyKey);
+});
 
 it("keeps password assignment confirmed when its subsequent directory read fails", async () => {
   const writes: Array<Record<string, unknown>> = [];
@@ -660,4 +663,305 @@ it("keeps directory drafts and selection until a section change is accepted", as
   act(() => proceed?.());
   expect(await screen.findByText("Finance")).toBeInTheDocument();
   expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+});
+
+it("keeps the displayed membership target aligned with the submitted subject while filtering records", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const normal = directoryFetch(writes);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "identity.native-user.list") {
+        const value = await (await normal(input, init)).json();
+        value.items.push({
+          ...value.items[0],
+          subjectId: "subject-2",
+          username: "bob",
+          displayName: "Bob",
+        });
+        return Response.json(value);
+      }
+      return normal(input, init);
+    }),
+  );
+  render(<ServerAdministration functions={functions} section="membership" />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Change user or group" }),
+  );
+  const user = await screen.findByRole("combobox", { name: /^User/ });
+  expect(user).toHaveValue("subject-1");
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Search directory" }),
+    { target: { value: "Bob" } },
+  );
+  expect(user).toHaveValue("subject-1");
+  expect((user as HTMLSelectElement).selectedOptions[0].textContent).toContain(
+    "Alice",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Remove membership" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0].program).toEqual({
+    languageVersion: 2,
+    function: "identity.group.membership.set",
+    arguments: { subjectId: "subject-1", groupId: "finance", action: "remove" },
+  });
+});
+
+it("opens the chosen directory editor and restores its filtered list and keyboard origin", async () => {
+  vi.stubGlobal("fetch", directoryFetch([]));
+  render(<ServerAdministration functions={functions} />);
+  await screen.findByText("Alice");
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Search directory" }),
+    { target: { value: "Alice" } },
+  );
+  const edit = screen.getByRole("button", { name: "Edit" });
+  edit.focus();
+  fireEvent.click(edit);
+  expect(
+    screen.getByRole("heading", { name: "Edit native user" }),
+  ).toHaveFocus();
+  expect(
+    screen.queryByRole("region", { name: "Directory records" }),
+  ).toBeNull();
+  fireEvent.change(screen.getByLabelText("Display name"), {
+    target: { value: "Alice temporary edit" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "← Back to users" }));
+  expect(
+    screen.getByRole("searchbox", { name: "Search directory" }),
+  ).toHaveValue("Alice");
+  expect(edit).toHaveFocus();
+  expect(
+    screen.queryByRole("heading", { name: "Edit native user" }),
+  ).toBeNull();
+});
+
+it("does not offer membership addition to an inactive group", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const normal = directoryFetch(writes);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "identity.group.membership.list")
+        return Response.json({ items: [], nextAfter: null });
+      const response = await normal(input, init);
+      if (body.program.function !== "identity.group.list") return response;
+      const page = await response.json();
+      page.items[0].status = "Inactive";
+      return Response.json(page);
+    }),
+  );
+  render(<ServerAdministration functions={functions} section="membership" />);
+  const selected = await screen.findByRole("region", {
+    name: "Selected membership",
+  });
+  expect(selected).toHaveTextContent("Inactive");
+  expect(screen.getByRole("button", { name: "Add membership" })).toBeDisabled();
+  expect(selected).toHaveTextContent(
+    "Choose an active group to add membership.",
+  );
+  expect(writes).toHaveLength(0);
+});
+
+it.each(["pending", "unconfirmed", "unconfirmed return"] as const)(
+  "keeps the selected membership pair while its save is %s",
+  async (phase) => {
+    const normal = directoryFetch([]);
+    const writes: any[] = [];
+    let directoryLoads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        const fn = body.program.function;
+        if (
+          fn === "identity.native-user.list" ||
+          fn === "identity.group.list"
+        ) {
+          const response = await normal(input, init);
+          const page = await response.json();
+          if (fn === "identity.native-user.list") directoryLoads += 1;
+          const row = page.items[0];
+          page.items.push(
+            fn === "identity.native-user.list"
+              ? {
+                  ...row,
+                  subjectId: "subject-2",
+                  username: "bob",
+                  displayName: "Bob",
+                }
+              : {
+                  ...row,
+                  groupId: "planning",
+                  groupName: "planning",
+                  displayName: "Planning",
+                },
+          );
+          if (phase === "unconfirmed return" && directoryLoads > 2)
+            page.items.reverse();
+          return Response.json(page);
+        }
+        if (fn === "identity.group.membership.set") {
+          writes.push(body);
+          if (phase === "pending") await held;
+          else throw new Error("Response interrupted");
+          return Response.json({
+            subjectId: "subject-1",
+            groupId: "finance",
+            membership: false,
+            sessionsRevoked: true,
+          });
+        }
+        if (fn === "platform.operation.receipt.read")
+          return Response.json({
+            operationId: writes[0].idempotencyKey,
+            function: "identity.group.membership.set",
+            status: "Committed",
+            committedAt: "2026-12-04T08:00:00Z",
+          });
+        return normal(input, init);
+      }),
+    );
+    render(<ServerAdministration functions={functions} />);
+    await screen.findByText("Alice");
+    fireEvent.click(screen.getByRole("button", { name: "Membership" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Change user or group" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Remove membership" }));
+    await waitFor(() => expect(writes).toHaveLength(1));
+    if (phase !== "pending")
+      await screen.findByRole("region", { name: "Directory change recovery" });
+    if (phase === "unconfirmed return") {
+      fireEvent.click(screen.getByRole("button", { name: "Groups" }));
+      await screen.findByRole("heading", { name: "Groups" });
+      fireEvent.click(screen.getByRole("button", { name: "Membership" }));
+      await screen.findByRole("region", { name: "Selected membership" });
+    }
+    const user = screen.getByRole("combobox", {
+      name: "User",
+      hidden: true,
+    });
+    const group = screen.getByRole("combobox", {
+      name: "Group",
+      hidden: true,
+    });
+    fireEvent.change(user, { target: { value: "subject-2" } });
+    fireEvent.change(group, { target: { value: "planning" } });
+    expect(user).toHaveValue("subject-1");
+    expect(group).toHaveValue("finance");
+    expect(user).toBeDisabled();
+    expect(group).toBeDisabled();
+    expect(
+      screen.getByRole("searchbox", { name: "Find a user", hidden: true }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole("searchbox", { name: "Find a group", hidden: true }),
+    ).toBeDisabled();
+    const selected = screen.getByRole("region", {
+      name: "Selected membership",
+    });
+    expect(selected).toHaveTextContent("Alice");
+    expect(selected).toHaveTextContent("Finance");
+    if (phase === "pending") await act(async () => release());
+    else
+      fireEvent.click(
+        screen.getByRole("button", { name: "Check original directory change" }),
+      );
+    if (phase === "unconfirmed return") {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Change user or group" }),
+        ).toBeEnabled(),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Change user or group" }),
+      );
+    }
+    await waitFor(() =>
+      expect(screen.getByRole("combobox", { name: "User" })).toBeEnabled(),
+    );
+    expect(screen.getByRole("combobox", { name: "User" })).toHaveValue(
+      "subject-1",
+    );
+    expect(screen.getByRole("combobox", { name: "Group" })).toHaveValue(
+      "finance",
+    );
+    fireEvent.change(screen.getByRole("combobox", { name: "User" }), {
+      target: { value: "subject-2" },
+    });
+    fireEvent.change(screen.getByRole("combobox", { name: "Group" }), {
+      target: { value: "planning" },
+    });
+    const settled = screen.getByRole("region", { name: "Selected membership" });
+    expect(settled).toHaveTextContent("Bob");
+    expect(settled).toHaveTextContent("Planning");
+    if (phase === "pending")
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Removed Alice (alice) from Finance (finance-admins).",
+      );
+    expect(writes).toHaveLength(1);
+    expect(writes[0].program.arguments).toEqual({
+      subjectId: "subject-1",
+      groupId: "finance",
+      action: "remove",
+    });
+  },
+);
+
+it("keeps an explicitly chosen person beyond the first hundred options through choice searches", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  const normal = directoryFetch(writes);
+  const people = Array.from({ length: 120 }, (_, index) => ({
+    subjectId: `person-${index + 1}`,
+    username: `planner-${index + 1}`,
+    displayName: `Person ${index + 1}`,
+    shortDescription: "",
+    semanticDescription: "",
+    status: "Active",
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "identity.native-user.list") {
+        const offset = body.program.arguments.offset;
+        return Response.json({
+          items: people.slice(offset, offset + 100),
+          nextOffset: offset === 0 ? 100 : null,
+        });
+      }
+      return normal(input, init);
+    }),
+  );
+  render(<ServerAdministration functions={functions} section="membership" />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Change user or group" }),
+  );
+  const user = await screen.findByRole("combobox", { name: "User" });
+  const query = screen.getByRole("searchbox", { name: "Find a user" });
+  fireEvent.change(query, { target: { value: "planner-119" } });
+  expect(user).toHaveValue("person-1");
+  fireEvent.change(user, { target: { value: "person-119" } });
+  fireEvent.change(query, { target: { value: "" } });
+  expect(user).toHaveValue("person-119");
+  expect((user as HTMLSelectElement).selectedOptions[0].textContent).toContain(
+    "Person 119",
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Add membership" }));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect((writes[0].program as { arguments: unknown }).arguments).toEqual({
+    subjectId: "person-119",
+    groupId: "finance",
+    action: "add",
+  });
 });

@@ -28,6 +28,21 @@ export function firstSecuritySection(functions: Record<string, unknown>) {
   )?.[0];
 }
 
+export function securitySectionUnavailable(
+  id: string,
+  functions: Record<string, unknown>,
+) {
+  return Object.entries(securitySectionReads).some(
+    ([sectionId, name]) => sectionId === id && !functions[name],
+  );
+}
+
+export function securitySectionsFor(functions: Record<string, unknown>) {
+  return workspaceSections.security.filter(
+    (section) => !securitySectionUnavailable(section.id, functions),
+  );
+}
+
 export function ruleSectionsFor(functions: Record<string, unknown>) {
   const names = Object.keys(functions);
   return workspaceSections.rules.filter((section) =>
@@ -49,8 +64,7 @@ export const workspaceSections: Record<WorkspaceArea, WorkspaceSection[]> = {
     {
       id: "export",
       label: "Export",
-      description:
-        "Create and download a governed snapshot of application data.",
+      description: "Create and download a snapshot of application data.",
       prefixes: ["facts.transfer.export"],
     },
     {
@@ -75,18 +89,6 @@ export const workspaceSections: Record<WorkspaceArea, WorkspaceSection[]> = {
   ],
   rules: [
     {
-      id: "python",
-      label: "Python programs",
-      description:
-        "Write Python, validate the current source, test its effects and activate it.",
-      prefixes: [
-        "python.program.",
-        "python.environment.",
-        "python.build.",
-        "python.workflow.",
-      ],
-    },
-    {
       id: "rules",
       label: "Calculation rules",
       description: "Author, publish and run reusable rules.",
@@ -100,9 +102,21 @@ export const workspaceSections: Record<WorkspaceArea, WorkspaceSection[]> = {
       prefixes: ["calculated.member."],
     },
     {
+      id: "python",
+      label: "Python programs",
+      description:
+        "Write Python, validate the current source, test its effects and activate it.",
+      prefixes: [
+        "python.program.",
+        "python.environment.",
+        "python.build.",
+        "python.workflow.",
+      ],
+    },
+    {
       id: "schedules",
-      label: "Schedules",
-      description: "Inspect and maintain scheduled application work.",
+      label: "Rule schedules",
+      description: "Inspect and maintain recurring calculation-rule runs.",
       prefixes: ["application.schedule.", "schedule."],
     },
     {

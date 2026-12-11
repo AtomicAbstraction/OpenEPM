@@ -209,7 +209,7 @@ class PostgresCubeQuery:
                 db.execute('SET TRANSACTION READ ONLY')
                 configure_statement_timeout(db, 5000)
                 PostgresNumericFactStore._set_scope(db, scope)
-                if operation not in ('facts.cube.scan', 'facts.export.page'):
+                if operation not in ('facts.cube.scan', 'facts.export.page', 'facts.line-detail.list'):
                     raise ValueError('CUBE_READ_OPERATION_INVALID')
                 access = PostgresAccessChecker.check_in_transaction(
                     db, self.identity, scope, 'read', function=operation)
@@ -223,7 +223,8 @@ class PostgresCubeQuery:
                               else None)
                 authorization = (dimensional.scope_digest if dimensional is not None
                                  else _read_authorization_digest(access))
-                if dimensional is not None and operation == 'facts.export.page':
+                if (operation == 'facts.line-detail.list'
+                        or dimensional is not None and operation == 'facts.export.page'):
                     authorization = _canonical_digest([operation, authorization])
                 if expected_authorization is not None and authorization != expected_authorization:
                     raise ValueError(CUBE_READ_AUTHORIZATION_STALE)
@@ -273,7 +274,8 @@ class PostgresCubeQuery:
                     return self._page(
                         db, scope, members, page_after, snapshot_revision,
                         state['commit_revision'], include_missing, fetch_limit,
-                        assignment_scope=page_scope, include_zero=include_zero)
+                        assignment_scope=page_scope, include_zero=include_zero,
+                        numeric_only=operation == 'facts.line-detail.list')
                 page, has_more, next_after = authorized_read_page(
                     db, self.identity, scope, after=after, limit=limit,
                     fetch=fetch_page, cursor_key=lambda row: row['seriesKey'],
@@ -299,7 +301,8 @@ class PostgresCubeQuery:
                             db, scope, members, page_after, snapshot_revision,
                             after_state['commit_revision'], include_missing,
                             fetch_limit, assignment_scope=page_scope,
-                            include_zero=include_zero)
+                            include_zero=include_zero,
+                            numeric_only=operation == 'facts.line-detail.list')
                     page, has_more, next_after = authorized_read_page(
                         db, self.identity, scope, after=after, limit=limit,
                         fetch=fetch_history,
@@ -355,7 +358,7 @@ class PostgresCubeQuery:
               member_sets: dict[str, list[str]] | None = None,
               series_keys: tuple[str, ...] = (),
               assignment_scope=None,
-              include_zero: bool = True) -> list[dict]:
+              include_zero: bool = True, numeric_only: bool = False) -> list[dict]:
         current = snapshot_revision == current_revision
         if current:
             # Each protected view has at most one current row per coordinate:
@@ -526,8 +529,9 @@ class PostgresCubeQuery:
             {source} {scope_predicate}
             AND (%s OR COALESCE(n.present,false) OR COALESCE(t.present,false))
             AND (%s OR NOT COALESCE(n.present,false) OR {numeric_amount}<>0)
+            AND (%s OR COALESCE(n.present,false))
             {existed_at_snapshot}"""
-        parameters = (*parameters, include_missing, include_zero)
+        parameters = (*parameters, include_missing, include_zero, not numeric_only)
         tail = ' ORDER BY c.series_key LIMIT %s'
         if assignment_scope is not None:
             from .dimensional_privileges import coordinate_read_filter_sql

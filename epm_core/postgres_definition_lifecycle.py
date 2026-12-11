@@ -114,7 +114,7 @@ def read_governance_definition(db, scope, kind, definition_id, *, identity, func
     return row if row[key] is not None else None
 
 
-def read_governance_definition_page(db, scope, kind, *, after, limit, identity, function, access, status=None):
+def read_governance_definition_page(db, scope, kind, *, after, limit, identity, function, access, status=None, query=None):
     """Read the collection identity, bounded page and revisions from one snapshot."""
     table, key = _GOVERNANCE_TABLES[kind]
     authority = resolve_effective_dimensional_scope(db, identity, scope, access=access)
@@ -126,6 +126,8 @@ def read_governance_definition_page(db, scope, kind, *, after, limit, identity, 
             AND NOT EXISTS (SELECT 1 FROM visible WHERE {key}=hidden.{key}))''').format(
                 table=sql.Identifier(table), key=sql.Identifier(key))
     # Off-page rows carry only the ID and token needed for collection fencing.
+    # Search narrows the page, not the visible collection: its token and any
+    # mixed-scope refusal must retain the existing whole-collection boundary.
     rows = db.execute(sql.SQL('''WITH visible AS MATERIALIZED (
         SELECT governed.{key},governed.state_token FROM epm.{table} governed
         WHERE governed.workspace_id=%(workspace)s AND governed.application_id=%(application)s
@@ -134,6 +136,9 @@ def read_governance_definition_page(db, scope, kind, *, after, limit, identity, 
         SELECT governed.* FROM epm.{table} governed JOIN visible USING ({key})
         WHERE governed.workspace_id=%(workspace)s AND governed.application_id=%(application)s
           AND (%(after)s::text IS NULL OR governed.{key}>%(after)s)
+          AND (%(query)s::text IS NULL OR
+            strpos(lower(governed.{key}),lower(%(query)s))>0 OR
+            strpos(lower(governed.definition->>'name'),lower(%(query)s))>0)
         ORDER BY governed.{key} LIMIT %(limit)s
     )
     SELECT v.{key},v.state_token,page.{key} IS NOT NULL AS on_page,
@@ -145,7 +150,7 @@ def read_governance_definition_page(db, scope, kind, *, after, limit, identity, 
     ORDER BY v.{key}''').format(table=sql.Identifier(table), key=sql.Identifier(key),
         visible=_governance_visible_sql(authority, kind), hidden=hidden),
         {'workspace': scope.workspace_id, 'application': scope.application_id,
-         'after': after, 'limit': limit + 1, 'status': status}).fetchall()
+         'after': after, 'limit': limit + 1, 'status': status, 'query': query}).fetchall()
     if not rows:
         raise ValueError('APPLICATION_UNAVAILABLE')
     observed = rows[0]
@@ -157,6 +162,10 @@ def read_governance_definition_page(db, scope, kind, *, after, limit, identity, 
             separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
     elif status is not None:
         token = sha256(f'openepm-governance-list-v1:{kind}:{status}:{token}'.encode()).hexdigest()
+    if query:
+        token = sha256(json.dumps(['openepm-governance-search-v1', kind, query,
+            scope.workspace_id, scope.application_id, identity.issuer, identity.subject_id, token],
+            separators=(',', ':'), ensure_ascii=True).encode('ascii')).hexdigest()
     _require_current_governance_read(db, scope, identity, kind, function, authority, observed)
     if observed['hidden_exists']:
         raise AccessDenied(f'APPLICATION_{kind.upper()}_SCOPE_UNAVAILABLE')

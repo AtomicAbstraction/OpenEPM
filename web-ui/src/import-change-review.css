@@ -1,0 +1,221 @@
+/* Container sizing also applies to scenario-copy previews in narrower panels. */
+.import-change-review {
+  container: import-comparison / inline-size;
+  min-width: 0;
+}
+.import-change-review > p {
+  margin: 6px 0;
+  line-height: 1.5;
+}
+.import-change-review .react-grid-scroll {
+  margin: 10px 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.import-change-review .react-cube-grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.import-change-review .react-cube-grid caption {
+  text-align: left;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 600;
+  background: #f0f4fa;
+  color: var(--ink);
+}
+.import-change-review .react-cube-grid :is(th, td) {
+  text-align: left;
+  vertical-align: top;
+  font-size: 13px;
+  padding: 8px 10px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+  min-width: 0;
+  max-width: none;
+}
+.import-change-review .react-cube-grid thead th {
+  background: #e8eef7;
+  color: #384a64;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.import-change-review .react-cube-grid .change-coordinate {
+  position: static;
+  background: #f8fafd;
+  color: var(--ink);
+  font-weight: 400;
+}
+.import-change-review .change-coordinate dl,
+.import-change-review .change-coordinate dd {
+  margin: 0;
+}
+.import-change-review .change-coordinate dl > div {
+  display: grid;
+  grid-template-columns: minmax(0, 0.6fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.import-change-review .change-coordinate dt {
+  font-weight: 400;
+  color: var(--muted);
+}
+.import-change-review .change-coordinate dd {
+  color: var(--ink);
+  font-weight: 600;
+}
+.import-change-review .react-cube-grid .change-number {
+  text-align: right;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.import-change-review .change-number :is(details, li, div) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.import-change-review .react-cube-grid .change-text {
+  min-width: 0;
+  white-space: pre-wrap;
+}
+.import-change-review .change-review-revisions summary {
+  cursor: pointer;
+}
+.import-change-review .change-review-revisions {
+  margin: 6px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.import-change-review .metadata-text-value {
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.import-change-review .metadata-text-short .metadata-text-content {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.import-change-review .change-shared-context {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #f0f4fa;
+}
+.import-change-review .change-coordinate-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.import-change-review .change-coordinate-controls button {
+  min-height: 28px;
+  padding: 3px 8px;
+  font: inherit;
+}
+.import-change-review .change-shared-context dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 20px;
+  margin: 8px 0 0;
+}
+.import-change-review .change-shared-context dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.import-change-review .change-shared-context dt {
+  color: var(--muted);
+}
+.import-change-review .change-shared-context dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.import-change-review .change-action,
+.import-change-review .change-source-note {
+  margin-top: 4px;
+  color: var(--muted);
+}
+.import-change-review .change-action {
+  display: inline-block;
+  margin-right: 12px;
+}
+.import-change-review .change-source {
+  display: inline-block;
+  margin-top: 4px;
+  font-weight: 400;
+}
+.import-change-review .change-source[open] {
+  display: block;
+}
+.import-change-review .change-source summary {
+  cursor: pointer;
+  color: var(--link, #2451a4);
+}
+.import-change-review .change-source p {
+  margin: 4px 0;
+}
+.import-change-review .change-source code {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: inherit;
+}
+.import-change-review .change-value-label {
+  display: none;
+}
+@container import-comparison (max-width: 680px) {
+  /* Explicit table/row/cell roles preserve semantics when rows reflow. */
+  .import-change-review .react-cube-grid,
+  .import-change-review .react-cube-grid tbody {
+    display: block;
+  }
+  .import-change-review .react-cube-grid caption {
+    display: block;
+  }
+  .import-change-review .react-cube-grid thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .import-change-review .react-cube-grid tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-bottom: 2px solid var(--line);
+  }
+  .import-change-review .react-cube-grid tbody tr:last-child {
+    border-bottom: 0;
+  }
+  .import-change-review .react-cube-grid .change-coordinate {
+    grid-column: 1 / -1;
+  }
+  .import-change-review .change-coordinate dl > div {
+    grid-template-columns: minmax(65px, 0.4fr) minmax(0, 1fr);
+  }
+  .import-change-review .change-value-label {
+    display: block;
+    margin-bottom: 4px;
+    color: var(--muted);
+    font-weight: 600;
+    text-align: left;
+  }
+}
+@container import-comparison (max-width: 300px) {
+  .import-change-review .react-cube-grid tbody tr {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

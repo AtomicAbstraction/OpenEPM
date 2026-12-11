@@ -29,8 +29,28 @@
   white-space: pre;
 }
 .python-rule-editor__source:focus-visible {
-  outline: 2px solid var(--purple);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
+}
+.python-rule-editor__source mark {
+  background: #f3cf69;
+  color: #21180a;
+  outline: 1px solid currentColor;
+}
+.python-rule-editor__source .python-rule-editor__point {
+  border-left: 3px solid #f3cf69;
+  margin-left: -3px;
+  background: transparent;
+  outline: none;
+}
+@media (forced-colors: active) {
+  .python-rule-editor__source mark {
+    background: Highlight;
+    color: HighlightText;
+  }
+  .python-rule-editor__source .python-rule-editor__point {
+    border-color: Highlight;
+  }
 }
 .python-rule-editor > p,
 .python-rule-editor > [role="alert"],
@@ -66,30 +86,67 @@
   tab-size: 4;
 }
 .python-rule-editor__fallback textarea:focus-visible {
-  outline: 2px solid var(--purple);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .python-rule-editor__diagnostics {
-  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
 .python-rule-editor__diagnostics p {
   margin: 0;
 }
 .python-rule-editor__diagnostics ul {
   margin: 8px 0 0;
-  padding-left: 20px;
+  padding: 0;
+  list-style: none;
+  max-height: min(240px, 35dvh);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  scroll-padding-block: 6px;
+}
+.python-rule-editor__diagnostics ul:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.python-rule-editor__diagnostics li {
+  padding: 8px 10px;
+  border-left: 3px solid var(--line);
+  background: #f3f6fa;
+}
+.python-rule-editor__diagnostics li[data-severity="error"] {
+  border-left-color: #a43333;
+}
+.python-rule-editor__diagnostics li[data-severity="warning"] {
+  border-left-color: #8a6619;
 }
 .python-rule-editor__diagnostics li + li {
-  margin-top: 8px;
+  margin-top: 6px;
 }
 .python-rule-editor__diagnostics button {
-  display: inline;
+  display: block;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   text-align: left;
   color: var(--ink);
   background: transparent;
   border: 0;
   padding: 0;
+  font: inherit;
+  text-decoration: none;
+}
+.python-diagnostic-severity {
+  font-weight: 600;
+  text-transform: capitalize;
+}
+.python-diagnostic-location {
+  display: block;
+  width: fit-content;
+  margin-block: 3px;
+  color: var(--accent);
   text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .python-rule-editor__diagnostics code {
   overflow-wrap: anywhere;
@@ -100,4 +157,48 @@
   padding: 0;
   margin: 0;
   min-width: 0;
+}
+
+.python-rule-editor__diagnostics:first-child {
+  border-top: 0;
+}
+.python-rule-editor__inspection {
+  border-top: 1px solid var(--line);
+}
+.python-rule-editor__inspection > summary {
+  padding: 10px 16px;
+  cursor: pointer;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.python-rule-editor__inspection > summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.python-diagnostic-details,
+.python-build-details {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.python-diagnostic-details > summary,
+.python-build-details > summary,
+.python-source-records > summary {
+  cursor: pointer;
+}
+.python-diagnostic-details dl,
+.python-build-details dl {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 8px 0;
+}
+.python-diagnostic-details dd,
+.python-build-details dd {
+  margin: 0;
+}
+.python-source-records {
+  margin-top: 10px;
 }

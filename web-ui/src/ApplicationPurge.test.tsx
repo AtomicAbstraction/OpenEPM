@@ -361,9 +361,9 @@ it("discloses reload/sign-out persistence and the definite reconciliation lifeti
   display();
   open();
   expect(
-    screen.getByText(/This browser stores the exact deletion retry request/),
+    screen.getByText(/Deletion recovery details stay in this browser/),
   ).toHaveTextContent(
-    "survives reload and sign-out until the request is reconciled as deleted or definitively rejected",
+    "until the request is resolved, including after reload or sign-out",
   );
 });
 

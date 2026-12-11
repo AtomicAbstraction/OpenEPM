@@ -1,0 +1,2403 @@
+{
+  "format": "openepm-prd-function-reference-v1",
+  "functions": {
+    "security.workspace.access.set": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": {
+        "action": "grant or revoke",
+        "role": "Administrator or null on revoke",
+        "subjectId": "verified-provider subject ID"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "idempotencyScope": "workspace security-operation namespace shared with application and rule grant writes",
+      "mcpTools": [
+        "set_v2_workspace_access"
+      ],
+      "mode": "atomic_security_write",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the active subjectId from the current verified identity directory and supply a new workspace request key.",
+            "name": "Grant workspace administration to a user",
+            "program": {
+              "arguments": {
+                "action": "grant",
+                "role": "Administrator",
+                "subjectId": "example-existing-subject"
+              },
+              "function": "security.workspace.access.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Use the exact subjectId of the existing workspace grant and supply a new workspace request key.",
+            "name": "Revoke workspace administration from a user",
+            "program": {
+              "arguments": {
+                "action": "revoke",
+                "role": null,
+                "subjectId": "example-existing-subject"
+              },
+              "function": "security.workspace.access.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresGrantStore",
+        "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, this attempt was rolled back. Check current authority before retrying the exact program and original key.",
+        "semanticRules": [
+          "Use the MCP listener bound to the intended workspace. The core checks current workspace administrator authority.",
+          "Grant uses role Administrator. Revoke uses a null role.",
+          "The grant change, receipt and audit entry commit together. Keep the original request key for exact replay."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "role": {
+                  "type": "null"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "action": {
+                  "const": "grant"
+                }
+              }
+            },
+            "properties": {
+              "action": {
+                "enum": [
+                  "grant",
+                  "revoke"
+                ]
+              },
+              "role": {
+                "enum": [
+                  "Administrator",
+                  null
+                ]
+              },
+              "subjectId": {
+                "maxLength": 300,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00-\\x1f]*[^\\x00-\\x1f\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "action",
+              "role"
+            ],
+            "then": {
+              "properties": {
+                "role": {
+                  "const": "Administrator"
+                }
+              }
+            },
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.access.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, this attempt was rolled back. Check current authority before retrying the exact program and original key.",
+      "requiredCapabilities": [],
+      "result": "workspace grant, security receipt and audit",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.access.set",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "role": {
+                  "type": "null"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "action": {
+                  "const": "grant"
+                }
+              }
+            },
+            "properties": {
+              "action": {
+                "enum": [
+                  "grant",
+                  "revoke"
+                ]
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "role": {
+                "enum": [
+                  "Administrator",
+                  null
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "changed",
+              "action",
+              "role"
+            ],
+            "then": {
+              "properties": {
+                "role": {
+                  "const": "Administrator"
+                }
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.authorization-migration.activate": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": [
+        "applicationId",
+        "targetMode",
+        "reviewDigest",
+        "acceptedDispositions"
+      ],
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "idempotencyScope": "workspace security-operation namespace, bound to the exact application incarnation, actor and reviewed program",
+      "mcpTools": [
+        "set_v2_workspace_access"
+      ],
+      "mode": "atomic_security_write",
+      "permission": "workspace_admin",
+      "previewRequired": true,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the selected workspace and application, then copy the exact current review and approved difference IDs.",
+            "name": "Review one application authorization transition",
+            "program": {
+              "arguments": {
+                "acceptedDispositions": [],
+                "applicationId": "example-application",
+                "reviewDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+                "targetMode": "group_assignments"
+              },
+              "function": "security.workspace.authorization-migration.activate",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "ApplicationAuthorizationMigration",
+        "recovery": "Rediscover the current authorized contract after a structural error. Use native current-authority and continuation/state errors to refresh the same owner; a schema does not authorize a read or repair a stale token.",
+        "semanticRules": [
+          "The required dispositions name individually reviewed changes in program, admission and scoped authority.",
+          "With an active named planning policy and no linked grants, the forward review explicitly identifies the interruption in planning writes. Include its disposition only after review. A transition with unproved existing duty equivalence is blocked.",
+          "Settle a pending replacement in the current application before changing authorization mode. Activate it, or explicitly deactivate the current policy to retain the replacement as Saved, then request a new review.",
+          "Each affected person's disposition includes operation receipt visibility. Legacy readers can inspect ordinary receipts across actors, and administrators can also inspect decision receipts. A group policy manager can inspect their own issuer-qualified policy receipts for operations they still hold.",
+          "Unresolved or oversized evidence prevents switching. Existing receipts record history only.",
+          "Reverse transition requires a matching prior activation, no intervening authority changes and no expansion."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "acceptedDispositions": {
+                "items": {
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "maxItems": 300,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "applicationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "reviewDigest": {
+                "minLength": 1,
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "targetMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              }
+            },
+            "required": [
+              "applicationId",
+              "targetMode",
+              "reviewDigest",
+              "acceptedDispositions"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.authorization-migration.activate"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "Retained authorization transition receipt",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.authorization-migration.activate",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "applicationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "blockers": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "incarnation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "origins": {
+                "items": {
+                  "properties": {
+                    "legacyReceiptVisibility": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "includesDecisionReceipts": {
+                          "type": "boolean"
+                        },
+                        "scope": {
+                          "const": "application_operations"
+                        }
+                      },
+                      "required": [
+                        "scope",
+                        "includesDecisionReceipts"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "outstandingWorkFamilies": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "people": {
+                "items": {
+                  "properties": {
+                    "receiptVisibilityChange": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "scope": {
+                                  "const": "unavailable"
+                                }
+                              },
+                              "required": [
+                                "scope"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "includesDecisionReceipts": {
+                                  "type": "boolean"
+                                },
+                                "scope": {
+                                  "const": "application_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "includesDecisionReceipts"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "currentlyAuthorizedFunctions": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "scope": {
+                                  "const": "matching_issuer_and_subject_policy_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "currentlyAuthorizedFunctions"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "target": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "scope": {
+                                  "const": "unavailable"
+                                }
+                              },
+                              "required": [
+                                "scope"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "includesDecisionReceipts": {
+                                  "type": "boolean"
+                                },
+                                "scope": {
+                                  "const": "application_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "includesDecisionReceipts"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "currentlyAuthorizedFunctions": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "scope": {
+                                  "const": "matching_issuer_and_subject_policy_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "currentlyAuthorizedFunctions"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "target"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "planningWriteChange": {
+                "additionalProperties": false,
+                "properties": {
+                  "dispositionId": {
+                    "minLength": 1,
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "effect": {
+                    "const": "planning_writes_closed_until_scoped_duties_are_linked"
+                  }
+                },
+                "required": [
+                  "effect",
+                  "dispositionId"
+                ],
+                "type": "object"
+              },
+              "policyDisposition": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "postAuthorityDigest": {
+                "minLength": 1,
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              "programSets": {
+                "additionalProperties": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              "requiredDispositions": {
+                "items": {
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "reviewDigest": {
+                "anyOf": [
+                  {
+                    "minLength": 1,
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "revision": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sourceMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              },
+              "targetMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              },
+              "workspaceId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "applicationId",
+              "incarnation",
+              "sourceMode",
+              "targetMode",
+              "revision",
+              "blockers",
+              "reviewDigest",
+              "requiredDispositions",
+              "origins",
+              "people",
+              "programSets",
+              "policyDisposition",
+              "changed",
+              "postAuthorityDigest"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.authorization-migration.review": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": [
+        "applicationId",
+        "targetMode"
+      ],
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_workspace_access"
+      ],
+      "mode": "read",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the selected workspace and application, then copy the exact current review and approved difference IDs.",
+            "name": "Review one application authorization transition",
+            "program": {
+              "arguments": {
+                "applicationId": "example-application",
+                "targetMode": "group_assignments"
+              },
+              "function": "security.workspace.authorization-migration.review",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "ApplicationAuthorizationMigration",
+        "recovery": "Rediscover the current authorized contract after a structural error. Use native current-authority and continuation/state errors to refresh the same owner; a schema does not authorize a read or repair a stale token.",
+        "semanticRules": [
+          "The required dispositions name individually reviewed changes in program, admission and scoped authority.",
+          "With an active named planning policy and no linked grants, the forward review explicitly identifies the interruption in planning writes. Include its disposition only after review. A transition with unproved existing duty equivalence is blocked.",
+          "Settle a pending replacement in the current application before changing authorization mode. Activate it, or explicitly deactivate the current policy to retain the replacement as Saved, then request a new review.",
+          "Each affected person's disposition includes operation receipt visibility. Legacy readers can inspect ordinary receipts across actors, and administrators can also inspect decision receipts. A group policy manager can inspect their own issuer-qualified policy receipts for operations they still hold.",
+          "Unresolved or oversized evidence prevents switching. Existing receipts record history only.",
+          "Reverse transition requires a matching prior activation, no intervening authority changes and no expansion."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "applicationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "targetMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              }
+            },
+            "required": [
+              "applicationId",
+              "targetMode"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.authorization-migration.review"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "Application-scoped reviewed authorization comparison",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.authorization-migration.review",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "applicationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "blockers": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "incarnation": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "origins": {
+                "items": {
+                  "properties": {
+                    "legacyReceiptVisibility": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "includesDecisionReceipts": {
+                          "type": "boolean"
+                        },
+                        "scope": {
+                          "const": "application_operations"
+                        }
+                      },
+                      "required": [
+                        "scope",
+                        "includesDecisionReceipts"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "outstandingWorkFamilies": {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "people": {
+                "items": {
+                  "properties": {
+                    "receiptVisibilityChange": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "source": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "scope": {
+                                  "const": "unavailable"
+                                }
+                              },
+                              "required": [
+                                "scope"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "includesDecisionReceipts": {
+                                  "type": "boolean"
+                                },
+                                "scope": {
+                                  "const": "application_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "includesDecisionReceipts"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "currentlyAuthorizedFunctions": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "scope": {
+                                  "const": "matching_issuer_and_subject_policy_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "currentlyAuthorizedFunctions"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        },
+                        "target": {
+                          "oneOf": [
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "scope": {
+                                  "const": "unavailable"
+                                }
+                              },
+                              "required": [
+                                "scope"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "includesDecisionReceipts": {
+                                  "type": "boolean"
+                                },
+                                "scope": {
+                                  "const": "application_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "includesDecisionReceipts"
+                              ],
+                              "type": "object"
+                            },
+                            {
+                              "additionalProperties": false,
+                              "properties": {
+                                "currentlyAuthorizedFunctions": {
+                                  "items": {
+                                    "minLength": 1,
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "scope": {
+                                  "const": "matching_issuer_and_subject_policy_operations"
+                                }
+                              },
+                              "required": [
+                                "scope",
+                                "currentlyAuthorizedFunctions"
+                              ],
+                              "type": "object"
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "source",
+                        "target"
+                      ],
+                      "type": "object"
+                    }
+                  },
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "planningWriteChange": {
+                "additionalProperties": false,
+                "properties": {
+                  "dispositionId": {
+                    "minLength": 1,
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  "effect": {
+                    "const": "planning_writes_closed_until_scoped_duties_are_linked"
+                  }
+                },
+                "required": [
+                  "effect",
+                  "dispositionId"
+                ],
+                "type": "object"
+              },
+              "policyDisposition": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "programSets": {
+                "additionalProperties": {
+                  "items": {
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": "object"
+              },
+              "requiredDispositions": {
+                "items": {
+                  "minLength": 1,
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "type": "array",
+                "uniqueItems": true
+              },
+              "reviewDigest": {
+                "anyOf": [
+                  {
+                    "minLength": 1,
+                    "pattern": "^[0-9a-f]{64}$",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "revision": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "sourceMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              },
+              "targetMode": {
+                "enum": [
+                  "legacy",
+                  "group_assignments"
+                ]
+              },
+              "workspaceId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "applicationId",
+              "incarnation",
+              "sourceMode",
+              "targetMode",
+              "revision",
+              "blockers",
+              "reviewDigest",
+              "requiredDispositions",
+              "origins",
+              "people",
+              "programSets",
+              "policyDisposition",
+              "changed",
+              "outstandingWorkFamilies"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.bootstrap-groups.list": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": [
+        "cursor",
+        "limit",
+        "query"
+      ],
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_workspace_access"
+      ],
+      "mode": "read",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "For a person’s applications, copy the subjectId from the workspace people page.",
+            "name": "Inspect access in a workspace you administer",
+            "program": {
+              "arguments": {
+                "limit": 25
+              },
+              "function": "security.workspace.bootstrap-groups.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "WorkspaceAccessReview",
+        "recovery": "Rediscover the current authorized contract after a structural error. Use native current-authority and continuation/state errors to refresh the same owner; a schema does not authorize a read or repair a stale token.",
+        "semanticRules": [
+          "Only current workspace administrators can inspect this workspace.",
+          "Group membership and role assignments describe entitlements, independently of session validity.",
+          "Workspace administrators inherit entry in legacy applications only.",
+          "Use the same subject, filter and limit when continuing a page."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "cursor": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.bootstrap-groups.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "bounded person-centric access inspection within the selected workspace",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.bootstrap-groups.list",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "asOf": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "coverage": {
+                "enum": [
+                  "complete_in_workspace",
+                  "partial"
+                ]
+              },
+              "coverageReasons": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "groups": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "actorMember": {
+                      "type": "boolean"
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "groupId": {
+                      "maxLength": 300,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "groupName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "groupId",
+                    "groupName",
+                    "displayName",
+                    "actorMember"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "coverage",
+              "coverageReasons",
+              "asOf",
+              "nextCursor",
+              "groups"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.group-access.list": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": {
+        "afterGroupId": "optional group keyset",
+        "limit": "1 through 100, default 100"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_workspace_access"
+      ],
+      "mode": "read",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Omit afterGroupId on the first page.",
+            "name": "List workspace group grants",
+            "program": {
+              "arguments": {
+                "limit": 25
+              },
+              "function": "security.workspace.group-access.list",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Copy the exact nonnull nextAfterGroupId from the previous page.",
+            "name": "Continue the workspace group grants list",
+            "program": {
+              "arguments": {
+                "afterGroupId": "example-existing-group",
+                "limit": 25
+              },
+              "function": "security.workspace.group-access.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresGrantStore",
+        "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, check current authority and restart from the first page.",
+        "semanticRules": [
+          "Use the MCP listener bound to the intended workspace. The core checks current workspace administrator authority.",
+          "Null nextAfterGroupId means the listing is complete."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "afterGroupId": {
+                "oneOf": [
+                  {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "pattern": "^[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00-\\x1f*]*[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.group-access.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, check current authority and restart from the first page.",
+      "requiredCapabilities": [],
+      "result": "bounded workspace group-administrator grants",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.group-access.list",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "grants": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "grantedAt": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "groupId": {
+                      "type": "string"
+                    },
+                    "role": {
+                      "const": "Administrator"
+                    }
+                  },
+                  "required": [
+                    "groupId",
+                    "role",
+                    "grantedAt"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              "nextAfterGroupId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "grants",
+              "nextAfterGroupId"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.group-access.set": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": {
+        "action": "grant or revoke",
+        "groupId": "stable verified Keycloak group ID",
+        "role": "Administrator or null on revoke"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "idempotencyScope": "workspace security-operation namespace shared with application and rule grant writes",
+      "mcpTools": [
+        "set_v2_workspace_access"
+      ],
+      "mode": "atomic_security_write",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the active groupId from the current verified identity directory and supply a new workspace request key.",
+            "name": "Grant workspace administration to a group",
+            "program": {
+              "arguments": {
+                "action": "grant",
+                "groupId": "example-existing-group",
+                "role": "Administrator"
+              },
+              "function": "security.workspace.group-access.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Use the exact groupId of the existing workspace grant and supply a new workspace request key.",
+            "name": "Revoke workspace administration from a group",
+            "program": {
+              "arguments": {
+                "action": "revoke",
+                "groupId": "example-existing-group",
+                "role": null
+              },
+              "function": "security.workspace.group-access.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresGrantStore",
+        "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, this attempt was rolled back. Check current authority before retrying the exact program and original key.",
+        "semanticRules": [
+          "Use the MCP listener bound to the intended workspace. The core checks current workspace administrator authority.",
+          "Grant uses role Administrator. Revoke uses a null role.",
+          "The grant change, receipt and audit entry commit together. Keep the original request key for exact replay."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "role": {
+                  "type": "null"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "action": {
+                  "const": "grant"
+                }
+              }
+            },
+            "properties": {
+              "action": {
+                "enum": [
+                  "grant",
+                  "revoke"
+                ]
+              },
+              "groupId": {
+                "maxLength": 300,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00-\\x1f*]*[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                "type": "string"
+              },
+              "role": {
+                "enum": [
+                  "Administrator",
+                  null
+                ]
+              }
+            },
+            "required": [
+              "groupId",
+              "action",
+              "role"
+            ],
+            "then": {
+              "properties": {
+                "role": {
+                  "const": "Administrator"
+                }
+              }
+            },
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.group-access.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "recovery": "On WORKSPACE_SECURITY_AUTHORIZATION_STALE, this attempt was rolled back. Check current authority before retrying the exact program and original key.",
+      "requiredCapabilities": [],
+      "result": "workspace group grant, security receipt and audit",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.group-access.set",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "else": {
+              "properties": {
+                "role": {
+                  "type": "null"
+                }
+              }
+            },
+            "if": {
+              "properties": {
+                "action": {
+                  "const": "grant"
+                }
+              }
+            },
+            "properties": {
+              "action": {
+                "enum": [
+                  "grant",
+                  "revoke"
+                ]
+              },
+              "changed": {
+                "type": "boolean"
+              },
+              "groupId": {
+                "maxLength": 300,
+                "minLength": 1,
+                "pattern": "^[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00-\\x1f*]*[^\\x00-\\x1f*\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                "type": "string"
+              },
+              "role": {
+                "enum": [
+                  "Administrator",
+                  null
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "changed",
+              "action",
+              "role",
+              "groupId"
+            ],
+            "then": {
+              "properties": {
+                "role": {
+                  "const": "Administrator"
+                }
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.people.list": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": [
+        "cursor",
+        "limit",
+        "query",
+        "administratorsOnly"
+      ],
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_workspace_access"
+      ],
+      "mode": "read",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "For a person’s applications, copy the subjectId from the workspace people page.",
+            "name": "Inspect access in a workspace you administer",
+            "program": {
+              "arguments": {
+                "limit": 25
+              },
+              "function": "security.workspace.people.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "WorkspaceAccessReview",
+        "recovery": "Rediscover the current authorized contract after a structural error. Use native current-authority and continuation/state errors to refresh the same owner; a schema does not authorize a read or repair a stale token.",
+        "semanticRules": [
+          "Only current workspace administrators can inspect this workspace.",
+          "Group membership and role assignments describe entitlements, independently of session validity.",
+          "Workspace administrators inherit entry in legacy applications only.",
+          "Use the same subject, filter and limit when continuing a page."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "administratorsOnly": {
+                "type": "boolean"
+              },
+              "cursor": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "query": {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.people.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "bounded person-centric access inspection within the selected workspace",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.people.list",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "asOf": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "coverage": {
+                "enum": [
+                  "complete_in_workspace",
+                  "partial"
+                ]
+              },
+              "coverageReasons": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "people": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "directoryStatus": {
+                      "enum": [
+                        "Active",
+                        "Inactive",
+                        "Unresolved"
+                      ]
+                    },
+                    "displayName": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "origins": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "groupId": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "groupName": {
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "kind": {
+                            "enum": [
+                              "workspace_direct",
+                              "workspace_group"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "groupId",
+                          "groupName"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "originsComplete": {
+                      "type": "boolean"
+                    },
+                    "subjectId": {
+                      "maxLength": 300,
+                      "minLength": 1,
+                      "type": "string"
+                    },
+                    "username": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "workspaceAdministrator": {
+                      "type": [
+                        "boolean",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "subjectId",
+                    "username",
+                    "displayName",
+                    "directoryStatus",
+                    "workspaceAdministrator",
+                    "origins",
+                    "originsComplete"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              "workspaceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "coverage",
+              "coverageReasons",
+              "asOf",
+              "nextCursor",
+              "people"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "security.workspace.person-applications.list": {
+      "_family": "security",
+      "_handlerBoundary": "workspace_security_adapter",
+      "arguments": [
+        "cursor",
+        "limit",
+        "subjectId"
+      ],
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_workspace_access"
+      ],
+      "mode": "read",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "For a person’s applications, copy the subjectId from the workspace people page.",
+            "name": "Inspect access in a workspace you administer",
+            "program": {
+              "arguments": {
+                "subjectId": "example-person"
+              },
+              "function": "security.workspace.person-applications.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "WorkspaceAccessReview",
+        "recovery": "Rediscover the current authorized contract after a structural error. Use native current-authority and continuation/state errors to refresh the same owner; a schema does not authorize a read or repair a stale token.",
+        "semanticRules": [
+          "Only current workspace administrators can inspect this workspace.",
+          "Group membership and role assignments describe entitlements, independently of session validity.",
+          "Workspace administrators inherit entry in legacy applications only.",
+          "Use the same subject, filter and limit when continuing a page."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "cursor": {
+                "maxLength": 8192,
+                "minLength": 1,
+                "type": "string"
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "subjectId": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "security.workspace.person-applications.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "bounded person-centric access inspection within the selected workspace",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "function": {
+            "const": "security.workspace.person-applications.list",
+            "type": "string"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          },
+          "result": {
+            "additionalProperties": false,
+            "properties": {
+              "applications": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "applicationId": {
+                      "type": "string"
+                    },
+                    "applicationName": {
+                      "type": "string"
+                    },
+                    "applicationRole": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "authorizationMode": {
+                      "enum": [
+                        "legacy",
+                        "group_assignments"
+                      ]
+                    },
+                    "roleNames": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "maxItems": 100,
+                      "type": "array"
+                    },
+                    "rolesComplete": {
+                      "type": "boolean"
+                    },
+                    "workspaceInherited": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "applicationId",
+                    "applicationName",
+                    "authorizationMode",
+                    "applicationRole",
+                    "roleNames",
+                    "rolesComplete",
+                    "workspaceInherited"
+                  ],
+                  "type": "object"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              "asOf": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "coverage": {
+                "enum": [
+                  "complete_in_workspace",
+                  "partial"
+                ]
+              },
+              "coverageReasons": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "nextCursor": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "workspaceId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "coverage",
+              "coverageReasons",
+              "asOf",
+              "nextCursor",
+              "applications"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "result"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "envelope",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "workspace.application.create": {
+      "_family": "lifecycle",
+      "_handlerBoundary": "workspace_lifecycle_adapter",
+      "applicationBlueprint": {
+        "dimensions": [
+          {
+            "density": "Sparse",
+            "detailedDescription": "Application-defined financial or statistical accounts, measures, key performance indicators and goals. Their calculations and aggregation behavior are defined explicitly by the application's rules.",
+            "dimensionId": "Account",
+            "modelRole": "Account",
+            "name": "Account",
+            "semanticRole": "Context",
+            "shortDescription": "Accounts, measures, KPIs and goals."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "The business objects or organizational units modeled by this application. Hierarchies describe their relationships; aggregation, consolidation and other behavior must be defined explicitly.",
+            "dimensionId": "Entity",
+            "modelRole": "Entity",
+            "name": "Entity",
+            "semanticRole": "Core entity",
+            "shortDescription": "Business objects and organizational units."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "The application's year-level time classification. Members and calendar relationships are defined by the application; no particular fiscal calendar is assumed.",
+            "dimensionId": "Year",
+            "modelRole": "Year",
+            "name": "Year",
+            "semanticRole": "Context",
+            "shortDescription": "Year-level time classification."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "Periods within the application's timeline or calendar. Their order, duration and relationship to years are defined by the application.",
+            "dimensionId": "Period",
+            "modelRole": "Period",
+            "name": "Period",
+            "semanticRole": "Context",
+            "shortDescription": "Periods in the application's timeline."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "The application's interpretation or presentation of values. Any period, cumulative or other behavior is defined explicitly by its rules rather than inferred from a member name.",
+            "dimensionId": "View",
+            "modelRole": "View",
+            "name": "View",
+            "semanticRole": "Context",
+            "shortDescription": "Interpretation or presentation of values."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "Value categories or layers defined by the application. Their meaning and transformations are expressed by the model and its rules; no currency or accounting behavior is activated automatically.",
+            "dimensionId": "Value",
+            "modelRole": "Value",
+            "name": "Value",
+            "semanticRole": "Context",
+            "shortDescription": "Application-defined value categories or layers."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "Alternatives chosen by the application, such as Actual, Budget, Forecast or Simulation. These are examples rather than required members; the dimension does not create experimental applications.",
+            "dimensionId": "Scenario",
+            "modelRole": "Scenario",
+            "name": "Scenario",
+            "semanticRole": "Context",
+            "shortDescription": "Application-defined alternatives and assumptions."
+          },
+          {
+            "density": "Sparse",
+            "detailedDescription": "A classification chosen by the application, such as numeric, text, commentary, source or input category. Members do not coerce stored values or replace the platform's numeric, text and supporting-detail validation.",
+            "dimensionId": "DataType",
+            "modelRole": "DataType",
+            "name": "Data Type",
+            "semanticRole": "Context",
+            "shortDescription": "Application-defined information classification."
+          }
+        ],
+        "version": 2
+      },
+      "arguments": {
+        "applicationId": "stable ID",
+        "kind": "multidimensional; eight mandatory axes, no seeded business members",
+        "name": "display name"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "idempotencyScope": "workspace lifecycle-operation namespace; use a distinct key for each intended application creation",
+      "mcpTools": [
+        "execute_v2_workspace_program"
+      ],
+      "mode": "atomic_write",
+      "nameUniqueness": "application display names are unique within their workspace",
+      "optionalArguments": {
+        "administratorGroupId": "verified group for a group-assigned application",
+        "enabledCapabilities": "omit or supply an empty list"
+      },
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the listener for the intended workspace, an unused application ID and a new request key.",
+            "name": "Create a multidimensional application",
+            "program": {
+              "arguments": {
+                "applicationId": "operating-cube",
+                "kind": "multidimensional",
+                "name": "Operating cube"
+              },
+              "function": "workspace.application.create",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresWorkspaceLifecycle",
+        "recovery": "After an uncertain outcome, verify current workspace authority and retry the exact original program and key. For a confirmed ID or name conflict, choose an unused value and review a new request.",
+        "semanticRules": [
+          "Creates the eight programmable axes without business members or domain capability bundles.",
+          "Omit enabledCapabilities or supply an empty list.",
+          "Select an active administratorGroupId to create a group-assigned application. The group receives access administration but no business fact permission. Omission retains the legacy creator-grant contract.",
+          "The response describes the created foundation. Replay returns the originally recorded foundation."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "administratorGroupId": {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              "applicationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "enabledCapabilities": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 0,
+                "type": "array"
+              },
+              "kind": {
+                "const": "multidimensional"
+              },
+              "name": {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00]*[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "applicationId",
+              "name",
+              "kind"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "workspace.application.create"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "requiredCapabilities": [],
+      "result": "created application and administrator grant with the eight-axis programmable blueprint and editable semantic descriptions",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "administratorGroupId": {
+            "maxLength": 300,
+            "minLength": 1,
+            "type": "string"
+          },
+          "applicationId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}(?![\\s\\S])",
+            "type": "string"
+          },
+          "authorizationModel": {
+            "const": "group_assignments"
+          },
+          "blueprintVersion": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "capabilityRevision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dimensionBlueprint": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "density": {
+                  "type": "string"
+                },
+                "detailedDescription": {
+                  "type": "string"
+                },
+                "dimensionId": {
+                  "type": "string"
+                },
+                "modelRole": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "semanticRole": {
+                  "type": "string"
+                },
+                "shortDescription": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "dimensionId",
+                "name",
+                "modelRole",
+                "semanticRole",
+                "density",
+                "shortDescription",
+                "detailedDescription"
+              ],
+              "type": "object"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "dimensions": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "enabledCapabilities": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "const": "multidimensional"
+          },
+          "metadataRevision": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00]*[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+            "type": "string"
+          },
+          "status": {
+            "const": "Active"
+          },
+          "workspaceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "applicationId",
+          "name",
+          "kind",
+          "status",
+          "enabledCapabilities",
+          "capabilityRevision",
+          "metadataRevision",
+          "blueprintVersion",
+          "dimensions",
+          "dimensionBlueprint"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "workspace.application.purge.apply": {
+      "_family": "lifecycle",
+      "_handlerBoundary": "workspace_lifecycle_adapter",
+      "arguments": {
+        "applicationId": "exact application ID",
+        "createdAt": "exact creation timestamp returned by prepare"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_application_purge"
+      ],
+      "mode": "atomic_write",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "requiredCapabilities": [],
+      "result": "minimal terminal actor receipt; all targeted application content deleted, workspace retained",
+      "workClass": "long"
+    },
+    "workspace.application.purge.prepare": {
+      "_family": "lifecycle",
+      "_handlerBoundary": "workspace_lifecycle_adapter",
+      "arguments": {
+        "applicationId": "exact application ID"
+      },
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "execute_v2_application_purge"
+      ],
+      "mode": "read_only",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "requiredCapabilities": [],
+      "result": "application incarnation, revisions, scoped inventory, live leases and digest; no mutation",
+      "workClass": "medium"
+    },
+    "workspace.application.purge.quiesce": {
+      "_family": "lifecycle",
+      "_handlerBoundary": "workspace_lifecycle_adapter",
+      "arguments": {
+        "applicationId": "exact application ID",
+        "createdAt": "exact creation timestamp returned by prepare",
+        "manifestDigest": "current prepare digest"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_application_purge"
+      ],
+      "mode": "atomic_write",
+      "permission": "workspace_admin",
+      "previewRequired": false,
+      "requiredCapabilities": [],
+      "result": "one application in Deleting; existing work cannot publish and live leases must drain",
+      "workClass": "medium"
+    },
+    "workspace.reset.prepare": {
+      "_family": "reset",
+      "_handlerBoundary": "workspace_reset_lifecycle_adapter",
+      "arguments": {
+        "scope": "workspace"
+      },
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "prepare_v2_workspace_reset"
+      ],
+      "mode": "read_only",
+      "permission": "platform_operator_and_workspace_admin",
+      "previewRequired": false,
+      "requiredCapabilities": [],
+      "result": "signed PostgreSQL target inventory; no deletion",
+      "workClass": "medium"
+    },
+    "workspace.reset.quiesce": {
+      "_family": "reset",
+      "_handlerBoundary": "workspace_reset_lifecycle_adapter",
+      "arguments": {
+        "expiresAt": "epoch seconds from prepare",
+        "manifestDigest": "sha256 from prepare",
+        "signature": "signature from prepare"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "transition_v2_workspace_reset"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator_and_workspace_admin",
+      "previewRequired": true,
+      "requiredCapabilities": [],
+      "result": "workspace Maintenance; no deletion",
+      "workClass": "short"
+    },
+    "workspace.reset.resume": {
+      "_family": "reset",
+      "_handlerBoundary": "workspace_reset_lifecycle_adapter",
+      "arguments": {
+        "reason": "explicit reason, 1–200 characters"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "transition_v2_workspace_reset"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator_and_workspace_admin",
+      "previewRequired": false,
+      "requiredCapabilities": [],
+      "result": "workspace Active; no deletion",
+      "workClass": "short"
+    },
+    "workspace.reset.settle": {
+      "_family": "reset",
+      "_handlerBoundary": "workspace_reset_lifecycle_adapter",
+      "arguments": {
+        "expiresAt": "epoch seconds from Maintenance prepare",
+        "manifestDigest": "sha256 from Maintenance prepare",
+        "signature": "signature from Maintenance prepare"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "transition_v2_workspace_reset"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator_and_workspace_admin",
+      "previewRequired": true,
+      "requiredCapabilities": [],
+      "result": "fenced job and staged-source settlement counts",
+      "workClass": "short"
+    }
+  },
+  "scope": "workspace",
+  "sourceContractDigest": "aa7cb26e46c83d880698817793430f2050fb28b0478fc4d22e194d44939f2f4d"
+}

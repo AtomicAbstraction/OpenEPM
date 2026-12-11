@@ -24,17 +24,40 @@ export type RuleRunRequest = {
   confirmed: boolean;
 };
 export type RuleRunPacket = AdmittedEffectPacket & { body: RuleRunRequest };
+export type RuleMemberListPin = {
+  parameter: string;
+  dimensionId: string;
+  listId: string;
+  stateToken: string;
+  canonicalDigest: string;
+  memberIdsDigest: string;
+  resolutionDigest: string;
+  parameters: Record<string, unknown>;
+  metadataRevision: number;
+  memberCount: number;
+};
 export type RuleRunOutcome = WorkflowOutcome & {
+  errorCode?: string;
   ruleId: string;
   stateToken: string;
   bindings: Record<string, unknown>;
   bindingDigest: string;
   argumentsDigest: string;
-  memberListPins?: Array<Record<string, unknown>>;
+  memberListPins?: RuleMemberListPin[];
   publishedRule?: { ruleId: string; stateToken: string; programDigest: string };
   sealedPlanDigest?: string;
   freshness?: { current: boolean; staleReasons: string[] };
-  lineage?: Array<{ ordinal: number; unitName: string }>;
+  lineage?: Array<{
+    ordinal: number;
+    unitName: string;
+    function: string;
+    jobId: string | null;
+    jobStatus: string;
+    committed: boolean;
+    receiptId: string | null;
+    receiptRevision: number | null;
+    errorCode?: string | null;
+  }>;
 };
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -49,30 +72,32 @@ const identifier = (value: unknown): value is string =>
 /** Acknowledgement and lineage are distinct native projections. The sealed
  * plan digest is not the source's compiled program digest. Normalized returned
  * bindings can differ from the original Decimal spelling without changing it. */
-export async function exactRuleRunOutcome(
+async function validateRuleRun(
   value: unknown,
-  packet: RuleRunPacket,
   prior?: RuleRunOutcome,
   lineage = false,
 ): Promise<RuleRunOutcome> {
-  const expected = packet.body.program.arguments;
   if (!object(value))
     throw new Error("The server returned an invalid rule workflow.");
   const run = exactWorkflowOutcome(value as RuleRunOutcome, prior);
   if (
-    run.ruleId !== expected.ruleId ||
-    run.stateToken !== expected.expectedStateToken ||
+    run.errorCode !== undefined &&
+    (typeof run.errorCode !== "string" ||
+      run.errorCode.length === 0 ||
+      run.errorCode.length > 200)
+  )
+    throw new Error("The server returned an invalid rule failure.");
+  if (
+    !identifier(run.ruleId) ||
+    !digest(run.stateToken) ||
     !object(run.bindings) ||
     !digest(run.bindingDigest) ||
     !digest(run.argumentsDigest) ||
-    run.argumentsDigest !==
-      (await ruleValueDigest({
-        ruleId: expected.ruleId,
-        bindings: expected.bindings,
-      })) ||
     run.bindingDigest !== (await ruleValueDigest(run.bindings)) ||
     (prior &&
-      (run.argumentsDigest !== prior.argumentsDigest ||
+      (run.ruleId !== prior.ruleId ||
+        run.stateToken !== prior.stateToken ||
+        run.argumentsDigest !== prior.argumentsDigest ||
         run.bindingDigest !== prior.bindingDigest))
   )
     throw new Error(
@@ -95,8 +120,20 @@ export async function exactRuleRunOutcome(
           !Number.isSafeInteger(pin.metadataRevision) ||
           Number(pin.metadataRevision) < 0 ||
           !Number.isSafeInteger(pin.memberCount) ||
-          Number(pin.memberCount) < 0,
-      ))
+          Number(pin.memberCount) < 0 ||
+          !Object.hasOwn(run.bindings, pin.parameter) ||
+          !object(run.bindings[pin.parameter]) ||
+          (run.bindings[pin.parameter] as Record<string, unknown>).listId !==
+            pin.listId ||
+          !object(
+            (run.bindings[pin.parameter] as Record<string, unknown>).parameters,
+          ) ||
+          canonical(
+            (run.bindings[pin.parameter] as Record<string, unknown>).parameters,
+          ) !== canonical(pin.parameters),
+      ) ||
+      new Set(run.memberListPins.map((pin) => pin.parameter)).size !==
+        run.memberListPins.length)
   )
     throw new Error("Run returned invalid member-list resolution pins.");
   if (
@@ -107,9 +144,9 @@ export async function exactRuleRunOutcome(
     throw new Error("Run returned different member-list resolution pins.");
   if (
     lineage &&
-    (run.publishedRule?.ruleId !== expected.ruleId ||
-      run.publishedRule?.stateToken !== expected.expectedStateToken ||
-      run.publishedRule?.programDigest !== expected.expectedProgramDigest ||
+    (run.publishedRule?.ruleId !== run.ruleId ||
+      run.publishedRule?.stateToken !== run.stateToken ||
+      !digest(run.publishedRule?.programDigest) ||
       run.sealedPlanDigest !== run.planDigest ||
       !object(run.freshness) ||
       typeof run.freshness.current !== "boolean" ||
@@ -134,6 +171,7 @@ export async function exactRuleRunOutcome(
           typeof item.function !== "string" ||
           typeof item.jobStatus !== "string" ||
           typeof item.committed !== "boolean" ||
+          (item.errorCode != null && typeof item.errorCode !== "string") ||
           (item.jobId !== null && !identifier(item.jobId)) ||
           (item.receiptRevision !== null &&
             (!Number.isSafeInteger(item.receiptRevision) ||
@@ -159,4 +197,47 @@ export async function exactRuleRunOutcome(
       );
   }
   return lineage ? run : { ...run, lineage: undefined };
+}
+
+/** Inspect an existing authorized run without manufacturing an original request.
+ * Normalized bindings are verified; the original spelling's digest stays opaque. */
+export async function exactRuleRunRead(
+  value: unknown,
+  workflowId: string,
+  prior?: RuleRunOutcome,
+): Promise<RuleRunOutcome> {
+  const run = await validateRuleRun(value, prior, true);
+  if (run.workflowId !== workflowId)
+    throw new Error("The rule result does not match the selected run.");
+  return run;
+}
+
+export async function exactRuleRunOutcome(
+  value: unknown,
+  packet: RuleRunPacket,
+  prior?: RuleRunOutcome,
+  lineage = false,
+): Promise<RuleRunOutcome> {
+  const run = await validateRuleRun(value, prior, lineage);
+  const expected = packet.body.program.arguments;
+  if (
+    run.ruleId !== expected.ruleId ||
+    run.stateToken !== expected.expectedStateToken ||
+    run.argumentsDigest !==
+      (await ruleValueDigest({
+        ruleId: expected.ruleId,
+        bindings: expected.bindings,
+      }))
+  )
+    throw new Error(
+      "Run returned a different rule, definition or parameter identity.",
+    );
+  if (
+    lineage &&
+    run.publishedRule?.programDigest !== expected.expectedProgramDigest
+  )
+    throw new Error(
+      "Status returned a different original rule or invalid lineage identity.",
+    );
+  return run;
 }

@@ -5,9 +5,61 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, expect, it, vi } from "vitest";
+import {
+  readImportFile,
+  composeCsvCorrection,
+  newCsvCorrection,
+  prepareCsvSource as prepareCorrectionSummary,
+  sha256,
+} from "./import-source";
+// The component suite executes the real pure file preparation in jsdom; worker
+// lifecycle is tested separately and real workers are exercised in Chromium.
+vi.mock("./import-preparation", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./import-preparation")>()),
+  prepareImportFile: (file: File, signal: AbortSignal) =>
+    readImportFile(file, () => !signal.aborted),
+  prepareImportSourceEditor: async (
+    source: string | Blob,
+    signal: AbortSignal,
+  ) => ({
+    source,
+    layout: (
+      await prepareCorrectionSummary(
+        typeof source === "string" ? source : await source.text(),
+        [],
+        "json",
+        () => !signal.aborted,
+        true,
+      )
+    ).correctionLayout!,
+  }),
+  correctImportSource: async (
+    ...args: Parameters<
+      typeof import("./import-preparation").correctImportSource
+    >
+  ) => {
+    const [source, nextChunk, correction, rows, encoding, maxBytes] = args;
+    const text = typeof source === "string" ? source : await source.text();
+    const result = composeCsvCorrection(
+      text,
+      nextChunk,
+      correction,
+      rows,
+      encoding,
+      maxBytes,
+    );
+    return {
+      ...result,
+      bytes: new TextEncoder().encode(result.text).length,
+      digest: await sha256(result.text),
+      summary: (await prepareCorrectionSummary(result.text)).summary,
+    };
+  },
+}));
 import {
   installOperationAdmissionFixture,
   operationAdmissionResponse,
@@ -23,6 +75,7 @@ import {
   DataLoad,
   correctedCsvRemainder,
   csvChunks,
+  prepareCsvSource,
   stagingCsvChunks,
   exactImportExecution,
   exportBundleToCsv,
@@ -99,20 +152,24 @@ async function sealedManifest(
   return { ...unsigned, manifestDigest: await digest(unsigned) };
 }
 
-async function oneRowExportBundle() {
+async function oneRowExportBundle(text?: string) {
   const artifactId = "a".repeat(32);
   const rows = [
     {
       members: { Account: "Revenue" },
-      value: { type: "AmountLiteral", decimal: "1.00000000" },
+      value:
+        text === undefined
+          ? { type: "AmountLiteral", decimal: "1.00000000" }
+          : { type: "TextLiteral", text },
       sourceRef: `export:${"1".repeat(64)}`,
     },
   ];
-  const manifest = await sealedManifest(rows, {
-    amount: 1,
-    text: 0,
+  const counts = {
+    amount: text === undefined ? 1 : 0,
+    text: text === undefined ? 0 : 1,
     lineDetail: 0,
-  });
+  };
+  const manifest = await sealedManifest(rows, counts);
   const manifestDigest = manifest.manifestDigest;
   const unsigned = {
     contractVersion: "openepm-export-payload-v2",
@@ -125,7 +182,7 @@ async function oneRowExportBundle() {
     rows,
     rowCount: 1,
     rowBytes: new TextEncoder().encode(canonical(rows)).length,
-    typeCounts: { amount: 1, text: 0, lineDetail: 0 },
+    typeCounts: counts,
     firstKey: "1".repeat(64),
     lastKey: "1".repeat(64),
     finalChunkForPage: true,
@@ -163,6 +220,11 @@ async function oneRowExportBundle() {
     ],
     chunkCount: 1,
   });
+}
+
+async function sourceCsvEditor(label = "Source CSV") {
+  fireEvent.click(await screen.findByRole("button", { name: "CSV" }));
+  return screen.findByLabelText(label);
 }
 
 it("downloads every active fact axis from a revision-consistent metadata inventory", async () => {
@@ -341,6 +403,7 @@ it("never exposes a late or cached template after scope or read authority change
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -504,6 +567,10 @@ it.each([
     { result: { ...completedExecution().result, committedRevision: 0 } },
   ],
   ["terminal result", { status: "Failed", result: {}, errorCode: "FAILED" }],
+  [
+    "unbounded failure reason",
+    { status: "Failed", result: null, errorCode: "X".repeat(201) },
+  ],
 ])("rejects a substituted or malformed import %s", (_label, override) => {
   expect(() =>
     exactImportExecution(completedExecution(override), {
@@ -540,6 +607,62 @@ it("preserves quoted newlines and escaped quotes while chunking", () => {
   const source =
     'axis.Account,literalType,value,sourceRef\nRevenue,TextLiteral,"line 1\nline ""2""",test';
   expect(csvChunks(source)).toEqual([source]);
+});
+
+it("yields while retaining exact CSV records and acknowledged row boundaries", async () => {
+  let clock = 0;
+  const timing = vi
+    .spyOn(performance, "now")
+    .mockImplementation(() => (clock += 9));
+  try {
+    const header = "axis.Account,literalType,value,sourceRef";
+    const rows = Array.from(
+      { length: 1001 },
+      (_, i) =>
+        `Account${i},TextLiteral,"café 東京 📈\r\nline ""two""",source${i}`,
+    );
+    let browserTaskRan = false;
+    const pending = prepareCsvSource([header, ...rows].join("\r\n"), [1]);
+    setTimeout(() => {
+      browserTaskRan = true;
+    }, 0);
+    const plan = await pending;
+    expect(browserTaskRan).toBe(true);
+    expect(plan).toEqual({
+      chunks: [
+        [header, rows[0]].join("\n"),
+        [header, ...rows.slice(1, 501)].join("\n"),
+        [header, ...rows.slice(501)].join("\n"),
+      ],
+      rowCounts: [1, 500, 500],
+      summary: { dimensions: ["Account"], types: [["TextLiteral", 1001]] },
+    });
+  } finally {
+    timing.mockRestore();
+  }
+});
+
+it("stops superseded CSV preparation after returning control to the browser", async () => {
+  let clock = 0,
+    current = true;
+  const timing = vi
+    .spyOn(performance, "now")
+    .mockImplementation(() => (clock += 9));
+  try {
+    const source =
+      "axis.Account,literalType,value,sourceRef\n" +
+      Array.from(
+        { length: 1001 },
+        (_, i) => `A${i},AmountLiteral,1.00000001,row${i}`,
+      ).join("\n");
+    const pending = prepareCsvSource(source, [], "json", () => current);
+    setTimeout(() => {
+      current = false;
+    }, 0);
+    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  } finally {
+    timing.mockRestore();
+  }
 });
 
 it("splits by serialized UTF-8 size so valid text values fit staging and recovery bodies", () => {
@@ -581,7 +704,7 @@ it("splits by serialized UTF-8 size so valid text values fit staging and recover
     [header, ...rows.slice(0, 29)].join("\n"),
   );
   expect(() => correctedCsvRemainder(original, 0, original, [], "raw")).toThrow(
-    "Correct the rejected input",
+    "Change the source",
   );
 });
 
@@ -617,7 +740,7 @@ it("corrects only unsubmitted CSV rows while preserving an acknowledged 500-row 
   ).toThrow("original CSV header");
   expect(() =>
     correctedCsvRemainder(original, 1, csvChunks(original)[1]),
-  ).toThrow("Correct the rejected input");
+  ).toThrow("Change the source");
 });
 
 it("preserves acknowledged byte-limited chunk boundaries after shorter corrected input", () => {
@@ -921,7 +1044,7 @@ it.each([false, true])(
     );
     let rendered = renderDataLoad();
     expect(
-      screen.queryByRole("button", { name: "Start durable publication" }),
+      screen.queryByRole("button", { name: "Import changes" }),
     ).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
       target: {
@@ -932,31 +1055,24 @@ it.each([false, true])(
     fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
     await screen.findByText(/Prepared \d+ bytes/);
     fireEvent.click(screen.getByLabelText("Whole application scope"));
-    fireEvent.click(
-      screen.getByLabelText("I reviewed the exact input and target scope"),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await screen.findByRole("button", { name: "Preview exact changes" });
-    fireEvent.click(
-      screen.getByRole("button", { name: "Preview exact changes" }),
-    );
     await waitFor(() =>
-      expect(screen.getByText("1", { selector: "strong" })).toBeInTheDocument(),
+      expect(screen.getAllByText("1", { selector: "strong" })).toHaveLength(2),
     );
     expect(
-      screen.getByRole("button", { name: "Start durable publication" }),
-    ).toHaveAttribute("aria-disabled", "true");
-    fireEvent.click(
-      screen.getByLabelText("I reviewed the exact set and clear counts"),
-    );
+      screen.getByRole("button", { name: "Import changes" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+
     expect(
-      screen.getByRole("button", { name: "Start durable publication" }),
+      screen.getByRole("button", { name: "Import changes" }),
     ).not.toHaveAttribute("aria-disabled");
-    fireEvent.click(
-      screen.getByRole("button", { name: "Start durable publication" }),
-    );
+    const publishButton = screen.getByRole("button", {
+      name: "Import changes",
+    });
+    act(() => publishButton.focus());
+    fireEvent.click(publishButton);
     if (loseResponse) {
       await screen.findByText("Publication outcome unknown");
       expect(screen.getByLabelText("UTF-8 CSV text")).toBeDisabled();
@@ -964,7 +1080,7 @@ it.each([false, true])(
       expect(
         screen.getByRole("button", { name: "Preview exact changes" }),
       ).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByLabelText("Permit reviewed warnings")).toBeDisabled();
+      expect(screen.getByLabelText("Allow import warnings")).toBeDisabled();
       fireEvent.click(
         screen.getByRole("button", {
           name: "Check original publication status",
@@ -972,6 +1088,11 @@ it.each([false, true])(
       );
     }
     await screen.findByText("Submitted");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Check status" }),
+      ).toHaveFocus(),
+    );
     rendered.unmount();
     rendered = renderDataLoad();
     await screen.findByText("Submitted");
@@ -998,7 +1119,7 @@ it.each([false, true])(
       ).toBeNull();
     }
     expect(
-      screen.getByRole("listitem", { name: "Receipt: current" }),
+      screen.getByRole("listitem", { name: "Import result: current" }),
     ).not.toHaveClass("complete");
     expect(
       calls.map((call) => [call.path, call.body.program?.function || null]),
@@ -1027,7 +1148,7 @@ it.each([false, true])(
         },
       },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check status" }));
     expect(await screen.findByText("Import retry pending")).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "View publication outcome" }),
@@ -1035,7 +1156,7 @@ it.each([false, true])(
     expect(unsavedWorkSnapshot().map((item) => item.label)).toContain(
       "Unpublished data load",
     );
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check status" }));
     expect(await screen.findByText("Completed")).toBeInTheDocument();
     expect(
       calls
@@ -1057,7 +1178,7 @@ it.each([false, true])(
       ),
     ).toBe(false);
     expect(
-      screen.getByRole("listitem", { name: "Receipt: complete" }),
+      screen.getByRole("listitem", { name: "Import result: complete" }),
     ).toHaveClass("complete");
     fireEvent.click(
       screen.getByRole("button", { name: "View publication outcome" }),
@@ -1079,6 +1200,147 @@ it.each([false, true])(
         })
       ).violations,
     ).toEqual([]);
+  },
+);
+
+it.each(["request", "status"])(
+  "explains a verified import failure from %s and prepares the same source as a new intent",
+  async (failureAt) => {
+    const calls: any[] = [];
+    let batches = 0;
+    let batchId = BATCH;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (String(input) === "/api/catalog")
+          return new Response(JSON.stringify(catalog));
+        calls.push(body);
+        const fn = body.program.function;
+        const failed = {
+          requestId: IMPORT_REQUEST,
+          batchId,
+          status: "Failed",
+          claimGeneration: 1,
+          cancelRequested: false,
+          result: null,
+          errorCode: "STALE_SOURCE_BATCH_REVISION",
+        };
+        let result: unknown;
+        if (fn === "facts.source.preview")
+          result = {
+            batchId,
+            contentDigest: CONTENT_DIGEST,
+            previewToken: `preview-${batches}`,
+            review: importReview(),
+            setCount: 1,
+            clearCount: 0,
+            diagnostics: {
+              artifactId: "artifact-1",
+              errorCount: 0,
+              warningCount: 0,
+            },
+          };
+        else if (fn === "facts.transfer.import.request")
+          result =
+            failureAt === "request"
+              ? failed
+              : {
+                  ...failed,
+                  status: "Accepted",
+                  claimGeneration: 0,
+                  errorCode: null,
+                };
+        else if (fn === "facts.transfer.import.read") result = failed;
+        else {
+          if (fn === "facts.source.begin")
+            batchId = ++batches === 1 ? BATCH : RECONCILED_BATCH;
+          result = {
+            ...stagingReply(fn, body.program.arguments, body.idempotencyKey),
+            batchId,
+          };
+        }
+        return new Response(JSON.stringify({ result }));
+      }),
+    );
+    let rendered = renderDataLoad();
+    const source =
+      "axis.Account,literalType,value,sourceRef\nRevenue,AmountLiteral,1,test";
+    fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
+      target: { value: source },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
+    await screen.findByText(/Prepared \d+ bytes/);
+    fireEvent.click(screen.getByLabelText("Whole application scope"));
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Import changes" }),
+      ).not.toHaveAttribute("aria-disabled"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Import changes" }));
+    if (failureAt === "status") {
+      await screen.findByText("Submitted");
+      expect(
+        screen.queryByRole("button", { name: "Prepare another import" }),
+      ).toBeNull();
+      rendered.unmount();
+      // Remount the editor without restarting the simulated server's
+      // admission sequence; a fresh intent must receive a distinct admission.
+      rendered = render(<DataLoad app={app} catalog={catalog} />);
+      await screen.findByText("Submitted");
+      fireEvent.click(screen.getByRole("button", { name: "Check status" }));
+    }
+    const outcome = await screen.findByRole("region", {
+      name: "Import outcome",
+    });
+    expect(outcome).toHaveTextContent(
+      "The application changed after this input was prepared.",
+    );
+    expect(outcome).toHaveTextContent("STALE_SOURCE_BATCH_REVISION");
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Prepare another import" }),
+      ).toBeEnabled(),
+    );
+    expect(
+      calls.filter((body) => body.program.function === "facts.source.preview"),
+    ).toHaveLength(1);
+    expect(
+      screen.queryByRole("button", { name: "View publication outcome" }),
+    ).toBeNull();
+    const before = calls.length;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Prepare another import" }),
+    );
+    expect(calls).toHaveLength(before);
+    expect(
+      screen.getByRole("heading", { name: "Prepare your source" }),
+    ).toHaveFocus();
+    expect(screen.getByLabelText("UTF-8 CSV text")).toHaveValue(source);
+    expect(screen.getByLabelText("Whole application scope")).toBeChecked();
+    expect(screen.queryByRole("region", { name: "Import outcome" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Import changes" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Import changes" }),
+      ).not.toHaveAttribute("aria-disabled"),
+    );
+    const starts = calls.filter(
+      (x) => x.program.function === "facts.source.begin",
+    );
+    expect(starts).toHaveLength(2);
+    expect(starts[1].idempotencyKey).not.toEqual(starts[0].idempotencyKey);
+    expect(
+      calls.filter(
+        (x) => x.program.function === "facts.transfer.import.request",
+      ),
+    ).toHaveLength(1);
+    const previews = calls.filter(
+      (x) => x.program.function === "facts.source.preview",
+    );
+    expect(previews.at(-1).program.arguments.batchId).toBe(RECONCILED_BATCH);
   },
 );
 
@@ -1169,12 +1431,8 @@ it("reuses the source intent keys when staging is retried", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
   await screen.findByText(/Prepared \d+ bytes/);
   fireEvent.click(screen.getByLabelText("Whole application scope"));
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByText("OUTCOME_UNCERTAIN");
   expect(
     screen.getByRole("button", { name: "Continue original staging" }),
@@ -1185,7 +1443,11 @@ it("reuses the source intent keys when staging is retried", async () => {
   fireEvent.click(
     await screen.findByRole("button", { name: "Retry original staging step" }),
   );
-  await screen.findByText(/next step is append/);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Continue original staging" }),
+    ).toBeEnabled(),
+  );
   fireEvent.click(
     screen.getByRole("button", { name: "Continue original staging" }),
   );
@@ -1245,12 +1507,8 @@ it("fails closed before sealing when an append response changes batch identity",
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
   await screen.findByText(/Prepared \d+ bytes/);
   fireEvent.click(screen.getByLabelText("Whole application scope"));
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByText("INVALID_SOURCE_BATCH_RESPONSE");
   expect(functions).toEqual(["facts.source.begin", "facts.source.csv.append"]);
 });
@@ -1326,12 +1584,8 @@ it("refuses unexpected prior batch progress instead of inventing acknowledged ch
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
   await screen.findByText(/Prepared \d+ bytes/);
   fireEvent.click(screen.getByLabelText("Whole application scope"));
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByText("INVALID_SOURCE_BEGIN_RESPONSE");
   expect(calls.map((body) => body.program.function)).toEqual([
     "facts.source.begin",
@@ -1409,7 +1663,7 @@ it("binds verified export provenance into the re-import manifest", async () => {
   );
   renderDataLoad();
   fireEvent.change(
-    screen.getByLabelText("Choose CSV or governed export bundle"),
+    screen.getByLabelText("Choose CSV or Open EPM export bundle"),
     {
       target: {
         files: [
@@ -1420,12 +1674,8 @@ it("binds verified export provenance into the re-import manifest", async () => {
   );
   await screen.findByText(/Prepared \d+ bytes/);
   fireEvent.click(screen.getByLabelText("Whole application scope"));
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByRole("button", { name: "Preview exact changes" });
   const manifest = calls.find(
     (body) => body.program?.function === "facts.source.manifest.attach",
@@ -1463,8 +1713,6 @@ function previewResult() {
 function installImportJourney(
   preview: () => Promise<unknown> = async () => previewResult(),
   sealedRows = 1,
-  numericPublication?: (input: string, body: any) => Promise<unknown>,
-  currentCatalog = catalog,
 ) {
   const calls: any[] = [];
   vi.stubGlobal(
@@ -1473,38 +1721,46 @@ function installImportJourney(
       const body = JSON.parse(String(init?.body));
       calls.push(body);
       if (String(input) === "/api/catalog")
-        return new Response(JSON.stringify(currentCatalog));
+        return new Response(JSON.stringify(catalog));
       const fn = body.program.function;
       const result =
-        fn === "facts.source.publish" && numericPublication
-          ? await numericPublication(String(input), body)
-          : fn === "facts.source.begin"
+        fn === "facts.source.begin"
+          ? {
+              batchId: BATCH,
+              status: "staging",
+              rowCount: 0,
+              contentDigest: CONTENT_DIGEST,
+              duplicate: false,
+            }
+          : fn === "facts.source.csv.append"
             ? {
                 batchId: BATCH,
-                status: "staging",
-                rowCount: 0,
+                chunkIndex: 0,
+                rowCount: 1,
                 contentDigest: CONTENT_DIGEST,
                 duplicate: false,
               }
-            : fn === "facts.source.csv.append"
+            : fn === "facts.source.seal"
               ? {
                   batchId: BATCH,
-                  chunkIndex: 0,
-                  rowCount: 1,
+                  status: "ready",
+                  rowCount: sealedRows,
                   contentDigest: CONTENT_DIGEST,
-                  duplicate: false,
                 }
-              : fn === "facts.source.seal"
-                ? {
-                    batchId: BATCH,
-                    status: "ready",
-                    rowCount: sealedRows,
-                    contentDigest: CONTENT_DIGEST,
-                  }
-                : fn === "facts.source.manifest.attach"
-                  ? manifestResult(body.idempotencyKey)
-                  : fn === "facts.source.preview"
-                    ? await preview()
+              : fn === "facts.source.manifest.attach"
+                ? manifestResult(body.idempotencyKey)
+                : fn === "facts.source.preview"
+                  ? await preview()
+                  : fn === "facts.transfer.import.diagnostics.read"
+                    ? {
+                        artifactId: body.program.arguments.artifactId,
+                        artifact: {
+                          contractVersion:
+                            "openepm-source-import-diagnostics-v1",
+                          diagnostics: [],
+                          omittedCount: 0,
+                        },
+                      }
                     : {};
       if (result instanceof Response) return result;
       return new Response(JSON.stringify({ result }));
@@ -1520,130 +1776,12 @@ async function prepareStageFixture(text = sourceText) {
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
   await screen.findByText(/Prepared \d+ bytes/);
   fireEvent.click(screen.getByLabelText("Whole application scope"));
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
 }
 async function stageFixture() {
   await prepareStageFixture();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByRole("button", { name: "Preview exact changes" });
 }
-
-it("reviews a numeric group import and retries its exact signed publication after a lost response", async () => {
-  const groupedCatalog = {
-    ...catalog,
-    applicationAccess: {
-      role: "Assigned",
-      workspaceAdministrator: false,
-      authorizationModel: "group_assignments" as const,
-    },
-    functions: Object.fromEntries(
-      [
-        "facts.source.begin",
-        "facts.source.csv.append",
-        "facts.source.seal",
-        "facts.source.staging.read",
-        "facts.source.preview",
-        "facts.source.publish",
-      ].map((name) => [name, { sourceImportProfile: "numeric_merge" }]),
-    ),
-  };
-  const publications: any[] = [];
-  const calls = installImportJourney(
-    undefined,
-    1,
-    async (path, body) => {
-      expect(path).toBe("/api/source-action");
-      publications.push(body);
-      if (publications.length === 1)
-        throw new Error("Connection closed after sending");
-      return completedExecution().result;
-    },
-    groupedCatalog,
-  );
-  const component = render(<DataLoad app={app} catalog={groupedCatalog} />);
-  expect(screen.queryByLabelText("Whole application scope")).toBeNull();
-  expect(screen.queryByLabelText("Target handling")).toBeNull();
-  expect(screen.getByLabelText("Choose numeric CSV")).toHaveAttribute(
-    "accept",
-    ".csv,text/csv",
-  );
-  async function prepareInput(text: string) {
-    fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
-      target: { value: text },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
-    await screen.findByText(/Prepared \d+ bytes/);
-  }
-  await prepareInput(sourceText.replace("AmountLiteral", "TextLiteral"));
-  expect(
-    await screen.findByText(
-      "Each input row must use AmountLiteral for this import.",
-    ),
-  ).toBeVisible();
-  expect(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  ).toBeDisabled();
-  await prepareInput(sourceText);
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Preview exact changes" }),
-  );
-  await screen.findByText("Exact changes ready for review");
-  expect(screen.queryByLabelText("Permit reviewed warnings")).toBeNull();
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Publish reviewed numeric rows" }),
-  );
-  const retry = await screen.findByRole("button", {
-    name: "Retry the same reviewed publication",
-  });
-  // After the request left the browser an active policy may withdraw new
-  // writes. Discovery explicitly retains exact recovery for this caller.
-  component.rerender(
-    <DataLoad
-      app={app}
-      catalog={{
-        ...groupedCatalog,
-        revisions: { ...groupedCatalog.revisions, policy: 2 },
-        functions: {
-          "facts.source.staging.read": {
-            publicationRecovery: "facts.source.publish",
-          },
-        },
-      }}
-    />,
-  );
-  await waitFor(() =>
-    expect(retry).not.toHaveAttribute("aria-disabled", "true"),
-  );
-  fireEvent.click(retry);
-  expect(await screen.findByText("Import completed")).toBeVisible();
-  expect(screen.getByText("Publication receipt")).toBeVisible();
-  expect(screen.getByText("Committed revision")).toBeVisible();
-  expect(publications).toHaveLength(2);
-  expect(publications[0]).toEqual(publications[1]);
-  expect(publications[0].program.arguments).toEqual({
-    batchId: BATCH,
-    previewToken: "review-current",
-  });
-  expect(calls.map((body) => body.program?.function)).not.toContain(
-    "facts.source.manifest.attach",
-  );
-  expect(calls.map((body) => body.program?.function)).not.toContain(
-    "facts.transfer.import.request",
-  );
-});
 
 it("stages an intentional empty replacement only at full grain and reviews the exact clear", async () => {
   const coordinate = { Account: "Revenue", Period: "Jan" };
@@ -1731,7 +1869,7 @@ it("stages an intentional empty replacement only at full grain and reviews the e
   const whole = screen.getByLabelText("Whole application scope");
   const prepare = () =>
     screen.getByRole("button", { name: "Prepare empty replacement" });
-  const stage = screen.getByRole("button", { name: "Stage and validate CSV" });
+  const stage = screen.getByRole("button", { name: "Validate input" });
   expect(
     screen.queryByRole("button", { name: "Prepare empty replacement" }),
   ).toBeNull();
@@ -1742,7 +1880,23 @@ it("stages an intentional empty replacement only at full grain and reviews the e
     fireEvent.change(screen.getByLabelText("Add dimension"), {
       target: { value: dimension },
     });
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Choose member" }),
+      ).toBeEnabled(),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Choose member" }));
+    const chooser = await screen.findByRole("dialog");
+    expect(
+      within(chooser).getByRole("button", { name: "Apply selection" }),
+    ).toBeDisabled();
+    fireEvent.click(
+      within(chooser).getByText(
+        coordinate[dimension as keyof typeof coordinate],
+        { exact: true },
+      ),
+    );
+
     fireEvent.click(
       await screen.findByRole("button", { name: "Apply selection" }),
     );
@@ -1759,35 +1913,30 @@ it("stages an intentional empty replacement only at full grain and reviews the e
       program?.function?.startsWith("facts.source."),
     ),
   ).toHaveLength(0);
-  fireEvent.click(whole);
+  fireEvent.click(screen.getByLabelText("Selected members"));
   fireEvent.click(prepare());
   await screen.findByText(/Prepared an empty source/);
+
   fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage empty replacement" }),
+    screen.getByRole("button", { name: "Validate empty replacement" }),
   );
   const preview = await screen.findByRole("button", {
     name: "Preview exact changes",
   });
-  fireEvent.click(preview);
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "The replacement preview would clear more than the selected cell.",
   );
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).toHaveAttribute("aria-disabled", "true");
   fireEvent.click(preview);
   expect(await screen.findByText("7.00000000")).toBeVisible();
   expect(screen.getByText("Absent", { exact: true })).toBeVisible();
   const publish = screen.getByRole("button", {
-    name: "Start durable publication",
+    name: "Import changes",
   });
-  expect(publish).toHaveAttribute("aria-disabled", "true");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
+  expect(publish).not.toHaveAttribute("aria-disabled", "true");
+
   fireEvent.click(publish);
   expect(await screen.findByText("Import completed")).toBeVisible();
   const programs = calls.flatMap(({ program, confirmed }) =>
@@ -1833,7 +1982,7 @@ it.each([
         ],
       },
     },
-    message: "A change example does not match the reviewed fact dimensions.",
+    message: "A change example does not match the selected fact dimensions.",
   },
   {
     fault: "metadata revision",
@@ -1866,13 +2015,10 @@ it.each([
       name: "Preview exact changes",
     });
     const publish = screen.getByRole("button", {
-      name: "Start durable publication",
+      name: "Import changes",
     });
-    fireEvent.click(preview);
     await screen.findByRole("region", { name: "Import change examples" });
-    fireEvent.click(
-      screen.getByLabelText("I reviewed the exact set and clear counts"),
-    );
+
     expect(publish).not.toHaveAttribute("aria-disabled");
     fireEvent.click(preview);
     expect(await screen.findByRole("alert")).toHaveTextContent(message);
@@ -1884,9 +2030,7 @@ it.each([
     expect(
       await screen.findByRole("region", { name: "Import change examples" }),
     ).toBeVisible();
-    expect(
-      screen.getByLabelText("I reviewed the exact set and clear counts"),
-    ).not.toBeChecked();
+
     expect(
       calls.filter(({ program }) => program?.function === "facts.source.seal"),
     ).toHaveLength(1);
@@ -1928,13 +2072,10 @@ it("reviews a sealed replacement at the newer data revision returned by the core
     screen.getByRole("button", { name: "Preview exact changes" }),
   );
   await screen.findByRole("region", { name: "Import change examples" });
-  const approval = screen.getByLabelText(
-    "I reviewed the exact set and clear counts",
-  );
-  expect(approval).not.toBeChecked();
-  fireEvent.click(approval);
+  const approval = screen.getByRole("button", { name: "Import changes" });
+
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).not.toHaveAttribute("aria-disabled");
   expect(
     calls.filter(({ program }) => program?.function === "facts.source.seal"),
@@ -1951,11 +2092,9 @@ it.each(["metadata", "data", "security", "policy"] as const)(
       screen.getByRole("button", { name: "Preview exact changes" }),
     );
     await screen.findByText("1.00000000");
-    fireEvent.click(
-      screen.getByLabelText("I reviewed the exact set and clear counts"),
-    );
+
     expect(
-      screen.getByRole("button", { name: "Start durable publication" }),
+      screen.getByRole("button", { name: "Import changes" }),
     ).not.toHaveAttribute("aria-disabled");
     const changed = {
       ...catalog,
@@ -1970,11 +2109,9 @@ it.each(["metadata", "data", "security", "policy"] as const)(
       await screen.findByRole("button", { name: "Preview exact changes" });
     } else view.rerender(<DataLoad app={app} catalog={changed} />);
     expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
+
     expect(
-      screen.getByLabelText("I reviewed the exact set and clear counts"),
-    ).not.toBeChecked();
-    expect(
-      screen.getByRole("button", { name: "Start durable publication" }),
+      screen.getByRole("button", { name: "Import changes" }),
     ).toHaveAttribute("aria-disabled", "true");
   },
 );
@@ -2004,11 +2141,11 @@ it("discards a late preview after current permission revision changes", async ()
   });
   expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).toHaveAttribute("aria-disabled", "true");
 });
 
-it("withdraws the import summary and diagnostic link when preview access changes", async () => {
+it("withdraws the import summary and validation messages when preview access changes", async () => {
   let previews = 0;
   const calls = installImportJourney(async () =>
     ++previews === 2
@@ -2029,8 +2166,7 @@ it("withdraws the import summary and diagnostic link when preview access changes
   const preview = screen.getByRole("button", { name: "Preview exact changes" });
   const count = (label: string) =>
     screen.getByText(label, { exact: true }).parentElement;
-  fireEvent.click(preview);
-  await screen.findByRole("button", { name: "Read validation diagnostics" });
+  await screen.findByRole("region", { name: "Validation messages" });
   expect(count("Sets")).toHaveTextContent("1");
   expect(count("Warnings")).toHaveTextContent("4");
 
@@ -2039,17 +2175,17 @@ it("withdraws the import summary and diagnostic link when preview access changes
   for (const label of ["Sets", "Clears", "Errors", "Warnings"])
     expect(count(label)).toHaveTextContent("—");
   expect(
-    screen.queryByRole("button", { name: "Read validation diagnostics" }),
+    screen.queryByRole("region", { name: "Validation messages" }),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByRole("region", { name: "Import change examples" }),
   ).not.toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).toHaveAttribute("aria-disabled", "true");
 
   fireEvent.click(preview);
-  await screen.findByRole("button", { name: "Read validation diagnostics" });
+  await screen.findByRole("region", { name: "Validation messages" });
   expect(count("Warnings")).toHaveTextContent("4");
   expect(
     calls.filter(({ program }) => program?.function === "facts.source.seal"),
@@ -2065,7 +2201,7 @@ it("requires the versioned business change review before publication", async () 
   );
   await screen.findByText("INVALID_SOURCE_CHANGE_REVIEW");
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).toHaveAttribute("aria-disabled", "true");
 });
 
@@ -2082,6 +2218,7 @@ it("ignores an old pasted-input digest after the user edits the source", async (
     target: { value: sourceText },
   });
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
+  await waitFor(() => expect(digestSpy).toHaveBeenCalledTimes(1));
   fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
     target: { value: sourceText.replace(",1,test", ",2,new") },
   });
@@ -2090,15 +2227,107 @@ it("ignores an old pasted-input digest after the user edits the source", async (
   });
   expect(screen.queryByText(/Prepared \d+ bytes/)).not.toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
+    screen.getByRole("button", { name: "Validate input" }),
   ).toHaveAttribute("aria-disabled", "true");
   digestSpy.mockRestore();
 });
 
+it.each([
+  ["Windows-1252 byte", [0xe9]],
+  ["truncated UTF-8 sequence", [0xe2, 0x82]],
+])(
+  "rejects a CSV with %s before preparing or staging it",
+  async (_, invalid) => {
+    const calls = installImportJourney();
+    const encoder = new TextEncoder();
+    const bytes = new Uint8Array([
+      ...encoder.encode(
+        "axis.Account,literalType,value,sourceRef\nComment,TextLiteral,caf",
+      ),
+      ...(invalid as number[]),
+      ...encoder.encode(",source\n"),
+    ]);
+    renderDataLoad();
+    fireEvent.change(
+      screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+      {
+        target: {
+          files: [new File([bytes], "planning.csv", { type: "text/csv" })],
+        },
+      },
+    );
+    await screen.findByText(/CSV file contains invalid UTF-8/);
+    expect(
+      screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+    ).toHaveAttribute("aria-invalid", "true");
+    expect(
+      screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+    ).toHaveAccessibleDescription(
+      "This CSV file contains invalid UTF-8 text. Save it as CSV UTF-8 and choose it again.",
+    );
+    expect(screen.queryByText(/Prepared \d+ bytes/)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Validate input" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(calls.filter((body) => body.confirmed)).toHaveLength(0);
+  },
+);
+
+it("preserves valid UTF-8, a literal replacement character and quoted CRLF after a BOM", async () => {
+  const calls = installImportJourney();
+  const value = "café 東京 📈 �\r\nSecond line";
+  const csv = `axis.Account,literalType,value,sourceRef\r\nComment,TextLiteral,"${value}",source\r\n`;
+  const bytes = new Uint8Array([
+    0xef,
+    0xbb,
+    0xbf,
+    ...new TextEncoder().encode(csv),
+  ]);
+  renderDataLoad();
+  fireEvent.change(
+    screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+    {
+      target: {
+        files: [
+          new File([new Uint8Array([0xff])], "planning.csv", {
+            type: "text/csv",
+          }),
+        ],
+      },
+    },
+  );
+  await screen.findByText(/CSV file contains invalid UTF-8/);
+  fireEvent.change(
+    screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+    {
+      target: {
+        files: [new File([bytes], "planning.csv", { type: "text/csv" })],
+      },
+    },
+  );
+  await screen.findByText(/Prepared \d+ bytes/);
+  expect(
+    screen.queryByText(/CSV file contains invalid UTF-8/),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+  ).not.toHaveAttribute("aria-invalid");
+  fireEvent.click(screen.getByLabelText("Whole application scope"));
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+  await screen.findByRole("button", { name: "Preview exact changes" });
+  const appended = calls.filter(
+    (body) => body.program?.function === "facts.source.csv.append",
+  );
+  expect(appended).toHaveLength(1);
+  expect(appended[0].program.arguments.csvText).toBe(
+    `axis.Account,literalType,value,sourceRef\nComment,TextLiteral,"${value}",source`,
+  );
+});
+
 it("ignores a late file read when another source has been entered", async () => {
-  let resolve!: (text: string) => void;
+  let resolve!: (bytes: ArrayBuffer) => void;
   const file = new File([sourceText], "old.csv", { type: "text/csv" });
-  Object.defineProperty(file, "text", {
+  Object.defineProperty(file, "arrayBuffer", {
     value: () =>
       new Promise((done) => {
         resolve = done;
@@ -2106,14 +2335,14 @@ it("ignores a late file read when another source has been entered", async () => 
   });
   renderDataLoad();
   fireEvent.change(
-    screen.getByLabelText("Choose CSV or governed export bundle"),
+    screen.getByLabelText("Choose CSV or Open EPM export bundle"),
     { target: { files: [file] } },
   );
   fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
     target: { value: sourceText.replace(",1,test", ",3,latest") },
   });
   await act(async () => {
-    resolve(sourceText);
+    resolve(new TextEncoder().encode(sourceText).buffer);
   });
   expect(screen.getByLabelText("UTF-8 CSV text")).toHaveValue(
     sourceText.replace(",1,test", ",3,latest"),
@@ -2121,30 +2350,41 @@ it("ignores a late file read when another source has been entered", async () => 
   expect(screen.queryByText(/Prepared \d+ bytes/)).not.toBeInTheDocument();
 });
 
-it("restores input but requires a fresh preview even with unchanged cached revisions", async () => {
-  installImportJourney();
+it("restores input and automatically reads a fresh preview without restoring approval", async () => {
+  let count = 0;
+  let resolvePreview!: (value: ReturnType<typeof previewResult>) => void;
+  const calls = installImportJourney(async () =>
+    ++count === 1
+      ? previewResult()
+      : new Promise((resolve) => {
+          resolvePreview = resolve;
+        }),
+  );
   const first = render(<DataLoad app={app} catalog={catalog} />);
   await stageFixture();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  );
   await screen.findByText("1.00000000");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
+
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).not.toHaveAttribute("aria-disabled");
   first.unmount();
   render(<DataLoad app={app} catalog={catalog} />);
-  await screen.findByRole("button", { name: "Preview exact changes" });
+  await waitFor(() => expect(count).toBe(2));
   expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
+
+  await act(async () => resolvePreview(previewResult()));
+  await screen.findByText("1.00000000");
   expect(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  ).not.toBeChecked();
+    screen.getByRole("button", { name: "Import changes" }),
+  ).not.toHaveAttribute("aria-disabled", "true");
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
-  ).toHaveAttribute("aria-disabled", "true");
+    calls.filter(({ program }) => program?.function === "facts.source.preview"),
+  ).toHaveLength(2);
+  expect(
+    calls.some(
+      ({ program }) => program?.function === "facts.transfer.import.request",
+    ),
+  ).toBe(false);
 });
 
 it("reserves staging before any effect when all recovery slots are pinned", async () => {
@@ -2167,9 +2407,7 @@ it("reserves staging before any effect when all recovery slots are pinned", asyn
       retained.result.current.retain({ packet: index });
     });
   }
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await screen.findByText(
     "This tab cannot retain another recovery record. Reconcile existing operations before submitting more work.",
   );
@@ -2255,6 +2493,7 @@ it.each([
   "retains the exact %s packet through remount, admission expiry and a later denial without restarting earlier steps",
   async (lostStep) => {
     const calls: any[] = [];
+    let finishPreview!: () => void;
     let catalogReads = 0;
     let admissions = 0;
     let lost = false;
@@ -2280,6 +2519,12 @@ it.each([
         }
         calls.push(body);
         const fn = body.program.function;
+        if (fn === "facts.source.preview") {
+          await new Promise<void>((resolve) => {
+            finishPreview = resolve;
+          });
+          return new Response(JSON.stringify({ result: previewResult() }));
+        }
         if (fn === "facts.source.staging.read") {
           const packet = calls.find(
             (value) => value.program.function === lostStep,
@@ -2308,9 +2553,7 @@ it.each([
     );
     const first = render(<DataLoad app={app} catalog={catalog} />);
     await prepareStageFixture();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await screen.findByText("Staging response lost");
     const original = calls.at(-1);
     expect(screen.getByLabelText("UTF-8 CSV text")).toBeDisabled();
@@ -2328,7 +2571,11 @@ it.each([
       }),
     );
     await screen.findByText("CURRENT_ACCESS_DENIED");
-    expect(calls.at(-1)).toEqual(stagingStatusRequest(original));
+    expect(
+      calls
+        .filter((body) => body.program.function === "facts.source.staging.read")
+        .at(-1),
+    ).toEqual(stagingStatusRequest(original));
     expect(admissions).toBe(admissionsBefore);
     expect(unsavedWorkSnapshot()).toHaveLength(1);
     deny = false;
@@ -2344,7 +2591,11 @@ it.each([
         }),
       ).not.toBeInTheDocument(),
     );
-    expect(calls.at(-1)).toEqual(stagingStatusRequest(original));
+    expect(
+      calls
+        .filter((body) => body.program.function === "facts.source.staging.read")
+        .at(-1),
+    ).toEqual(stagingStatusRequest(original));
     expect(admissions).toBe(admissionsBefore);
     expect(catalogReads).toBe(1);
     if (lostStep !== "facts.source.manifest.attach")
@@ -2360,16 +2611,38 @@ it.each([
     ).toHaveLength(1);
     expect(catalogReads).toBe(1);
     expect(unsavedWorkSnapshot()).toHaveLength(1);
+    await waitFor(() => expect(finishPreview).toBeTypeOf("function"));
+    const recoverySummary = screen.getByText("Prepared input and recovery");
+    if (!recoverySummary.closest("details")!.open)
+      fireEvent.click(recoverySummary);
+    const leaveStaging = screen.getByRole("button", {
+      name: "Leave staged input unpublished",
+    });
+    expect(leaveStaging).toBeDisabled();
+    fireEvent.click(leaveStaging);
+    expect(
+      screen.getByRole("region", {
+        name: "Original CSV staging recovery",
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
+    await act(async () => finishPreview());
+    await waitFor(() => expect(leaveStaging).toBeEnabled());
+    if (!recoverySummary.closest("details")!.open)
+      fireEvent.click(recoverySummary);
     fireEvent.click(
       screen.getByRole("button", { name: "Leave staged input unpublished" }),
     );
     expect(
-      screen.queryByRole("region", { name: "Original CSV staging recovery" }),
+      screen.queryByRole("region", {
+        name: "Original CSV staging recovery",
+        hidden: true,
+      }),
     ).not.toBeInTheDocument();
     expect(screen.getByLabelText("UTF-8 CSV text")).toBeEnabled();
     expect(
       calls.some(
-        (body) => body.program.function === "facts.transfer.import.request",
+        (body) => body.program?.function === "facts.transfer.import.request",
       ),
     ).toBe(false);
   },
@@ -2405,9 +2678,7 @@ it.each(["unmount", "context"] as const)(
     installOperationAdmissionFixture("9");
     const view = render(<DataLoad app={app} catalog={catalog} />);
     await prepareStageFixture();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await waitFor(() => expect(finish).toBeTypeOf("function"));
     if (change === "unmount") view.unmount();
     else
@@ -2432,7 +2703,11 @@ it.each(["unmount", "context"] as const)(
     const resume = await screen.findByRole("button", {
       name: "Continue original staging",
     });
-    await screen.findByText(/next step is append/);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Continue original staging" }),
+      ).toBeEnabled(),
+    );
     expect(
       screen.queryByRole("button", {
         name: "Check original staging status",
@@ -2455,93 +2730,176 @@ it.each(["unmount", "context"] as const)(
   },
 );
 
-it("resumes the exact second chunk of a 501-row upload without replaying its acknowledged first chunk or rebasing begin", async () => {
-  const text = [
-    "axis.Account,literalType,value,sourceRef",
-    ...Array.from(
-      { length: 501 },
-      (_, i) => `Account-${i},AmountLiteral,${i},source-${i}`,
-    ),
-  ].join("\n");
-  const calls: any[] = [];
-  let lost = false;
-  let catalogReads = 0;
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input, init) => {
-      const body = JSON.parse(String(init?.body));
-      if (String(input) === "/api/catalog") {
-        catalogReads++;
-        return new Response(JSON.stringify(catalog));
-      }
-      calls.push(body);
-      const fn = body.program.function;
-      const args = body.program.arguments;
-      if (fn === "facts.source.staging.read") {
-        const original = calls[2];
-        expect(body).toEqual(stagingStatusRequest(original));
-        return stagingStatusResponse(original, {
-          batchId: BATCH,
-          chunkIndex: 1,
-          rowCount: 501,
-          contentDigest: CONTENT_DIGEST,
-        });
-      }
-      if (fn === "facts.source.csv.append" && args.chunkIndex === 1 && !lost) {
-        lost = true;
-        throw new TypeError("Second chunk accepted; response lost");
-      }
-      const result =
-        fn === "facts.source.csv.append"
-          ? {
-              batchId: BATCH,
-              chunkIndex: args.chunkIndex,
-              rowCount: args.chunkIndex === 0 ? 500 : 501,
-              contentDigest: CONTENT_DIGEST,
-            }
-          : stagingReply(fn, args, body.idempotencyKey);
-      return new Response(JSON.stringify({ result }));
-    }),
-  );
-  installOperationAdmissionFixture("5");
-  const first = render(<DataLoad app={app} catalog={catalog} />);
-  await prepareStageFixture(text);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
-  await screen.findByText("Second chunk accepted; response lost");
-  first.unmount();
-  render(<DataLoad app={app} catalog={catalog} />);
-  fireEvent.click(
-    await screen.findByRole("button", {
+it.each([
+  "direct activation",
+  "pointer transfer",
+  "cancelled pointer",
+  "focus moved during preview",
+  "preview failure",
+])(
+  "resumes the exact second chunk of a 501-row upload through %s without replaying its first chunk or rebasing begin",
+  async (interaction) => {
+    const text = [
+      "axis.Account,literalType,value,sourceRef",
+      ...Array.from(
+        { length: 501 },
+        (_, i) => `Account-${i},AmountLiteral,${i},source-${i}`,
+      ),
+    ].join("\n");
+    const calls: any[] = [];
+    let lost = false;
+    let catalogReads = 0;
+    let finishPreview!: () => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (String(input) === "/api/catalog") {
+          catalogReads++;
+          return new Response(JSON.stringify(catalog));
+        }
+        calls.push(body);
+        const fn = body.program.function;
+        const args = body.program.arguments;
+        if (fn === "facts.source.staging.read") {
+          const original = calls[2];
+          expect(body).toEqual(stagingStatusRequest(original));
+          return stagingStatusResponse(original, {
+            batchId: BATCH,
+            chunkIndex: 1,
+            rowCount: 501,
+            contentDigest: CONTENT_DIGEST,
+          });
+        }
+        if (
+          fn === "facts.source.csv.append" &&
+          args.chunkIndex === 1 &&
+          !lost
+        ) {
+          lost = true;
+          throw new TypeError("Second chunk accepted; response lost");
+        }
+        if (fn === "facts.source.preview") {
+          await new Promise<void>((resolve) => {
+            finishPreview = resolve;
+          });
+          if (interaction === "preview failure")
+            throw new Error("Comparison unavailable");
+          const review = importReview();
+          return new Response(
+            JSON.stringify({
+              result: {
+                ...previewResult(),
+                setCount: 501,
+                review: {
+                  ...review,
+                  setsComplete: false,
+                  examples: Array.from({ length: 20 }, (_, index) => ({
+                    ...review.examples[0],
+                    members: { Account: `Account-${index}` },
+                    sourceRef: `source-${index}`,
+                    after: { present: true, amount: `${index}.00000000` },
+                  })),
+                },
+              },
+            }),
+          );
+        }
+        const result =
+          fn === "facts.source.csv.append"
+            ? {
+                batchId: BATCH,
+                chunkIndex: args.chunkIndex,
+                rowCount: args.chunkIndex === 0 ? 500 : 501,
+                contentDigest: CONTENT_DIGEST,
+              }
+            : stagingReply(fn, args, body.idempotencyKey);
+        return new Response(JSON.stringify({ result }));
+      }),
+    );
+    installOperationAdmissionFixture("5");
+    const first = render(<DataLoad app={app} catalog={catalog} />);
+    await prepareStageFixture(text);
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    await screen.findByText("Second chunk accepted; response lost");
+    first.unmount();
+    render(<DataLoad app={app} catalog={catalog} />);
+    const reconcile = await screen.findByRole("button", {
       name: "Check original staging status",
-    }),
-  );
-  await screen.findByText(/next step is seal/);
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Continue original staging" }),
-  );
-  await screen.findByRole("button", { name: "Preview exact changes" });
-  expect(catalogReads).toBe(1);
-  expect(
-    calls.map((body) => [
-      body.program.function,
-      body.program.arguments.chunkIndex ?? null,
-    ]),
-  ).toEqual([
-    ["facts.source.begin", null],
-    ["facts.source.csv.append", 0],
-    ["facts.source.csv.append", 1],
-    ["facts.source.staging.read", null],
-    ["facts.source.seal", null],
-    ["facts.source.manifest.attach", null],
-  ]);
-  expect(calls[3]).toEqual(stagingStatusRequest(calls[2]));
-  expect(calls[4].program.arguments).toMatchObject({
-    expectedRows: 501,
-    expectedContentDigest: CONTENT_DIGEST,
-  });
-});
+    });
+    act(() => reconcile.focus());
+    fireEvent.click(reconcile);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Continue original staging" }),
+      ).toBeEnabled(),
+    );
+    const resume = screen.getByRole("button", {
+      name: "Continue original staging",
+    });
+    const pointer =
+      interaction === "pointer transfer" || interaction === "cancelled pointer";
+    if (pointer) fireEvent.pointerDown(resume);
+    act(() => resume.focus());
+    if (pointer) {
+      // Removing the previous button now moves the pressed target before release.
+      expect(reconcile).toBeInTheDocument();
+      expect(reconcile).toHaveAttribute("aria-disabled", "true");
+      if (interaction === "cancelled pointer") {
+        fireEvent.pointerCancel(resume);
+        expect(reconcile).not.toBeInTheDocument();
+        expect(calls).toHaveLength(4);
+      } else fireEvent.pointerUp(resume);
+    }
+    fireEvent.click(resume);
+    await screen.findByRole("button", { name: "Preview exact changes" });
+    await waitFor(() => expect(finishPreview).toBeTypeOf("function"));
+    expect(resume).toHaveFocus();
+    const recovery = screen
+      .getByText("Prepared input and recovery")
+      .closest("details");
+    expect(recovery).toHaveAttribute("open");
+    if (interaction === "focus moved during preview")
+      act(() => recovery!.querySelector("summary")!.focus());
+    await act(async () => finishPreview());
+    if (interaction === "preview failure") {
+      await screen.findByText("Comparison unavailable");
+      expect(resume).toHaveFocus();
+      expect(recovery).toHaveAttribute("open");
+    } else if (interaction === "focus moved during preview") {
+      await screen.findByText("1.00000000");
+      expect(recovery!.querySelector("summary")).toHaveFocus();
+    } else {
+      await waitFor(() =>
+        expect(
+          screen.getByRole("heading", { name: "Review changes" }),
+        ).toHaveFocus(),
+      );
+      expect(recovery).not.toHaveAttribute("open");
+      expect(resume).not.toBeInTheDocument();
+    }
+    expect(catalogReads).toBe(1);
+    expect(
+      calls.map((body) => [
+        body.program.function,
+        body.program.arguments.chunkIndex ?? null,
+      ]),
+    ).toEqual([
+      ["facts.source.begin", null],
+      ["facts.source.csv.append", 0],
+      ["facts.source.csv.append", 1],
+      ["facts.source.staging.read", null],
+      ["facts.source.seal", null],
+      ["facts.source.manifest.attach", null],
+      ["facts.source.preview", null],
+    ]);
+    expect(calls[3]).toEqual(stagingStatusRequest(calls[2]));
+    expect(calls[4].program.arguments).toMatchObject({
+      expectedRows: 501,
+      expectedContentDigest: CONTENT_DIGEST,
+    });
+  },
+);
 
 it.each(["client intent", "another admission"])(
   "refuses a manifest acknowledgement bound to %s and retains its original packet",
@@ -2571,9 +2929,7 @@ it.each(["client intent", "another admission"])(
     installOperationAdmissionFixture("5");
     render(<DataLoad app={app} catalog={catalog} />);
     await prepareStageFixture();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await screen.findByText("INVALID_SOURCE_MANIFEST_RESPONSE");
     expect(
       screen.queryByRole("button", { name: "Preview exact changes" }),
@@ -2609,9 +2965,7 @@ it("does not recreate old-actor staging after explicit identity abandonment and 
   setDraftIdentity("original-actor");
   const view = render(<DataLoad app={app} catalog={catalog} />);
   await prepareStageFixture();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await waitFor(() => expect(finish).toBeTypeOf("function"));
   act(() => discardUnsavedWork({ abandonRecovery: true }));
   setDraftIdentity("new-actor");
@@ -2684,18 +3038,12 @@ it("transfers the existing ready-batch pin into publication with all 24 recovery
     screen.getByRole("button", { name: "Preview exact changes" }),
   );
   await screen.findByText("1.00000000");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Start durable publication" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Import changes" }));
   await screen.findByText("Import completed");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
+
   expect(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
+    screen.getByRole("button", { name: "Validate input" }),
   ).toHaveAttribute("aria-disabled", "true");
   expect(
     calls.filter(
@@ -2746,9 +3094,7 @@ it("does not let a late unmounted step overwrite a newer original staging packet
   installOperationAdmissionFixture("7");
   const first = render(<DataLoad app={app} catalog={catalog} />);
   await prepareStageFixture();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await waitFor(() => expect(finishOld).toBeTypeOf("function"));
   first.unmount();
   const second = render(<DataLoad app={app} catalog={catalog} />);
@@ -2760,7 +3106,11 @@ it("does not let a late unmounted step overwrite a newer original staging packet
   fireEvent.click(
     await screen.findByRole("button", { name: "Retry original staging step" }),
   );
-  await screen.findByText(/next step is append/);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Continue original staging" }),
+    ).toBeEnabled(),
+  );
   fireEvent.click(
     await screen.findByRole("button", { name: "Continue original staging" }),
   );
@@ -2794,7 +3144,7 @@ const inputRejections = {
   firstDispatchOnly: true,
   priorUncertainty: "retain_original",
   changedInput: "new_admission",
-  codes: ["SOURCE_AMOUNT_INVALID"],
+  codes: ["SOURCE_AMOUNT_INVALID", "SOURCE_COORDINATE_MEMBER_UNAVAILABLE"],
 };
 const correctionCatalog = {
   ...catalog,
@@ -2817,6 +3167,52 @@ const correctionInput = [
 function nativeRefusal(code = "SOURCE_AMOUNT_INVALID", status = 400) {
   return new Response(JSON.stringify({ error: code }), { status });
 }
+
+it("opens correction for a declared unavailable member and associates actionable guidance with its input", async () => {
+  const calls: any[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(input) === "/api/catalog")
+        return new Response(JSON.stringify(correctionCatalog));
+      if (String(input) === "/api/operation-admission")
+        return operationAdmissionResponse(String(calls.length));
+      calls.push(body);
+      if (body.program.function === "facts.source.csv.append")
+        return nativeRefusal("SOURCE_COORDINATE_MEMBER_UNAVAILABLE");
+      return new Response(
+        JSON.stringify({
+          result: stagingReply(
+            body.program.function,
+            body.program.arguments,
+            body.idempotencyKey,
+          ),
+        }),
+      );
+    }),
+  );
+  render(<DataLoad app={app} catalog={correctionCatalog} />);
+  await prepareStageFixture(
+    correctedRemainder.replace("Account-500", "UnknownAccount"),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+  const editor = await sourceCsvEditor("Rejected and remaining CSV");
+  expect(editor).toHaveValue(
+    correctedRemainder.replace("Account-500", "UnknownAccount"),
+  );
+  expect(editor).toHaveAccessibleDescription(/A member is missing or inactive/);
+  expect(
+    screen.queryByText(/staging step has no confirmed result/),
+  ).not.toBeInTheDocument();
+  const count = calls.length;
+  fireEvent.change(editor, { target: { value: correctedRemainder } });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Review corrected remainder" }),
+  );
+  await screen.findByRole("button", { name: "Continue original staging" });
+  expect(calls).toHaveLength(count);
+});
 
 it("corrects only a rejected remainder after 500 accepted rows using a fresh exact request, preserving its prefix across remount", async () => {
   const calls: any[] = [];
@@ -2866,23 +3262,21 @@ it("corrects only a rejected remainder after 500 accepted rows using a fresh exa
   );
   const first = render(<DataLoad app={app} catalog={correctionCatalog} />);
   await prepareStageFixture(correctionInput);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
-  const rejected = await screen.findByLabelText("Rejected and remaining CSV");
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+  const rejected = await sourceCsvEditor("Rejected and remaining CSV");
   expect(rejected).toHaveValue(invalidRemainder);
-  expect(rejected).toHaveAccessibleDescription(/SOURCE_AMOUNT_INVALID/);
-  expect(
-    screen.getByText(/500 acknowledged rows remain unchanged/),
-  ).toBeInTheDocument();
+  expect(rejected).toHaveAccessibleDescription(
+    /Enter a number with at most 20 digits/,
+  );
+  expect(screen.getByText(/500 earlier rows are retained/)).toBeInTheDocument();
   expect(calls).toHaveLength(3);
   expect(admissions).toBe(3);
   fireEvent.change(rejected, { target: { value: correctedRemainder } });
   first.unmount();
   const second = render(<DataLoad app={app} catalog={correctionCatalog} />);
-  expect(
-    await screen.findByLabelText("Rejected and remaining CSV"),
-  ).toHaveValue(correctedRemainder);
+  expect(await sourceCsvEditor("Rejected and remaining CSV")).toHaveValue(
+    correctedRemainder,
+  );
   fireEvent.click(
     screen.getByRole("button", { name: "Review corrected remainder" }),
   );
@@ -2923,20 +3317,24 @@ it("corrects only a rejected remainder after 500 accepted rows using a fresh exa
     screen.getByRole("button", { name: "Continue original staging" }),
   );
   await screen.findByRole("button", { name: "Preview exact changes" });
-  expect(
-    calls.map((body) => [
-      body.program.function,
-      body.program.arguments.chunkIndex ?? null,
-    ]),
-  ).toEqual([
-    ["facts.source.begin", null],
-    ["facts.source.csv.append", 0],
-    ["facts.source.csv.append", 1],
-    ["facts.source.csv.append", 1],
-    ["facts.source.staging.read", null],
-    ["facts.source.seal", null],
-    ["facts.source.manifest.attach", null],
-  ]);
+  // The review button exists before automatic preview dispatch finishes.
+  await waitFor(() => {
+    expect(
+      calls.map((body) => [
+        body.program.function,
+        body.program.arguments.chunkIndex ?? null,
+      ]),
+    ).toEqual([
+      ["facts.source.begin", null],
+      ["facts.source.csv.append", 0],
+      ["facts.source.csv.append", 1],
+      ["facts.source.csv.append", 1],
+      ["facts.source.staging.read", null],
+      ["facts.source.seal", null],
+      ["facts.source.manifest.attach", null],
+      ["facts.source.preview", null],
+    ]);
+  });
   expect(calls[1].program.arguments.csvText).toBe(
     csvChunks(correctionInput)[0],
   );
@@ -2949,59 +3347,60 @@ it("corrects only a rejected remainder after 500 accepted rows using a fresh exa
   expect(unsavedWorkSnapshot()).toHaveLength(1);
 });
 
-it("never reclassifies a lost first append response as correctable after remount and a later declared refusal", async () => {
-  const calls: any[] = [];
-  let admissions = 0;
-  let lost = false;
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input, init) => {
-      const body = JSON.parse(String(init?.body));
-      if (String(input) === "/api/catalog")
-        return new Response(JSON.stringify(correctionCatalog));
-      if (String(input) === "/api/operation-admission")
-        return operationAdmissionResponse(String(++admissions));
-      calls.push(body);
-      if (body.program.function === "facts.source.staging.read")
-        return nativeRefusal();
-      if (body.program.function === "facts.source.csv.append") {
-        if (!lost) {
-          lost = true;
-          throw new TypeError("Initial outcome unknown");
+it.each(["SOURCE_AMOUNT_INVALID", "SOURCE_COORDINATE_MEMBER_UNAVAILABLE"])(
+  "never reclassifies a lost first append response as correctable after remount and a later %s refusal",
+  async (code) => {
+    const calls: any[] = [];
+    let admissions = 0;
+    let lost = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (String(input) === "/api/catalog")
+          return new Response(JSON.stringify(correctionCatalog));
+        if (String(input) === "/api/operation-admission")
+          return operationAdmissionResponse(String(++admissions));
+        calls.push(body);
+        if (body.program.function === "facts.source.staging.read")
+          return nativeRefusal(code);
+        if (body.program.function === "facts.source.csv.append") {
+          if (!lost) {
+            lost = true;
+            throw new TypeError("Initial outcome unknown");
+          }
+          return nativeRefusal(code);
         }
-        return nativeRefusal();
-      }
-      return new Response(
-        JSON.stringify({
-          result: stagingReply(body.program.function, body.program.arguments),
-        }),
-      );
-    }),
-  );
-  const first = render(<DataLoad app={app} catalog={correctionCatalog} />);
-  await prepareStageFixture(invalidRemainder);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
-  await screen.findByText("Initial outcome unknown");
-  first.unmount();
-  render(<DataLoad app={app} catalog={correctionCatalog} />);
-  fireEvent.click(
-    await screen.findByRole("button", {
-      name: "Check original staging status",
-    }),
-  );
-  await screen.findByText("SOURCE_AMOUNT_INVALID");
-  expect(calls[2]).toEqual(stagingStatusRequest(calls[1]));
-  expect(admissions).toBe(2);
-  expect(
-    screen.queryByLabelText("Rejected and remaining CSV"),
-  ).not.toBeInTheDocument();
-  expect(
-    screen.queryByRole("button", { name: "Leave staged input unpublished" }),
-  ).not.toBeInTheDocument();
-  expect(unsavedWorkSnapshot()).toHaveLength(1);
-});
+        return new Response(
+          JSON.stringify({
+            result: stagingReply(body.program.function, body.program.arguments),
+          }),
+        );
+      }),
+    );
+    const first = render(<DataLoad app={app} catalog={correctionCatalog} />);
+    await prepareStageFixture(invalidRemainder);
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    await screen.findByText("Initial outcome unknown");
+    first.unmount();
+    render(<DataLoad app={app} catalog={correctionCatalog} />);
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Check original staging status",
+      }),
+    );
+    await screen.findByText(code);
+    expect(calls[2]).toEqual(stagingStatusRequest(calls[1]));
+    expect(admissions).toBe(2);
+    expect(
+      screen.queryByLabelText("Rejected and remaining CSV"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Leave staged input unpublished" }),
+    ).not.toBeInTheDocument();
+    expect(unsavedWorkSnapshot()).toHaveLength(1);
+  },
+);
 
 it.each([
   {
@@ -3077,9 +3476,7 @@ it.each([
     installOperationAdmissionFixture("e");
     render(<DataLoad app={app} catalog={current} />);
     await prepareStageFixture(invalidRemainder);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await screen.findByText(code);
     expect(
       screen.queryByLabelText("Rejected and remaining CSV"),
@@ -3120,9 +3517,7 @@ it.each(["security", "declaration", "loading"])(
     installOperationAdmissionFixture("e");
     const view = render(<DataLoad app={app} catalog={correctionCatalog} />);
     await prepareStageFixture(invalidRemainder);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Stage and validate CSV" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
     await waitFor(() => expect(finish).toBeTypeOf("function"));
     view.rerender(
       <DataLoad
@@ -3219,11 +3614,11 @@ it("reviews a rejected first header as a new intent on the original empty batch"
   await prepareStageFixture(
     "axis.,literalType,value,sourceRef\nRevenue,AmountLiteral,1,r",
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+  const correction = await sourceCsvEditor("Rejected and remaining CSV");
+  expect(correction).toHaveAccessibleDescription(
+    /Use distinct CSV column names/,
   );
-  const correction = await screen.findByLabelText("Rejected and remaining CSV");
-  expect(screen.getByText(/No rows are acknowledged/)).toBeInTheDocument();
   fireEvent.change(correction, {
     target: {
       value:
@@ -3236,7 +3631,8 @@ it("reviews a rejected first header as a new intent on the original empty batch"
   await screen.findByRole("button", { name: "Continue original staging" });
   expect(calls).toHaveLength(2);
   expect(calls[0].program.function).toBe("facts.source.begin");
-  expect(screen.getByText(`Original batch: ${BATCH}`)).toBeInTheDocument();
+  fireEvent.click(screen.getByText("Technical details", { exact: true }));
+  expect(screen.getByText(BATCH, { exact: true })).toBeVisible();
   fireEvent.click(
     screen.getByRole("button", { name: "Continue original staging" }),
   );
@@ -3670,15 +4066,10 @@ it("requires a new source preview after explicitly leaving staged input unpublis
   installOperationAdmissionFixture("b");
   render(<DataLoad app={app} catalog={catalog} />);
   await stageFixture();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  );
   await screen.findByText("1.00000000");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
+
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
+    screen.getByRole("button", { name: "Import changes" }),
   ).not.toHaveAttribute("aria-disabled");
   fireEvent.click(
     screen.getByRole("button", { name: "Leave staged input unpublished" }),
@@ -3686,13 +4077,15 @@ it("requires a new source preview after explicitly leaving staged input unpublis
   expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
   expect(screen.getByLabelText("UTF-8 CSV text")).toBeEnabled();
   expect(
-    screen.queryByRole("button", { name: "Start durable publication" }),
+    screen.queryByRole("button", { name: "Import changes" }),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByLabelText("I reviewed the exact set and clear counts"),
   ).not.toBeInTheDocument();
   expect(
-    calls.filter((x) => x.program.function === "facts.transfer.import.request"),
+    calls.filter(
+      (x) => x.program?.function === "facts.transfer.import.request",
+    ),
   ).toHaveLength(0);
 
   fireEvent.change(screen.getByLabelText("UTF-8 CSV text"), {
@@ -3701,15 +4094,8 @@ it("requires a new source preview after explicitly leaving staged input unpublis
   fireEvent.click(screen.getByRole("button", { name: "Prepare pasted CSV" }));
   await screen.findByText(/Prepared \d+ bytes/);
   expect(screen.getByLabelText("Whole application scope")).toBeChecked();
-  expect(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  ).not.toBeChecked();
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact input and target scope"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Stage and validate CSV" }),
-  );
+
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
   await waitFor(() => expect(source).toBe(2));
   await waitFor(() =>
     expect(
@@ -3717,41 +4103,34 @@ it("requires a new source preview after explicitly leaving staged input unpublis
     ).not.toHaveAttribute("aria-disabled"),
   );
   expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
+
   expect(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  ).not.toBeChecked();
+    screen.getByRole("button", { name: "Import changes" }),
+  ).not.toHaveAttribute("aria-disabled", "true");
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
-  ).toHaveAttribute("aria-disabled", "true");
+    calls.filter((x) => x.program?.function === "facts.source.preview"),
+  ).toHaveLength(2);
   expect(
-    calls.filter((x) => x.program.function === "facts.source.preview"),
-  ).toHaveLength(1);
-  expect(
-    calls.filter((x) => x.program.function === "facts.transfer.import.request"),
+    calls.filter(
+      (x) => x.program?.function === "facts.transfer.import.request",
+    ),
   ).toHaveLength(0);
 
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  );
   await screen.findByText("2.00000000");
   expect(
-    screen.getByRole("button", { name: "Start durable publication" }),
-  ).toHaveAttribute("aria-disabled", "true");
-  fireEvent.click(
-    screen.getByLabelText("I reviewed the exact set and clear counts"),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Start durable publication" }),
-  );
+    screen.getByRole("button", { name: "Import changes" }),
+  ).not.toHaveAttribute("aria-disabled", "true");
+
+  fireEvent.click(screen.getByRole("button", { name: "Import changes" }));
   await waitFor(() =>
     expect(
       calls.filter(
-        (x) => x.program.function === "facts.transfer.import.request",
+        (x) => x.program?.function === "facts.transfer.import.request",
       ),
     ).toHaveLength(1),
   );
   const sent = calls.find(
-    (x) => x.program.function === "facts.transfer.import.request",
+    (x) => x.program?.function === "facts.transfer.import.request",
   );
   expect(sent.program.arguments).toMatchObject({
     batchId: RECONCILED_BATCH,
@@ -3759,11 +4138,548 @@ it("requires a new source preview after explicitly leaving staged input unpublis
   });
   expect(
     calls
-      .filter((x) => x.program.function === "facts.source.preview")
+      .filter((x) => x.program?.function === "facts.source.preview")
       .map((x) => x.program.arguments.batchId),
   ).toEqual([BATCH, RECONCILED_BATCH]);
   expect(
     calls.filter((x) => x.program.function === "facts.source.begin"),
   ).toHaveLength(2);
   expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
+});
+
+it("exposes source editing at clean review without opening validation diagnostics", async () => {
+  const calls = installImportJourney(async () => ({
+    ...previewResult(),
+    diagnostics: { artifactId: "d".repeat(32), errorCount: 0, warningCount: 0 },
+  }));
+  render(<DataLoad app={app} catalog={catalog} />);
+  await stageFixture();
+  // The preview button exists before the automatic preview has completed.
+  await screen.findByText("1.00000000");
+  const edit = screen.getByRole("button", { name: "Edit source" });
+  expect(edit).toBeEnabled();
+  expect(edit.closest(".data-section-heading")).toHaveTextContent(
+    "Review changes",
+  );
+  const before = calls.length;
+  fireEvent.click(edit);
+  const input = await sourceCsvEditor();
+  expect(input).toHaveValue(sourceText);
+  await waitFor(() => expect(input).toHaveFocus());
+  expect(calls).toHaveLength(before);
+  expect(
+    calls.some(
+      (x) => x.program?.function === "facts.transfer.import.diagnostics.read",
+    ),
+  ).toBe(false);
+});
+
+it("uses source-edit eligibility independently of diagnostics access and withdraws it when staging access is removed", async () => {
+  const calls = installImportJourney(async () => ({
+    ...previewResult(),
+    diagnostics: { artifactId: "d".repeat(32), errorCount: 0, warningCount: 0 },
+  }));
+  const functions = { ...catalog.functions };
+  delete functions["facts.transfer.import.diagnostics.read"];
+  const view = render(
+    <DataLoad app={app} catalog={{ ...catalog, functions }} />,
+  );
+  await stageFixture();
+  // The preview button exists before the automatic preview has completed.
+  await screen.findByText("1.00000000");
+  expect(
+    screen.queryByRole("button", { name: "Read validation diagnostics" }),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Edit source" })).toBeEnabled();
+  const before = calls.length;
+  delete functions["facts.source.begin"];
+  view.rerender(
+    <DataLoad
+      app={app}
+      catalog={{ ...catalog, functions: { ...functions } }}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: "Edit source" })).toBeNull();
+  expect(calls).toHaveLength(before);
+});
+
+it.each(["pasted", "file"])(
+  "edits %s source without effects, retains incomplete edits, and starts a fresh validation intent",
+  async (kind) => {
+    const calls = installImportJourney(async () => ({
+      ...previewResult(),
+      diagnostics: {
+        artifactId: "d".repeat(32),
+        errorCount: 0,
+        warningCount: 0,
+      },
+    }));
+    let view = render(<DataLoad app={app} catalog={catalog} />);
+    if (kind === "pasted") await prepareStageFixture();
+    else {
+      fireEvent.change(
+        screen.getByLabelText("Choose CSV or Open EPM export bundle"),
+        {
+          target: {
+            files: [
+              new File([sourceText], "original.csv", { type: "text/csv" }),
+            ],
+          },
+        },
+      );
+      await screen.findByText(/Prepared \d+ bytes/);
+      fireEvent.click(screen.getByLabelText("Whole application scope"));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit source" }));
+    let input = await sourceCsvEditor();
+    await waitFor(() => expect(input).toHaveFocus());
+    expect(input).toHaveValue(sourceText);
+    const before = calls.length;
+    const incomplete = sourceText + '\nExpense,TextLiteral,"unfinished';
+    fireEvent.change(input, { target: { value: incomplete } });
+    expect(screen.queryByRole("button", { name: "Import changes" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Preview exact changes" }),
+    ).toBeNull();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Prepare edited source" }),
+    );
+    await screen.findByText(/unterminated/i);
+    expect(input).toHaveValue(incomplete);
+    view.unmount();
+    view = render(<DataLoad app={app} catalog={catalog} />);
+    input = await sourceCsvEditor();
+    expect(input).toHaveValue(incomplete);
+    expect(calls).toHaveLength(before);
+    fireEvent.change(input, {
+      target: { value: sourceText.replace(",1,test", ",2,changed") },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Prepare edited source" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Source CSV")).toBeNull(),
+    );
+    expect(calls).toHaveLength(before);
+    expect(screen.getByLabelText("Whole application scope")).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+    await waitFor(() =>
+      expect(
+        calls.filter((x) => x.program?.function === "facts.source.begin"),
+      ).toHaveLength(2),
+    );
+    await screen.findByRole("button", { name: "Import changes" });
+    const begins = calls.filter(
+      (x) => x.program?.function === "facts.source.begin",
+    );
+    expect(begins[1].idempotencyKey).not.toBe(begins[0].idempotencyKey);
+    const appended = calls.filter(
+      (x) => x.program?.function === "facts.source.csv.append",
+    );
+    expect(appended.at(-1).program.arguments.csvText).toBe(
+      sourceText.replace(",1,test", ",2,changed"),
+    );
+    expect(
+      calls.filter(
+        (x) => x.program?.function === "facts.transfer.import.request",
+      ),
+    ).toHaveLength(0);
+  },
+);
+
+it("keeps the original sealed source on cancel and obtains a fresh preview without restaging", async () => {
+  const calls = installImportJourney(async () => ({
+    ...previewResult(),
+    diagnostics: { artifactId: "d".repeat(32), errorCount: 0, warningCount: 0 },
+  }));
+  render(<DataLoad app={app} catalog={catalog} />);
+  await stageFixture();
+  fireEvent.click(await screen.findByRole("button", { name: "Edit source" }));
+  const input = await sourceCsvEditor();
+  fireEvent.change(input, { target: { value: "unfinished" } });
+  const before = calls.length;
+  fireEvent.click(screen.getByRole("button", { name: "Keep original source" }));
+  await screen.findByRole("button", { name: "Import changes" });
+  expect(calls.slice(before).map((x) => x.program?.function)).toEqual([
+    "facts.source.preview",
+  ]);
+  expect(
+    calls.filter((x) => x.program?.function === "facts.source.begin"),
+  ).toHaveLength(1);
+  fireEvent.click(await screen.findByRole("button", { name: "Edit source" }));
+  expect(await sourceCsvEditor()).toHaveValue(sourceText);
+});
+
+it("rejects a late source editor after an authority change and keeps an exit for existing edits", async () => {
+  const preparation = await import("./import-preparation");
+  let finish!: (
+    value: Awaited<ReturnType<typeof preparation.prepareImportSourceEditor>>,
+  ) => void;
+  let signal!: AbortSignal;
+  const original = preparation.prepareImportSourceEditor;
+  vi.spyOn(preparation, "prepareImportSourceEditor").mockImplementationOnce(
+    (source, nextSignal) => {
+      signal = nextSignal;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    },
+  );
+  const calls = installImportJourney(async () => ({
+    ...previewResult(),
+    diagnostics: { artifactId: "d".repeat(32), errorCount: 0, warningCount: 0 },
+  }));
+  const view = render(<DataLoad app={app} catalog={catalog} />);
+  await stageFixture();
+  fireEvent.click(await screen.findByRole("button", { name: "Edit source" }));
+  expect(screen.getByRole("button", { name: "Edit source" })).toBeDisabled();
+  const changed = {
+    ...catalog,
+    revisions: { ...catalog.revisions, security: 2 },
+  };
+  const before = calls.length;
+  view.rerender(<DataLoad app={app} catalog={changed} />);
+  expect(signal.aborted).toBe(true);
+  await act(async () =>
+    finish(await original(sourceText, new AbortController().signal)),
+  );
+  expect(screen.queryByLabelText("Source CSV")).toBeNull();
+  expect(calls).toHaveLength(before);
+  view.rerender(<DataLoad app={app} catalog={catalog} />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Preview exact changes" }),
+  );
+  const editSource = await screen.findByRole("button", { name: "Edit source" });
+  await waitFor(() => expect(editSource).toBeEnabled());
+  fireEvent.click(editSource);
+  const input = await sourceCsvEditor();
+  fireEvent.change(input, { target: { value: "unfinished" } });
+  view.rerender(<DataLoad app={app} catalog={changed} />);
+  expect(await screen.findByLabelText("Source CSV")).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Keep original source" }));
+  fireEvent.click(screen.getByText("Prepared input and recovery"));
+  expect(
+    screen.getByRole("button", { name: "Leave staged input unpublished" }),
+  ).toBeEnabled();
+  expect(
+    calls.filter((x) => x.program?.function === "facts.source.begin"),
+  ).toHaveLength(1);
+});
+
+it("keeps exact native export bytes in immutable source and chunk storage, including correction and provenance", async () => {
+  const { Blob: NativeBlob, File: NativeFile } = await vi.importActual<{
+    Blob: typeof Blob;
+    File: typeof File;
+  }>("node:buffer");
+  const { executeImportSourceWork } = await import("./import-source-work");
+  vi.stubGlobal("Blob", NativeBlob);
+  try {
+    const raw = JSON.stringify(nativeCodePointExportBundle);
+    const expected = await exportBundleToCsv(raw);
+    const prepared = await executeImportSourceWork({
+      kind: "file",
+      file: new NativeFile([raw], "native.json", {
+        type: "application/json",
+      }) as unknown as File,
+    });
+    expect(prepared.kind).toBe("file");
+    if (prepared.kind !== "file") throw new Error("wrong operation");
+    expect(prepared.value.text).toBeInstanceOf(Blob);
+    const source = prepared.value.text as Blob;
+    expect(await source.text()).toBe(expected.csv);
+    expect(source.size).toBe(prepared.value.bytes);
+    expect(prepared.value.sourceBundle?.manifestDigest).toBe(
+      nativeCodePointExportBundle.manifest.manifestDigest,
+    );
+    const plan = await executeImportSourceWork({
+      kind: "plan",
+      source,
+      acknowledgedChunkRows: [],
+      encoding: "json",
+    });
+    if (plan.kind !== "plan") throw new Error("wrong operation");
+    expect(
+      await Promise.all(
+        plan.value.chunks.map((chunk) => (chunk as Blob).text()),
+      ),
+    ).toEqual(csvChunks(expected.csv));
+    expect(plan.value.rowCounts).toEqual([8]);
+    const layout = await executeImportSourceWork({
+      kind: "layout",
+      source: expected.csv,
+    });
+    if (layout.kind !== "layout") throw new Error("wrong operation");
+    expect(layout.value.layout).toEqual(plan.value.correctionLayout);
+    expect(await layout.value.source.text()).toBe(expected.csv);
+    expect(layout.value.source.size).toBe(prepared.value.bytes);
+    const corrected = expected.csv.replace(
+      "99999999999999999999.99999999",
+      "17.12500001",
+    );
+    const repair = await executeImportSourceWork({
+      kind: "correct",
+      source,
+      nextChunk: 0,
+      correction: {
+        ...newCsvCorrection(plan.value.correctionLayout!, 0),
+        replacement: corrected,
+      },
+      maxBytes: 128 * 1024 * 1024,
+      acknowledgedChunkRows: [],
+      encoding: "json",
+    });
+    if (repair.kind !== "correct") throw new Error("wrong operation");
+    expect(await (repair.value.text as Blob).text()).toBe(corrected);
+    expect(repair.value.digest).toBe(await sha256(corrected));
+    expect(repair.value.bytes).toBe(new TextEncoder().encode(corrected).length);
+    expect(repair.value.acknowledgedChunkRows).toEqual([]);
+    const corrupt = structuredClone(nativeCodePointExportBundle);
+    corrupt.chunks[0].chunk.rows[0].value = {
+      type: "AmountLiteral",
+      decimal: "19.00000000",
+    };
+    await expect(
+      executeImportSourceWork({
+        kind: "file",
+        file: new NativeFile(
+          [JSON.stringify(corrupt)],
+          "corrupt.json",
+        ) as unknown as File,
+      }),
+    ).rejects.toThrow(/digest/i);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("preserves acknowledged chunk bytes when repairing an immutable source", async () => {
+  const { Blob: NativeBlob } = await vi.importActual<{
+    Blob: typeof Blob;
+    File: typeof File;
+  }>("node:buffer");
+  const { executeImportSourceWork } = await import("./import-source-work");
+  vi.stubGlobal("Blob", NativeBlob);
+  try {
+    const header = "axis.Account,literalType,value,sourceRef";
+    const rows = Array.from(
+      { length: 502 },
+      (_, i) => `A${i},AmountLiteral,17.12500001,row${i}`,
+    );
+    const original = [header, ...rows].join("\n");
+    const repair = await executeImportSourceWork({
+      kind: "correct",
+      source: new Blob([original]),
+      nextChunk: 1,
+      correction: {
+        ...newCsvCorrection(
+          (await prepareCsvSource(original, [], "json", () => true, true))
+            .correctionLayout!,
+          1,
+        ),
+        replacement: `${header}\nA500,AmountLiteral,-0.00000001,corrected`,
+      },
+      maxBytes: 8_000_000,
+      acknowledgedChunkRows: [500],
+      encoding: "json",
+    });
+    if (repair.kind !== "correct") throw new Error("wrong operation");
+    expect(repair.value.acknowledgedChunkRows).toEqual([500]);
+    expect(
+      stagingCsvChunks(await (repair.value.text as Blob).text(), [500])[0],
+    ).toBe(csvChunks(original)[0]);
+    expect(
+      stagingCsvChunks(await (repair.value.text as Blob).text(), [500])[1],
+    ).toBe(`${header}\nA500,AmountLiteral,-0.00000001,corrected`);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("refuses a verified bundle with unpaired Unicode instead of changing its text during file conversion", async () => {
+  const { File: NativeFile } = await vi.importActual<{ File: typeof File }>(
+    "node:buffer",
+  );
+  const { executeImportSourceWork } = await import("./import-source-work");
+  for (const text of ["before\ud800after", "before\udc00after"]) {
+    const raw = await oneRowExportBundle(text);
+    // Existing checksum checks pass. The conversion itself must reject the
+    // invalid Unicode scalar, never normalize it to a different fact value.
+    expect((await exportBundleToCsv(raw)).csv).toContain(text);
+    await expect(
+      executeImportSourceWork({
+        kind: "file",
+        file: new NativeFile([raw], "unicode.json"),
+      }),
+    ).rejects.toThrow("invalid Unicode text");
+  }
+});
+
+it("follows a long pending import and resumes its exact result after a hidden wait", async () => {
+  const calls = installImportJourney();
+  const fixture = fetch;
+  let completed = false;
+  let acknowledge!: () => void;
+  const submitted = new Promise<void>((resolve) => {
+    acknowledge = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      const fn = body.program?.function;
+      if (
+        String(input) === "/api/source-load" &&
+        (fn === "facts.transfer.import.request" ||
+          fn === "facts.transfer.import.read")
+      ) {
+        calls.push(body);
+        if (fn === "facts.transfer.import.request") acknowledge();
+        if (fn === "facts.transfer.import.read")
+          expect(body.program.arguments).toEqual({ requestId: IMPORT_REQUEST });
+        return Response.json({
+          result: completedExecution(
+            completed
+              ? { duplicate: undefined }
+              : {
+                  status: "Accepted",
+                  claimGeneration: 0,
+                  result: null,
+                  duplicate: undefined,
+                },
+          ),
+        });
+      }
+      return fixture(input, init);
+    },
+  );
+  render(<DataLoad app={app} catalog={catalog} />);
+  await stageFixture();
+  const publish = screen.getByRole("button", { name: "Import changes" });
+  await waitFor(() => expect(publish).not.toHaveAttribute("aria-disabled"));
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  await act(async () => {
+    fireEvent.click(publish);
+    await submitted;
+  });
+  const check = screen.getByRole("button", { name: "Check status" });
+  check.focus();
+  // Render each reply before the next read so recovery revisions match the browser.
+  for (let elapsed = 0; elapsed < 150_000; elapsed += 2000)
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+  const reads = () =>
+    calls.filter(
+      (body) => body.program?.function === "facts.transfer.import.read",
+    );
+  expect(reads()).toHaveLength(75);
+  expect(screen.queryByText(/Automatic checks paused/)).toBeNull();
+  expect(screen.getByLabelText("UTF-8 CSV text")).toBeDisabled();
+  expect(screen.getByLabelText("Whole application scope")).toBeDisabled();
+  expect(unsavedWorkSnapshot().map((item) => item.label)).toContain(
+    "Unpublished data load",
+  );
+  expect(check).toHaveFocus();
+  visibility.mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  completed = true;
+  await act(() => vi.advanceTimersByTimeAsync(150_000));
+  expect(reads()).toHaveLength(75);
+  expect(screen.queryByText("Import completed", { exact: true })).toBeNull();
+  visibility.mockReturnValue(false);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(screen.getByText("Import completed", { exact: true })).toBeVisible();
+  expect(
+    screen.getByRole("listitem", { name: "Import result: complete" }),
+  ).toHaveClass("complete");
+  expect(unsavedWorkSnapshot().map((item) => item.label)).not.toContain(
+    "Unpublished data load",
+  );
+  expect(check).toHaveFocus();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(reads()).toHaveLength(76);
+  expect(
+    calls.filter(
+      (body) => body.program?.function === "facts.transfer.import.request",
+    ),
+  ).toHaveLength(1);
+});
+
+it("opens a server-attributed field on a later correction page after the accepted prefix", async () => {
+  const calls: any[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(input) === "/api/catalog")
+        return new Response(JSON.stringify(correctionCatalog));
+      if (String(input) === "/api/operation-admission")
+        return operationAdmissionResponse(String(calls.length));
+      calls.push(body);
+      const fn = body.program.function,
+        args = body.program.arguments;
+      if (fn === "facts.source.csv.append" && args.chunkIndex === 1)
+        return new Response(
+          JSON.stringify({
+            error: "SOURCE_AMOUNT_INVALID",
+            details: {
+              format: "openepm-source-csv-diagnostics-v1",
+              function: fn,
+              code: "SOURCE_AMOUNT_INVALID",
+              chunkIndex: 1,
+              rowIndex: 65,
+              field: "value",
+            },
+          }),
+          { status: 400 },
+        );
+      const result = stagingReply(fn, args, body.idempotencyKey);
+      return new Response(
+        JSON.stringify({
+          result:
+            fn === "facts.source.csv.append"
+              ? { ...result, rowCount: 500 }
+              : result,
+        }),
+      );
+    }),
+  );
+  const text = [
+    "axis.Account,literalType,value,sourceRef",
+    ...Array.from(
+      { length: 650 },
+      (_, i) =>
+        `Account-${i},AmountLiteral,${i === 564 ? "wrong" : i},source-${i}`,
+    ),
+  ].join("\n");
+  render(<DataLoad app={app} catalog={correctionCatalog} />);
+  await prepareStageFixture(text);
+  fireEvent.click(screen.getByRole("button", { name: "Validate input" }));
+  const field = await screen.findByLabelText("Value", { exact: true });
+  await waitFor(() => expect(field).toHaveFocus());
+  expect(field).toHaveValue("wrong");
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(field).toHaveAccessibleDescription(/Original source row 565/);
+  expect(field).toHaveAccessibleDescription(
+    /Enter a number with at most 20 digits/,
+  );
+  const technical = screen
+    .getByText("Technical details", { exact: true })
+    .closest("details")!;
+  expect(technical).not.toHaveAttribute("open");
+  expect(
+    screen.getByText("SOURCE_AMOUNT_INVALID", { exact: true }),
+  ).not.toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: "Correct source data" }),
+  ).toBeVisible();
+  expect(screen.getByText(/500 earlier rows are retained/)).toBeVisible();
+  expect(calls).toHaveLength(3);
+  fireEvent.change(field, { target: { value: "17.12500001" } });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Review corrected remainder" }),
+  );
+  await screen.findByRole("button", { name: "Continue original staging" });
+  expect(calls).toHaveLength(3);
 });

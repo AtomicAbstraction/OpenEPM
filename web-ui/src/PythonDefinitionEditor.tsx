@@ -4,6 +4,7 @@ import { collectAllContinuations } from "./continuation";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import { usePreservedDraft } from "./unsaved-work";
 import { PythonProgramTest } from "./PythonProgramTest";
+import { PythonEnvironmentSetup } from "./PythonEnvironmentSetup";
 import { PythonSourceValidation } from "./PythonSourceValidation";
 import type { SealedPythonTest } from "./PythonProgramTest";
 import { PythonRuleEditor } from "./PythonRuleEditor";
@@ -11,24 +12,32 @@ import type {
   PythonCompletionDescriptor,
   PythonDiagnostics,
 } from "./PythonRuleEditor";
+import { EditorActions, revealEditorFocus } from "./EditorActions";
 import {
   authoringCompletions,
   authoringContextKey,
   pythonDiagnostics,
+  pythonBuildStatusLabel,
 } from "./python-authoring";
 import type { PythonBuildStatus } from "./python-authoring";
 import {
   pythonEnvironmentSelection,
   pythonProgramActionBody,
   pythonProgramSaveBody,
-  newAssignedRuleOutput,
+  newDefinitionOutput,
   pythonSaveEnvironment,
   pythonSourceSaveError,
   STALE_PYTHON_SOURCE_DRAFT,
+  PYTHON_ENVIRONMENT_SETUP_REQUIRED,
 } from "./python-source-contract";
 import { usePythonBuildObserver } from "./usePythonBuildObserver";
+import { usePythonEnvironmentGuidance } from "./usePythonEnvironmentGuidance";
 import type { PythonBuildObservation } from "./usePythonBuildObserver";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
+import {
+  isRuleSourceSummary,
+  type RuleSourceReference,
+} from "./rule-source-directory";
 import {
   DEFINITION_VALIDATION_EXPLANATION,
   definitionAvailabilityLabel,
@@ -53,6 +62,7 @@ type Source = Partial<DefinitionLifecycle> & {
   entryPoint: string;
   environmentId: string;
   environmentStateToken: string;
+  environmentAuthoring?: unknown;
   parameterSchema: Record<string, unknown>;
   declaredOutput?: Record<string, unknown> | null;
   validation?: PythonBuildStatus | null;
@@ -91,21 +101,29 @@ export function PythonDefinitionEditor({
   catalog,
   kind,
   binding,
+  sourceReference,
   definitionId,
   template = "",
   onRefreshCatalog,
   onChanged,
+  onSourceSaved,
   onSourceCurrentness,
+  sourceHeading: SourceHeading = "h4",
 }: {
   app: ApplicationSummary;
   catalog: ApplicationCatalog;
   kind: PythonDefinitionKind;
   binding?: PythonSourceBinding | null;
+  sourceReference?: RuleSourceReference | null;
   definitionId?: string;
   template?: string;
   onRefreshCatalog?: () => Promise<ApplicationCatalog>;
   onChanged?: (definition?: PythonBuildStatus["definition"]) => void;
+  onSourceSaved?: (
+    source: RuleSourceReference & { definitionId: string },
+  ) => void;
   onSourceCurrentness?: (state: "checking" | "current" | "unavailable") => void;
+  sourceHeading?: "h3" | "h4";
 }) {
   const [sealedTest, setSealedTest] = useState<SealedPythonTest | null>(null);
   const [parameters, setParameters] = useState("{}");
@@ -113,11 +131,18 @@ export function PythonDefinitionEditor({
   const [sourceContextKey, setSourceContextKey] = useState("");
   const [programId, setProgramId] = useState("");
   const [value, setValue] = useState(template);
-  const [editing, setEditing] = useState(!binding);
+  const [editing, setEditing] = useState(!binding && !sourceReference);
+  const sourceHeading = useRef<HTMLHeadingElement>(null);
+  const focusSourceAfterEdit = useRef(false);
   const [dirty, setDirty] = useState(false);
   const [draftStateToken, setDraftStateToken] = useState<string | null>(null);
   const [environment, setEnvironment] = useState("");
   const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [environmentRead, setEnvironmentRead] = useState<{
+    contextKey: string;
+    status: "loading" | "ready" | "failed";
+  } | null>(null);
+  const [environmentReload, setEnvironmentReload] = useState(0);
   const [entry, setEntry] = useState("build");
   const [schema, setSchema] = useState('{"type":"object"}');
   const [validation, setValidation] = useState<PythonBuildObservation | null>(
@@ -139,6 +164,10 @@ export function PythonDefinitionEditor({
   const generation = useRef(0);
   const mutationKey = useStableMutationIntentKey("python-definition");
   const contextKey = authoringContextKey(app, catalog);
+  const environmentStatus =
+    environmentRead?.contextKey === contextKey
+      ? environmentRead.status
+      : "loading";
   const groupDesign =
     catalog.applicationAccess.authorizationModel === "group_assignments";
   const observer = usePythonBuildObserver(
@@ -166,6 +195,27 @@ export function PythonDefinitionEditor({
     environment,
     canChooseEnvironment ? environments : null,
     source,
+  );
+  const authoringGuidanceActive = editing && canWrite;
+  const metadataGuidanceEnabled =
+    authoringGuidanceActive &&
+    Boolean(catalog.functions["metadata.authoring.context"]);
+  const guidanceBinding =
+    authoringGuidanceActive &&
+    (environmentStatus === "ready" || !canChooseEnvironment)
+      ? approvedEnvironment
+      : undefined;
+  const environmentCompletions = usePythonEnvironmentGuidance(
+    app,
+    contextKey,
+    guidanceBinding,
+    Boolean(catalog.functions["python.environment.authoring.read"]),
+    sourceContextKey === contextKey &&
+      source &&
+      source.environmentId === guidanceBinding?.environmentId &&
+      source.environmentStateToken === guidanceBinding.environmentStateToken
+      ? source.environmentAuthoring
+      : undefined,
   );
   const draftMatchesSource = draftStateToken
     ? sourceContextKey === contextKey && draftStateToken === source?.stateToken
@@ -211,12 +261,18 @@ export function PythonDefinitionEditor({
     binding?.programId ?? null,
     binding?.programSourceToken ?? null,
     binding?.sourceDigest ?? null,
+    sourceReference?.programId ?? null,
+    sourceReference?.sourceToken ?? null,
+    sourceReference?.sourceDigest ?? null,
   ]);
   const restoredTarget = useRef<string | null>(null);
   const openedTarget = useRef<string | null>(null);
-  const acceptedSource = useRef<(SourceReference & { target: string }) | null>(
-    null,
-  );
+  const acceptedSource = useRef<
+    (SourceReference & { target: string; programId: string }) | null
+  >(null);
+  const savedNotification = useRef<
+    (RuleSourceReference & { definitionId: string; target: string }) | null
+  >(null);
   usePreservedDraft(
     app.workspaceId,
     app.applicationId,
@@ -239,6 +295,20 @@ export function PythonDefinitionEditor({
       setSealedTest(null);
     },
   );
+  // The parent's saved-source view may remount this editor. Notify only after
+  // the clean render has retired this editor's exact preserved draft; an
+  // immediate callback would leave a ghost "unsaved source" on navigation.
+  useEffect(() => {
+    const saved = savedNotification.current;
+    if (!saved) return;
+    if (saved.target !== draftTarget) {
+      savedNotification.current = null;
+      return;
+    }
+    if (dirty || source?.sourceToken !== saved.sourceToken) return;
+    savedNotification.current = null;
+    onSourceSaved?.(saved);
+  }, [dirty, source?.sourceToken, draftTarget, onSourceSaved]);
 
   function load(next: Source, key: string) {
     restoredTarget.current = null;
@@ -286,7 +356,12 @@ export function PythonDefinitionEditor({
       !/^[a-f0-9]{64}$/.test(response.result.sourceToken) ||
       typeof response.result.sourceText !== "string" ||
       !/^[a-f0-9]{64}$/.test(response.result.sourceDigest) ||
-      !isDefinitionLifecycle(response.result)
+      !(groupDesign
+        ? kind === "ApplicationRule" &&
+          isRuleSourceSummary(response.result) &&
+          (!definitionId ||
+            response.result.declaredOutput.definitionId === definitionId)
+        : isDefinitionLifecycle(response.result))
     )
       throw new Error("The bound Python source is unavailable.");
     return response.result;
@@ -302,14 +377,22 @@ export function PythonDefinitionEditor({
     openedTarget.current = draftTarget;
     if (acceptedSource.current?.target !== draftTarget)
       acceptedSource.current = null;
-    setBusy(Boolean(binding));
+    // A newly saved source can precede its parent's definition readback. Keep
+    // only its identity/pins across this owner's context refresh, then reread
+    // it under current authority just as we do an existing bound source.
+    const savedSource = acceptedSource.current;
+    const sourceProgramId =
+      binding?.programId ??
+      sourceReference?.programId ??
+      savedSource?.programId;
+    setBusy(Boolean(sourceProgramId));
     setError("");
     setSource(null);
     setSourceContextKey("");
     setSealedTest(null);
     setValidation(null);
     setDiagnostics(null);
-    onSourceCurrentness?.(binding ? "checking" : "unavailable");
+    onSourceCurrentness?.(sourceProgramId ? "checking" : "unavailable");
     if (!preserveDraft) {
       setProgramId("");
       setValue(template);
@@ -317,15 +400,16 @@ export function PythonDefinitionEditor({
       setDraftStateToken(null);
       setEntry("build");
       setSchema('{"type":"object"}');
-      setEditing(!binding);
+      setEditing(!sourceProgramId);
       setDirty(false);
     }
-    if (binding) {
-      const expectedSource = acceptedSource.current ?? {
-        sourceToken: binding.programSourceToken,
-        sourceDigest: binding.sourceDigest,
-      };
-      void readSource(binding.programId, controller.signal)
+    if (sourceProgramId && (binding || sourceReference || savedSource)) {
+      const expectedSource = savedSource ??
+        sourceReference ?? {
+          sourceToken: binding!.programSourceToken,
+          sourceDigest: binding!.sourceDigest,
+        };
+      void readSource(sourceProgramId, controller.signal)
         .then((next) => {
           if (revision !== generation.current || controller.signal.aborted)
             return;
@@ -339,9 +423,11 @@ export function PythonDefinitionEditor({
             setSource(next);
           } else load(next, contextKey);
           onSourceCurrentness?.(
-            next.sourceToken === binding.programSourceToken &&
+            binding &&
+              next.sourceToken === binding.programSourceToken &&
               next.sourceDigest === binding.sourceDigest &&
-              next.active === binding.active
+              (groupDesign ? next.status === "Active" : next.active) ===
+                binding.active
               ? "current"
               : "unavailable",
           );
@@ -367,7 +453,8 @@ export function PythonDefinitionEditor({
     };
   }, [draftTarget, contextKey, reload]);
   useEffect(() => {
-    if (!catalog.functions["metadata.authoring.context"]) return;
+    setMetadata(null);
+    if (!metadataGuidanceEnabled) return;
     const controller = new AbortController();
     void readProgram<unknown>(
       app,
@@ -386,10 +473,11 @@ export function PythonDefinitionEditor({
         if (!controller.signal.aborted) setMetadata(null);
       });
     return () => controller.abort();
-  }, [contextKey, Boolean(catalog.functions["metadata.authoring.context"])]);
+  }, [contextKey, metadataGuidanceEnabled]);
   useEffect(() => {
     setEnvironments([]);
     if (!canWrite || !editing || !canChooseEnvironment) return;
+    setEnvironmentRead({ contextKey, status: "loading" });
     const controller = new AbortController();
     void collectAllContinuations<EnvironmentPage, Environment>({
       label: "Python environments",
@@ -418,6 +506,7 @@ export function PythonDefinitionEditor({
         if (controller.signal.aborted) return;
         const active = result.rows.filter((item) => item.status === "Active");
         setEnvironments(active);
+        setEnvironmentRead({ contextKey, status: "ready" });
         setEnvironment(
           (current) =>
             current ||
@@ -430,15 +519,17 @@ export function PythonDefinitionEditor({
         );
       })
       .catch((reason) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          setEnvironmentRead({ contextKey, status: "failed" });
           setError(
             reason instanceof Error
               ? reason.message
               : "Unable to read environments.",
           );
+        }
       });
     return () => controller.abort();
-  }, [contextKey, editing, canWrite, canChooseEnvironment]);
+  }, [contextKey, editing, canWrite, canChooseEnvironment, environmentReload]);
   useEffect(() => {
     if (
       !source ||
@@ -508,10 +599,23 @@ export function PythonDefinitionEditor({
         onSourceCurrentness?.("unavailable");
       load(latest, contextKey);
       setDraftStateToken(latest.stateToken);
+      focusSourceAfterEdit.current = true;
       setEditing(true);
       setDirty(true);
       setValidation(null);
-      setDiagnostics(null);
+      const currentDiagnostics =
+        latest.validation?.purpose === "Validation" &&
+        latest.validation.current === true &&
+        latest.validation.ownedByCaller !== false
+          ? pythonDiagnostics(latest.validation.diagnostics)
+          : undefined;
+      // Keep the error available for correction without carrying validation
+      // authority into the draft. The first source edit clears it.
+      setDiagnostics(
+        currentDiagnostics?.sourceDigest === latest.sourceDigest
+          ? { contextKey, value: currentDiagnostics }
+          : null,
+      );
       setNotice(
         "Edit the current Python source, then save and validate the replacement.",
       );
@@ -539,7 +643,7 @@ export function PythonDefinitionEditor({
       !/^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(entry)
     )
       throw new Error(
-        "Enter a source ID and entry point, and select an approved environment.",
+        "Enter a source ID and entry point, and select a Python environment.",
       );
     const bytes = new TextEncoder().encode(value).length;
     if (!bytes || bytes > 1048576 || value.includes("\0"))
@@ -553,7 +657,9 @@ export function PythonDefinitionEditor({
       throw new Error("Parameter schema must be a JSON object.");
     const declaredOutput =
       source?.declaredOutput ??
-      (groupDesign ? newAssignedRuleOutput(programId) : undefined);
+      (kind === "MemberList"
+        ? undefined
+        : newDefinitionOutput(kind, definitionId || programId));
     return {
       programId,
       entryPoint: entry,
@@ -579,6 +685,9 @@ export function PythonDefinitionEditor({
           status: "Inactive";
           sourceDigest: string;
           validation: PythonBuildStatus;
+          metadataRevision?: number;
+          policyRevision?: number;
+          schemaEpoch?: number;
         };
       }>(
         "/api/python-program",
@@ -600,6 +709,7 @@ export function PythonDefinitionEditor({
       restoredTarget.current = null;
       acceptedSource.current = {
         target: draftTarget,
+        programId: sourceDraft.programId,
         sourceToken: response.result.sourceToken,
         sourceDigest: response.result.sourceDigest,
       };
@@ -618,7 +728,34 @@ export function PythonDefinitionEditor({
       setEditing(false);
       setDirty(false);
       setDraftStateToken(null);
-      setNotice(`Saved ${programId}; validating its typed definition.`);
+      setNotice("Source saved.");
+      // Saving a typed source retires its old compiled owner and advances the
+      // policy revision. Reopen that committed owner, then refresh the shared
+      // catalogue before the next validation, test or activation uses its pins.
+      const output = sourceDraft.declaredOutput;
+      const savedDefinitionId =
+        output?.kind === kind && typeof output.definitionId === "string"
+          ? output.definitionId
+          : definitionId;
+      if (savedDefinitionId) {
+        savedNotification.current = {
+          programId: sourceDraft.programId,
+          sourceToken: response.result.sourceToken,
+          sourceDigest: response.result.sourceDigest,
+          definitionId: savedDefinitionId,
+          target: draftTarget,
+        };
+        onChanged?.({ kind, definitionId: savedDefinitionId });
+      }
+      if (
+        (response.result.metadataRevision !== undefined &&
+          response.result.metadataRevision !== catalog.revisions.metadata) ||
+        (response.result.policyRevision !== undefined &&
+          response.result.policyRevision !== catalog.revisions.policy) ||
+        (response.result.schemaEpoch !== undefined &&
+          response.result.schemaEpoch !== catalog.revisions.schemaEpoch)
+      )
+        await onRefreshCatalog?.();
     } catch (reason) {
       if (revision !== generation.current) return;
       const payload =
@@ -633,13 +770,6 @@ export function PythonDefinitionEditor({
   }
   async function activate(action: "activate" | "deactivate") {
     if (!source || busy || editing || (action === "activate" && !validated))
-      return;
-    if (
-      action === "deactivate" &&
-      !window.confirm(
-        "Deactivate this Python source and its compiled definition?",
-      )
-    )
       return;
     const revision = generation.current;
     setBusy(true);
@@ -667,7 +797,14 @@ export function PythonDefinitionEditor({
       onSourceCurrentness?.("unavailable");
       // Notify the owning view of the committed change before a catalog
       // refresh invalidates this request's old authority context.
-      onChanged?.(activationDefinition ?? definition);
+      const declared = source.declaredOutput;
+      const changedDefinition =
+        action === "deactivate" &&
+        declared?.kind === kind &&
+        typeof declared.definitionId === "string"
+          ? { kind, definitionId: declared.definitionId }
+          : (activationDefinition ?? definition);
+      onChanged?.(changedDefinition);
       const refreshed = await onRefreshCatalog?.();
       if (revision !== generation.current) return;
       const next = await readSource(source.programId);
@@ -690,233 +827,362 @@ export function PythonDefinitionEditor({
       if (revision === generation.current) setBusy(false);
     }
   }
+  const showSourceContent = Boolean(
+    source ||
+      !binding ||
+      (editing && dirty && draftStateToken && sourceContextKey === contextKey),
+  );
+  useEffect(() => {
+    if (
+      focusSourceAfterEdit.current &&
+      editing &&
+      !busy &&
+      sourceHeading.current
+    ) {
+      focusSourceAfterEdit.current = false;
+      sourceHeading.current.focus({ preventScroll: true });
+      sourceHeading.current.scrollIntoView?.({ block: "start" });
+    }
+  }, [editing, busy, showSourceContent]);
   return (
     <section aria-label={`${kind} Python source`}>
-      <h4>Python source</h4>
+      <SourceHeading ref={sourceHeading} tabIndex={-1}>
+        {editing ? "Source draft" : "Python source"}
+      </SourceHeading>
       {busy && <p role="status">Working…</p>}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      {binding && !source && !busy && (
+      {(binding || sourceReference) && !source && !busy && (
         <button onClick={() => setReload((value) => value + 1)}>
           Retry bound source
         </button>
       )}
-      {(source ||
-        !binding ||
-        (editing &&
-          dirty &&
-          draftStateToken &&
-          sourceContextKey === contextKey)) && (
-        <>
-          <p>
-            {programId || "New source"}
-            {source?.status === "Active" ? " · Active" : ""}
-          </p>
-          {source && (
-            <p aria-label="Current definition availability">
-              {isDefinitionLifecycle(source)
-                ? definitionAvailabilityLabel(source)
-                : "Current definition acceptance has not been read yet."}
-            </p>
-          )}
-          {editing && canWrite && (
-            <fieldset disabled={busy}>
-              <label>
-                {groupDesign && !binding
-                  ? "Source and application rule ID"
-                  : "Source ID"}
-                <input
-                  aria-label={`${kind} source ID`}
-                  value={programId}
-                  readOnly={Boolean(binding)}
-                  onChange={(event) => {
-                    setProgramId(event.target.value);
-                    setDirty(true);
-                  }}
-                />
-              </label>
-              {groupDesign && !binding && (
-                <p>Return an ApplicationRule with this ID from your source.</p>
-              )}
-              {canChooseEnvironment ? (
-                <label>
-                  Approved environment
-                  <select
-                    aria-label={`${kind} source environment`}
-                    value={environment}
-                    onChange={(event) => {
-                      setEnvironment(event.target.value);
-                      setDirty(true);
-                    }}
-                  >
-                    <option value="">Select an environment</option>
-                    {environments.map((item) => (
-                      <option
-                        key={`${item.environment_id}:${item.state_token}`}
-                        value={pythonEnvironmentSelection(item)}
-                      >
-                        {item.environment_id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ) : (
-                source && <p>Approved environment: {source.environmentId}</p>
-              )}
-              <details>
-                <summary>Source settings</summary>
-                <label>
-                  Entry point
-                  <input
-                    value={entry}
-                    onChange={(event) => {
-                      setEntry(event.target.value);
-                      setDirty(true);
-                    }}
-                  />
-                </label>
-                <label>
-                  Parameter schema
-                  <textarea
-                    value={schema}
-                    onChange={(event) => {
-                      setSchema(event.target.value);
-                      setDirty(true);
-                    }}
-                  />
-                </label>
-              </details>
-            </fieldset>
-          )}
-          <PythonRuleEditor
-            ariaLabel={`${kind} Python source editor`}
-            value={value}
-            onChange={(next) => {
-              setValue(next);
-              setDirty(true);
-              setDiagnostics(null);
-            }}
-            readOnly={!editing || busy || !canWrite}
-            diagnostics={
-              diagnostics?.contextKey === contextKey
-                ? diagnostics.value
-                : observer.current
-                  ? pythonDiagnostics(validation?.build.diagnostics)
-                  : undefined
-            }
-            completions={
-              metadata?.contextKey === contextKey ? metadata.values : []
-            }
-          />
-          {editing && !draftMatchesSource && (
-            <p role="status">{STALE_PYTHON_SOURCE_DRAFT}</p>
-          )}
-          {editing && canWrite ? (
-            <button
-              disabled={
-                busy || !dirty || !approvedEnvironment || !draftMatchesSource
-              }
-              onClick={() => void save()}
-            >
-              Save and validate source
-            </button>
-          ) : (
-            !editing &&
-            canWrite && (
-              <button disabled={busy} onClick={() => void edit()}>
-                Edit current source
-              </button>
-            )
-          )}
-          {validation && (
-            <>
-              <p role="status">
-                Validation: {validation.build.status}
-                {!observer.current ? " · stale context" : ""}
-              </p>
-              <p className="muted-copy">{DEFINITION_VALIDATION_EXPLANATION}</p>
-            </>
-          )}
-          {definition && <p>Validated as {definition.kind}.</p>}
-          {observer.error && (
-            <p role="alert">
-              {observer.error}{" "}
-              <button onClick={observer.refresh}>
-                Refresh source validation
-              </button>
-            </p>
-          )}
-          {!groupDesign &&
-            validation?.build.status === "sealed" &&
-            !definition && (
-              <button
-                onClick={() => setDefinitionRefresh((value) => value + 1)}
-              >
-                Refresh compiled definition
-              </button>
+      {showSourceContent && (
+        <div className="definition-source-layout">
+          <div
+            className="definition-source-main editor-action-scope"
+            onFocusCapture={revealEditorFocus}
+          >
+            {source && (
+              <div className="definition-source-identity">
+                {programId !== definitionId && <code>{programId}</code>}
+                <span
+                  role="status"
+                  aria-label="Current definition availability"
+                >
+                  {editing && isDefinitionLifecycle(source)
+                    ? `Saved source: ${source.status} · `
+                    : ""}
+                  {isDefinitionLifecycle(source)
+                    ? definitionAvailabilityLabel(source)
+                    : `Saved source: ${source.status}`}
+                </span>
+              </div>
             )}
-          {source && !editing && (
-            <PythonSourceValidation
-              key={source.sourceToken}
-              app={app}
-              catalog={catalog}
-              source={source}
-              contextKey={contextKey}
-              suspended={busy || sourceContextKey !== contextKey}
-              onAccepted={(build) => {
-                setSource((current) =>
-                  current?.sourceToken === source.sourceToken
-                    ? { ...current, validation: build }
-                    : current,
-                );
-                setValidation({ build, contextKey });
+            {editing && canWrite && (
+              <fieldset disabled={busy} className="definition-source-fields">
+                <label>
+                  {!binding &&
+                  !sourceReference &&
+                  !source &&
+                  kind !== "MemberList"
+                    ? kind === "ApplicationRule"
+                      ? "Source and application rule ID"
+                      : "Source and calculated member ID"
+                    : "Source ID"}
+                  <input
+                    aria-label={`${kind} source ID`}
+                    value={programId}
+                    readOnly={Boolean(binding || sourceReference)}
+                    onChange={(event) => {
+                      setProgramId(event.target.value);
+                      setDirty(true);
+                    }}
+                  />
+                  {!binding &&
+                    !sourceReference &&
+                    !source &&
+                    kind !== "MemberList" && (
+                      <span>
+                        Return{" "}
+                        {kind === "ApplicationRule"
+                          ? "an ApplicationRule"
+                          : "a CalculatedMember"}{" "}
+                        with this ID from your source.
+                      </span>
+                    )}
+                </label>
+                {canChooseEnvironment ? (
+                  <div className="definition-source-environment">
+                    <label>
+                      Python environment
+                      <select
+                        aria-label={`${kind} source environment`}
+                        value={environment}
+                        disabled={!environments.length}
+                        onChange={(event) => {
+                          setEnvironment(event.target.value);
+                          setDirty(true);
+                        }}
+                      >
+                        <option value="">
+                          {environmentStatus === "loading"
+                            ? "Loading environments…"
+                            : environmentStatus === "failed"
+                              ? "Unable to load environments"
+                              : environments.length
+                                ? "Select an environment"
+                                : "No active environments"}
+                        </option>
+                        {environments.map((item) => (
+                          <option
+                            key={`${item.environment_id}:${item.state_token}`}
+                            value={pythonEnvironmentSelection(item)}
+                          >
+                            {item.environment_id}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {environmentStatus === "ready" && !environments.length && (
+                      <p role="status">{PYTHON_ENVIRONMENT_SETUP_REQUIRED}</p>
+                    )}
+                    {environmentStatus !== "loading" &&
+                      !environments.length && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const revision = generation.current;
+                            setError("");
+                            try {
+                              await onRefreshCatalog?.();
+                              if (revision === generation.current)
+                                setEnvironmentReload((value) => value + 1);
+                            } catch (reason) {
+                              if (revision === generation.current)
+                                setError(
+                                  reason instanceof Error
+                                    ? reason.message
+                                    : "Unable to reload environments.",
+                                );
+                            }
+                          }}
+                        >
+                          Check for environments
+                        </button>
+                      )}
+                  </div>
+                ) : (
+                  source && <p>Python environment: {source.environmentId}</p>
+                )}
+                {canChooseEnvironment && (
+                  <PythonEnvironmentSetup
+                    app={app}
+                    catalog={catalog}
+                    needed={
+                      environmentStatus === "ready" && !environments.length
+                    }
+                    onSelected={async (binding) => {
+                      sourceHeading.current?.focus();
+                      setEnvironment(pythonEnvironmentSelection(binding));
+                      setDirty(true);
+                      setError("");
+                      setEnvironmentReload((value) => value + 1);
+                      const revision = generation.current;
+                      try {
+                        await onRefreshCatalog?.();
+                      } catch {
+                        if (revision === generation.current)
+                          setError(
+                            "Environment configured. Current application details could not be refreshed; your draft is preserved.",
+                          );
+                      }
+                    }}
+                  />
+                )}
+                <details className="definition-source-settings">
+                  <summary>Source settings</summary>
+                  <label>
+                    Entry point
+                    <input
+                      value={entry}
+                      onChange={(event) => {
+                        setEntry(event.target.value);
+                        setDirty(true);
+                      }}
+                    />
+                  </label>
+                  <label>
+                    Parameter schema
+                    <textarea
+                      value={schema}
+                      onChange={(event) => {
+                        setSchema(event.target.value);
+                        setDirty(true);
+                      }}
+                    />
+                  </label>
+                </details>
+              </fieldset>
+            )}
+            <PythonRuleEditor
+              ariaLabel={`${kind} Python source editor`}
+              value={value}
+              onChange={(next) => {
+                setValue(next);
+                setDirty(true);
+                setDiagnostics(null);
               }}
+              readOnly={!editing || busy || !canWrite}
+              diagnostics={
+                diagnostics?.contextKey === contextKey
+                  ? diagnostics.value
+                  : observer.current
+                    ? pythonDiagnostics(validation?.build.diagnostics)
+                    : undefined
+              }
+              completions={[
+                ...(metadataGuidanceEnabled &&
+                metadata?.contextKey === contextKey
+                  ? metadata.values
+                  : []),
+                ...environmentCompletions,
+              ]}
             />
-          )}
-          {source &&
-            !editing &&
-            Boolean(
-              catalog.functions["python.program.test"] ||
-                catalog.functions["python.program.read"],
-            ) && (
-              <PythonProgramTest
-                key={`${source.programId}:${source.sourceToken}:${source.latestImpactTest?.buildId}:${source.latestImpactTest?.status}`}
+            {editing && !draftMatchesSource && (
+              <p role="status">{STALE_PYTHON_SOURCE_DRAFT}</p>
+            )}
+            {editing && canWrite ? (
+              <EditorActions>
+                <button
+                  disabled={
+                    busy ||
+                    !dirty ||
+                    !approvedEnvironment ||
+                    !draftMatchesSource
+                  }
+                  onClick={() => void save()}
+                >
+                  Save and validate source
+                </button>
+              </EditorActions>
+            ) : (
+              !editing &&
+              canWrite && (
+                <button disabled={busy} onClick={() => void edit()}>
+                  Edit current source
+                </button>
+              )
+            )}
+          </div>
+          <aside
+            className="definition-source-outcome"
+            aria-label="Source validation"
+          >
+            {validation && (
+              <>
+                <p role="status">
+                  Validation: {pythonBuildStatusLabel(validation.build)}
+                  {!observer.current ? " · application context changed" : ""}
+                </p>
+                <details className="workspace-help">
+                  <summary>About validation records</summary>
+                  <p>{DEFINITION_VALIDATION_EXPLANATION}</p>
+                </details>
+              </>
+            )}
+            {definition && definition.definitionId !== definitionId && (
+              <p>Definition: {definition.definitionId}</p>
+            )}
+            {observer.error && (
+              <p role="alert">
+                {observer.error}{" "}
+                <button onClick={observer.refresh}>
+                  Refresh source validation
+                </button>
+              </p>
+            )}
+            {!groupDesign &&
+              validation?.build.status === "sealed" &&
+              !definition && (
+                <button
+                  onClick={() => setDefinitionRefresh((value) => value + 1)}
+                >
+                  Refresh compiled definition
+                </button>
+              )}
+            {source && !editing && (
+              <PythonSourceValidation
+                key={source.sourceToken}
                 app={app}
                 catalog={catalog}
-                program={{
-                  ...source,
-                  validation: exactValidation,
+                source={source}
+                contextKey={contextKey}
+                suspended={busy || sourceContextKey !== contextKey}
+                onAccepted={(build) => {
+                  setSource((current) =>
+                    current?.sourceToken === source.sourceToken
+                      ? { ...current, validation: build }
+                      : current,
+                  );
+                  setValidation({ build, contextKey });
                 }}
-                definitionKind={kind}
-                definitionContextKey={
-                  sourceContextKey === contextKey ? sourceContextKey : undefined
-                }
-                parameters={parameters}
-                onParametersChange={setParameters}
-                onSealedTest={setSealedTest}
               />
             )}
-          {Boolean(catalog.functions["python.program.activate"]) && (
-            <button
-              disabled={
-                busy || editing || !validated || source?.status === "Active"
-              }
-              onClick={() => void activate("activate")}
-            >
-              Activate source
-            </button>
+          </aside>
+          {source && (
+            <div className="python-test-workspace">
+              {source &&
+                !editing &&
+                Boolean(
+                  catalog.functions["python.program.test"] ||
+                    catalog.functions["python.program.read"],
+                ) && (
+                  <PythonProgramTest
+                    key={`${source.programId}:${source.sourceToken}:${source.latestImpactTest?.buildId}:${source.latestImpactTest?.status}`}
+                    app={app}
+                    catalog={catalog}
+                    program={{
+                      ...source,
+                      validation: exactValidation,
+                    }}
+                    definitionKind={kind}
+                    definitionContextKey={
+                      sourceContextKey === contextKey
+                        ? sourceContextKey
+                        : undefined
+                    }
+                    parameters={parameters}
+                    suspended={busy || sourceContextKey !== contextKey}
+                    onParametersChange={setParameters}
+                    onSealedTest={setSealedTest}
+                  />
+                )}
+              <div className="python-test-activation">
+                {source &&
+                  source.status !== "Active" &&
+                  Boolean(catalog.functions["python.program.activate"]) && (
+                    <button
+                      disabled={busy || editing || !validated}
+                      onClick={() => void activate("activate")}
+                    >
+                      Activate source
+                    </button>
+                  )}
+                {Boolean(catalog.functions["python.program.deactivate"]) &&
+                  source &&
+                  source.status === "Active" && (
+                    <button
+                      disabled={busy || editing}
+                      onClick={() => void activate("deactivate")}
+                    >
+                      Deactivate source
+                    </button>
+                  )}
+              </div>
+            </div>
           )}
-          {Boolean(catalog.functions["python.program.deactivate"]) &&
-            source &&
-            source.status === "Active" && (
-              <button
-                disabled={busy || editing}
-                onClick={() => void activate("deactivate")}
-              >
-                Deactivate source
-              </button>
-            )}
-        </>
+        </div>
       )}
     </section>
   );

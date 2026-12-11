@@ -23,10 +23,10 @@ from .postgres_calculation_inspection import (
 from .postgres_calculation_scan import PUBLIC_READS as CALCULATION_READS
 from .postgres_cell_editability import FUNCTION as CELL_EDITABILITY
 from .postgres_line_detail_job import FUNCTION as LINE_DETAIL_REPLACE
+from .postgres_line_detail_coordinates import FUNCTION as LINE_DETAIL_LIST
 from .postgres_cube_query import FUNCTION as RAW_CUBE_SCAN
 from .postgres_cube_layer_report import FUNCTION as LAYER_REPORT
 from .postgres_fact_export import FUNCTION as FACT_EXPORT_PAGE
-from .postgres_generic_facts import READ_FUNCTIONS as GENERIC_FACT_READS
 from .postgres_scenario_comparison import FUNCTION as SCENARIO_COMPARE
 from .postgres_hierarchies import MUTATIONS as NAMED_HIERARCHY_MUTATIONS
 from .postgres_metadata import (HIERARCHY_BUILD, MODEL_STATE_EDIT_FUNCTIONS,
@@ -56,14 +56,14 @@ from .postgres_scale import PUBLICATION_LIST, SCALE
 READ_FUNCTIONS = frozenset(('application.state.read', 'security.identity.current.read',
     'application.workflow.activity.evidence.read', 'application.workflow.activity.evidence.list',
     'application.operation.receipt.read',
-    'application.rule.list', 'application.rule.read', 'application.rule.run.read',
+    'application.rule.list', 'application.rule.read', 'application.rule.run.read', 'application.rule.run.list',
     'rules.expression.list', 'rules.expression.read', 'rules.expression.sequence.read',
     'metadata.dimension.list', 'metadata.dimension.resolve',
     'metadata.member.list', 'metadata.member.resolve', 'cube.selection.preview',
     'facts.slice.copy.status.read', RAW_CUBE_SCAN, SCENARIO_COMPARE, PUBLICATION_LIST,
-    CELL_EDITABILITY, LAYER_REPORT, FACT_EXPORT_PAGE,
+    CELL_EDITABILITY, LAYER_REPORT, FACT_EXPORT_PAGE, LINE_DETAIL_LIST,
 )) | (ADJUSTED_READS | CALCULATION_INSPECTION | CALCULATION_READS | PYTHON_SCHEDULE_READS
-      | GENERIC_FACT_READS | CALCULATED_MEMBER_READS)
+      | CALCULATED_MEMBER_READS)
 from .python_execution_contract import FUNCTIONS as EXECUTION_FUNCTIONS
 from .postgres_saved_grids import FUNCTIONS as SAVED_GRID_FUNCTIONS
 
@@ -158,6 +158,7 @@ DIMENSIONAL_ACCESS_EFFECT_FUNCTIONS = frozenset('security.application.' + suffix
         'dimension-policy.save', 'dimension-policy.activate', 'dimension-policy.deactivate'))
 
 METADATA_DISCOVERY_FUNCTIONS = frozenset((
+    'metadata.classification.list',
     'metadata.applicability_relation.list',
     'metadata.applicability_relation.read',
     'metadata.attribute-definition.list',
@@ -231,6 +232,9 @@ def project_program_contract(specification: dict) -> dict:
 
 @lru_cache(maxsize=len(FUNCTIONS))
 def _owner_contract(function: str) -> dict:
+    if function == 'metadata.classification.list':
+        from .postgres_metadata_classification import catalog_entry
+        return project_program_contract(catalog_entry())
     if function in (LAYOUT_ACTIVATION_REQUEST, LAYOUT_ACTIVATION_CANCEL):
         from .postgres_populated_layout_activation import effect_program_contract
         return effect_program_contract(function)
@@ -255,15 +259,15 @@ def _owner_contract(function: str) -> dict:
     if function == LINE_DETAIL_REPLACE:
         from .postgres_line_detail_job import line_detail_program_contract
         return line_detail_program_contract()
+    if function == LINE_DETAIL_LIST:
+        from .postgres_line_detail_coordinates import list_program_contract
+        return list_program_contract()
     if function == LAYER_REPORT:
         from .postgres_cube_layer_report import layer_report_program_contract
         return layer_report_program_contract()
     if function == FACT_EXPORT_PAGE:
         from .postgres_fact_export import export_page_program_contract
         return export_page_program_contract()
-    if function in GENERIC_FACT_READS:
-        from .postgres_generic_facts import generic_read_program_contract
-        return generic_read_program_contract(function)
     if function in SOURCE_EVIDENCE_READS:
         from .postgres_source_evidence import read_program_contract
         return read_program_contract(function)
@@ -372,6 +376,9 @@ def _owner_contract(function: str) -> dict:
     if function == HIERARCHY_PATCH_APPLY:
         from .postgres_metadata_hierarchy_patch import program_contract
         return program_contract(function)
+    if function == 'application.rule.run.list':
+        from .postgres_application_rule_workflow import run_list_program_contract
+        return run_list_program_contract()
     if function == 'application.rule.run.read':
         from .postgres_application_rule_workflow import lineage_program_contract
         return lineage_program_contract()

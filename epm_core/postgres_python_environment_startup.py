@@ -11,9 +11,17 @@ def load_python_environment_profiles(
         environment: Mapping[str, str]) -> tuple[ApprovedPythonEnvironment, ...]:
     path = environment.get("EPM_PYTHON_BUILDER_PROFILES_FILE") \
         if isinstance(environment, Mapping) else None
+    inventory_path=environment.get('EPM_PYTHON_AUTHORING_CATALOG_FILE') \
+        if isinstance(environment, Mapping) else None
     if type(path) is not str or not path:
+        if inventory_path:
+            raise ValueError('PYTHON_AUTHORING_CATALOG_PROFILES_REQUIRED')
         return ()
     profiles = load_approved_profiles_file(path)
+    from .python_authoring_inventory import load_authoring_catalog
+    inventories=load_authoring_catalog(inventory_path) if inventory_path else {}
+    if set(inventories)-{item.image for item in profiles}:
+        raise ValueError('PYTHON_AUTHORING_CATALOG_PROFILE_MISMATCH')
     first_versions = {}
     for item in profiles:
         first_versions[item.environment_id] = min(item.version,
@@ -29,5 +37,5 @@ def load_python_environment_profiles(
             item.environment_id
             if item.version == first_versions[item.environment_id]
             else f"{item.environment_id}:v{item.version}", item.image,
-            manifest))
+            manifest, inventories.get(item.image)))
     return tuple(result)

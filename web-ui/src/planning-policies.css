@@ -1,0 +1,267 @@
+.planning-policy-workspace {
+  min-width: 0;
+}
+.planning-policy-workspace [hidden] {
+  display: none;
+}
+.planning-policy-workspace .section-heading-row {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.planning-policy-workspace .section-heading-row :is(h2, h3) {
+  margin: 4px 0 0;
+  overflow-wrap: anywhere;
+}
+.planning-policy-workspace .policy-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.policy-rule-toolbar {
+  display: flex;
+  align-items: end;
+  gap: 12px;
+  margin: 12px 0 8px;
+}
+.policy-rule-toolbar > label {
+  flex: 1;
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.policy-rule-toolbar > span {
+  padding: 9px 0;
+  font-size: 13px;
+  color: #526079;
+}
+.planning-policy-workspace .react-grid-scroll {
+  border: 1px solid var(--line);
+  max-height: min(60vh, 600px);
+}
+.planning-policy-workspace .react-cube-grid {
+  font-size: 13px;
+}
+.planning-policy-workspace .react-cube-grid :is(th, td) {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  padding: 8px 10px;
+  vertical-align: top;
+}
+.planning-policy-workspace .react-cube-grid tbody th {
+  position: static;
+  background: #f6f8fb;
+}
+.policy-catalogue-grid th:first-child {
+  min-width: 210px;
+}
+.policy-catalogue-grid td {
+  min-width: 120px;
+}
+.policy-catalogue-grid button {
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.policy-state-active,
+.policy-state-saved,
+.policy-decision {
+  display: inline-block;
+  padding: 3px 7px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+.policy-state-active,
+.policy-decision-allow {
+  color: #195545;
+  background: #e1f1ea;
+}
+.policy-state-saved {
+  color: #34465d;
+  background: #e8edf5;
+}
+.policy-decision-deny {
+  color: #84293e;
+  background: #f9e8eb;
+}
+.policy-definition-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  background: #edf2f8;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.policy-definition-facts strong {
+  font-weight: 500;
+}
+.policy-detail-controls {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.policy-detail-controls nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.policy-detail-controls button[aria-current="page"] {
+  color: #174a8b;
+  border-color: #809ac2;
+  background: #eaf0f7;
+  font-weight: 600;
+}
+.planning-policy-workspace h4 {
+  font-size: 14px;
+  margin: 12px 0 8px;
+}
+.planning-policy-workspace details {
+  margin: 12px 0;
+}
+.planning-policy-workspace summary {
+  cursor: pointer;
+  color: #24518c;
+}
+.policy-rule-grid th:first-child {
+  min-width: 180px;
+  max-width: 260px;
+}
+.policy-rule-grid td:nth-child(4) {
+  min-width: 160px;
+  max-width: 260px;
+}
+.policy-rule-grid td:nth-child(5) {
+  min-width: 200px;
+  max-width: 360px;
+}
+.policy-rule-grid td:nth-child(6) {
+  min-width: 130px;
+}
+.planning-policy-workspace .policy-rule-grid .policy-priority {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.policy-selection-lines {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.policy-selection-lines li {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.policy-selection-lines li + li {
+  margin-top: 4px;
+}
+.policy-rule-actions {
+  font-weight: 600;
+}
+.planning-policy-workspace .policy-rule-grid details {
+  margin: 4px 0 0;
+  font-weight: 400;
+}
+.planning-policy-workspace .policy-draft {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.policy-draft > legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  padding: 0;
+  margin: -1px;
+}
+.policy-draft-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px;
+  background: #edf2f8;
+}
+.planning-policy-workspace .form-field {
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  margin: 0;
+}
+.planning-policy-workspace :is(input, select, textarea) {
+  min-width: 0;
+  width: 100%;
+}
+.policy-rule-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+}
+.policy-rule-work {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.policy-rule-editor {
+  margin: 16px 0;
+  padding: 14px;
+  border: 1px solid #c9d4e3;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.policy-rule-editor .policy-rule-data {
+  margin: 16px 0;
+  padding: 12px;
+  border: 1px solid #d8e1ec;
+  background: white;
+  min-width: 0;
+}
+.policy-rule-note {
+  color: #526079;
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 8px 0 14px;
+}
+.policy-date {
+  white-space: nowrap;
+}
+.planning-policy-workspace textarea {
+  resize: vertical;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.policy-draft > button {
+  margin: 8px 8px 0 0;
+}
+.planning-policy-workspace pre {
+  overflow: auto;
+  max-height: 400px;
+}
+@media (max-width: 750px) {
+  .planning-policy-workspace .section-heading-row {
+    flex-wrap: wrap;
+  }
+  .policy-draft-identity,
+  .policy-rule-identity,
+  .policy-rule-work {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .policy-rule-toolbar {
+    flex-wrap: wrap;
+  }
+  .policy-rule-toolbar > label {
+    flex-basis: 100%;
+  }
+  .policy-rule-editor {
+    padding: 10px;
+  }
+}

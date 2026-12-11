@@ -33,7 +33,7 @@ def worker_roles(worker_dsn, runtime_dsn):
          'cube_aggregate_query','python_program_build',
          'application_rule_workflow','application_schedule_occurrence'))
     assert_nonowner_role(runtime_dsn,'epm_runtime',
-        ('application','coordinate','numeric_cell_current','source_batch','generic_fact_table'))
+        ('application','coordinate','numeric_cell_current','source_batch'))
 
 
 def worker_health(worker_dsn, runtime_dsn):

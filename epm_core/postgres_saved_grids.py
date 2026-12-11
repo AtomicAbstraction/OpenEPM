@@ -10,7 +10,7 @@ from psycopg.types.json import Jsonb
 
 from .persistence_contract import ApplicationScope
 from .current_object_contract import STATE_TOKEN_PATTERN, collection_token, new_state_token, require_state_token
-from .cube_view_contract import FORMAT as VIEW_FORMAT, canonical_cube_view, cube_view_digest, structural_schema
+from .cube_view_contract import FORMAT as VIEW_FORMAT, SAVED_VIEW_ID_PATTERN, canonical_cube_view, cube_view_digest, structural_schema
 from .postgres_access import AccessDenied,PostgresAccessChecker,VerifiedIdentity,assert_nonowner_role
 from .postgres_connection import connect_postgres
 from .postgres_dimensional_scope import (
@@ -28,7 +28,7 @@ DELETE='grid.definition.delete'
 READ='grid.definition.read'
 LIST='grid.definition.list'
 FUNCTIONS = frozenset((SAVE, DELETE, READ, LIST))
-_ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{2,127}\Z')
+_ID=SAVED_VIEW_ID_PATTERN
 _OPERATION_ID = re.compile(r'[A-Za-z0-9._-]{8,128}\Z')
 _AUTHORITY_STALE = 'SAVED_GRID_AUTHORIZATION_STALE'
 _OBSERVED_REVISIONS = ('current_metadata_revision', 'policy_revision', 'security_revision', 'schema_epoch')
@@ -53,6 +53,28 @@ def _require_view_target(authority, action, grid_id):
         targets = authority.privileges.object_targets(action, 'saved_view')
         if targets is not None and grid_id not in targets:
             raise ValueError('SAVED_GRID_NOT_FOUND')
+
+
+def load_visible_saved_grid(db, scope, grid_id, *, authority, require_run=False):
+    """Shared definition projection inside the caller's authorized read cut.
+
+    The caller owns READ authorization and the completion fence. A value read
+    additionally requires views.run; neither action bypasses typed references.
+    """
+    PostgresSavedGrids._target(grid_id)
+    visible = sql.SQL('({} AND {} AND {})').format(
+        _object_visible_sql(authority, 'views.read'), _view_visible_sql(authority),
+        _object_visible_sql(authority, 'views.run') if require_run else sql.SQL('TRUE'))
+    row = db.execute(sql.SQL('''SELECT g.*,s.metadata_revision AS current_metadata_revision,
+        s.policy_revision,s.security_revision,s.schema_epoch FROM epm.application_state s
+        LEFT JOIN epm.saved_grid_definition g
+          ON g.workspace_id=s.workspace_id AND g.application_id=s.application_id
+           AND g.grid_id=%s AND {}
+        WHERE s.workspace_id=%s AND s.application_id=%s''').format(visible),
+        (grid_id, scope.workspace_id, scope.application_id)).fetchone()
+    if row is None:
+        raise ValueError('APPLICATION_UNAVAILABLE')
+    return row
 
 
 def saved_grid_program_contract(function: str) -> dict:
@@ -451,15 +473,7 @@ class PostgresSavedGrids:
                 visible = sql.SQL('({} AND {})').format(object_visible,_view_visible_sql(authority))
                 if function==READ:
                     if set(args)!={'gridId'}:raise ValueError('SAVED_GRID_ARGUMENTS_INVALID')
-                    self._target(args['gridId'])
-                    row=db.execute(sql.SQL('''SELECT g.*,s.metadata_revision AS current_metadata_revision,
-                        s.policy_revision,s.security_revision,s.schema_epoch FROM epm.application_state s
-                        LEFT JOIN epm.saved_grid_definition g
-                          ON g.workspace_id=s.workspace_id AND g.application_id=s.application_id
-                           AND g.grid_id=%s AND {}
-                        WHERE s.workspace_id=%s AND s.application_id=%s''').format(visible),
-                        (args['gridId'],scope.workspace_id,scope.application_id)).fetchone()
-                    if row is None:raise ValueError('APPLICATION_UNAVAILABLE')
+                    row=load_visible_saved_grid(db,scope,args['gridId'],authority=authority)
                     self._finish_read(db, scope, function, authority, row)
                     if row['grid_id'] is None:raise ValueError('SAVED_GRID_NOT_FOUND')
                     return self._result(row)

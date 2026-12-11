@@ -31,7 +31,7 @@ from .postgres_resolved_read_bindings import (
 from .postgres_selection_preview import resolve_selection_in_transaction
 from .resolved_cube_read_contract import (
     ResolvedCubeReadPlan, compile_resolved_cube_read,
-    validate_resolved_rows)
+    validate_resolved_rows, resolved_member_order)
 from .resolved_cube_read_planner import (
     ResolvedCubeReadExecution, compile_resolved_read_execution)
 
@@ -670,14 +670,15 @@ class PostgresResolvedCubeRead:
                 PostgresNumericFactStore._set_scope(db, scope)
                 access = PostgresAccessChecker.check_in_transaction(
                     db, self.identity, scope, "read", function=FUNCTION)
-                from .cube_view_read_contract import FORMAT as VIEW_READ_FORMAT
+                from .cube_view_read_contract import FORMAT as VIEW_READ_FORMAT, SAVED_VIEW_READ_FORMAT
+                view_read = program['arguments'].get('format') in (VIEW_READ_FORMAT, SAVED_VIEW_READ_FORMAT)
                 if (access.authorization_model == 'group_assignments'
-                        and (technical or program['arguments'].get('format') != VIEW_READ_FORMAT)):
+                        and (technical or not view_read)):
                     raise AccessDenied("CUBE_VIEW_READ_DIRECT_REQUIRED")
                 snapshot = load_resolved_read_snapshot(db, scope)
                 layout = load_resolved_read_layout(db, scope, snapshot=snapshot)
                 dimensions = layout["dimensions"]
-                if program["arguments"].get("format") == VIEW_READ_FORMAT:
+                if view_read:
                     if technical:
                         raise ValueError("CUBE_VIEW_READ_DIRECT_REQUIRED")
                     from .postgres_cube_view_read import read_cube_view_in_transaction
@@ -750,6 +751,10 @@ class PostgresResolvedCubeRead:
                         "schemaEpoch": layout["schema_epoch"],
                         "activeProjectionGeneration":
                             layout["active_projection_generation"]}
+                result["presentation"].update({"rowCount": len(result["rows"]),
+                    "memberOrder": resolved_member_order(result["rows"],
+                        resolved_members=resolved["members"],
+                        output_grain=requested_plan.normalized["outputGrain"])})
                 return result
 
 

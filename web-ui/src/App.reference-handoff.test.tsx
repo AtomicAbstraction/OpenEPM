@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App, readPresentationRoute } from "./App";
@@ -27,6 +28,10 @@ import { resetBrowserLifecycleForTests } from "./browser-lifecycle";
 
 const fixture = vi.hoisted(() => ({
   contexts: new Map<string, (context: SavedViewContext | null) => void>(),
+  saves: new Map<
+    string,
+    (view: Pick<SavedViewContext, "viewId" | "analyticalRead">) => boolean
+  >(),
 }));
 vi.mock("./Analyze", () => ({
   Analyze: ({
@@ -35,17 +40,36 @@ vi.mock("./Analyze", () => ({
     targetViewDigest,
     targetAnalyticalRead,
     onViewContextChange,
+    onOpenSavedView,
+    onSavedView,
   }: {
     app?: ApplicationSummary;
     targetViewId?: string;
     targetViewDigest?: string;
     targetAnalyticalRead?: AnalyticalRead;
     onViewContextChange?: (context: SavedViewContext | null) => void;
+    onSavedView?: (
+      view: Pick<SavedViewContext, "viewId" | "analyticalRead">,
+    ) => boolean;
+    onOpenSavedView?: (
+      view: Pick<SavedViewContext, "viewId" | "analyticalRead">,
+    ) => void;
   }) => {
+    if (app && onSavedView) fixture.saves.set(app.applicationId, onSavedView);
     if (app && onViewContextChange)
       fixture.contexts.set(app.applicationId, onViewContextChange);
     return (
       <section aria-label="Grid fixture">
+        <button
+          onClick={() =>
+            onOpenSavedView?.({
+              viewId: targetViewId || "capacity_by_team",
+              analyticalRead: targetAnalyticalRead || { semantics: "own" },
+            })
+          }
+        >
+          Choose current view
+        </button>
         <p>Grid application: {app?.applicationId}</p>
         <p>Requested view: {targetViewId || "none"}</p>
         <p>Requested policy: {targetAnalyticalRead?.semantics || "none"}</p>
@@ -72,6 +96,7 @@ afterEach(() => {
   resetUnsavedWorkForTests();
   resetBrowserLifecycleForTests();
   fixture.contexts.clear();
+  fixture.saves.clear();
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
 });
@@ -94,6 +119,8 @@ function setup(
     originStatus?: number;
     originTaskId?: string;
     listedTaskId?: string;
+    activeViewKind?: "raw" | "calculated" | "combined";
+    groupAssigned?: boolean;
   } = {},
 ) {
   const calls: { url: string; body: Record<string, unknown> | null }[] = [];
@@ -134,6 +161,13 @@ function setup(
           applicationAccess: {
             role: "Administrator",
             workspaceAdministrator: false,
+            ...(options.groupAssigned
+              ? {
+                  authorizationModel: "group_assignments",
+                  role: "Assigned",
+                  roles: ["Planner"],
+                }
+              : {}),
           },
           enabledCapabilities: [],
           functions: {
@@ -209,8 +243,51 @@ function setup(
       }
       if (url === "/api/read") {
         const fn = body.program.function;
+        const destination = {
+          kind: "CubeView",
+          viewId: "capacity_by_team",
+          digest: "d".repeat(64),
+        };
+        if (fn === "grid.definition.read" && options.activeViewKind)
+          return response({
+            result: {
+              gridId: destination.viewId,
+              canonicalDigest: destination.digest,
+              name: "Capacity by team",
+              definition: {
+                dataSource: {
+                  kind: options.activeViewKind,
+                  resultKey:
+                    options.activeViewKind === "raw" ? null : "capacity.result",
+                },
+              },
+            },
+          });
         if (fn === "application.workflow.worklist")
-          return response({ result: { items: [], nextCursor: null } });
+          return response({
+            result: {
+              items: options.activeViewKind
+                ? [
+                    {
+                      ...workflowOrigin,
+                      occurrenceStateToken: "c".repeat(64),
+                      flowId: "origin-flow",
+                      flowStateToken: "a".repeat(64),
+                      definitionDigest: "b".repeat(64),
+                      activityStateToken: "d".repeat(64),
+                      name: "Original review activity",
+                      kind: "Review",
+                      destination,
+                      assignmentResolution: {
+                        assignmentId: "review",
+                        kind: "Reviewer",
+                      },
+                    },
+                  ]
+                : [],
+              nextCursor: null,
+            },
+          });
         if (fn === "application.workflow.occurrence.read")
           return options.originStatus && options.originStatus !== 200
             ? response({ error: "WORKFLOW_UNAVAILABLE" }, options.originStatus)
@@ -220,7 +297,7 @@ function setup(
                   flowId: "origin-flow",
                   flowStateToken: "a".repeat(64),
                   definitionDigest: "b".repeat(64),
-                  status: "Completed",
+                  status: options.activeViewKind ? "Active" : "Completed",
                   occurrenceStateToken: "c".repeat(64),
                   lastEventOrdinal: 1,
                   currentReturns: [],
@@ -228,7 +305,7 @@ function setup(
                     {
                       activityId: "review",
                       kind: "Review",
-                      status: "Completed",
+                      status: options.activeViewKind ? "Ready" : "Completed",
                       activityStateToken: "d".repeat(64),
                     },
                   ],
@@ -250,6 +327,7 @@ function setup(
                     kind: "Review",
                     dependsOn: [],
                     returnTo: null,
+                    ...(options.activeViewKind ? { destination } : {}),
                     evidenceContract: {
                       kind: "ManualAttestation",
                       statement: "Reviewed original plan",
@@ -282,6 +360,16 @@ function copiedReference(clipboard: ReturnType<typeof vi.fn>, index = -1) {
   );
 }
 
+async function openViewActions() {
+  const trigger = await screen.findByRole("button", { name: "View actions" });
+  if (trigger.getAttribute("aria-expanded") !== "true")
+    fireEvent.click(trigger);
+}
+async function viewAction(name: string) {
+  await openViewActions();
+  return screen.findByRole("button", { name });
+}
+
 it("copies an internally opened saved view with its separate actual read policy", async () => {
   const { clipboard } = setup();
   window.history.replaceState(
@@ -293,7 +381,7 @@ it("copies an internally opened saved view with its separate actual read policy"
   fireEvent.click(
     await screen.findByRole("button", { name: "Resolve saved view" }),
   );
-  await screen.findByRole("button", { name: "Copy client references" });
+  await viewAction("Copy client references");
   fireEvent.click(
     screen.getByRole("button", { name: "Copy link to this view" }),
   );
@@ -306,9 +394,7 @@ it("copies an internally opened saved view with its separate actual read policy"
   });
   expect(value.analyticalRead).toEqual({ semantics: "own" });
   expect(value.observed.viewDigest).toBe("d".repeat(64));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Copy client references" }),
-  );
+  fireEvent.click(await viewAction("Copy client references"));
   await waitFor(() => expect(clipboard).toHaveBeenCalledTimes(2));
   expect(copiedReference(clipboard)).toEqual(value);
 });
@@ -320,8 +406,9 @@ it("does not silently export a draft or retain the previous saved-view target af
   fireEvent.click(
     await screen.findByRole("button", { name: "Resolve saved view" }),
   );
-  await screen.findByRole("button", { name: "Copy client references" });
+  await viewAction("Copy client references");
   fireEvent.click(screen.getByRole("button", { name: "Edit local draft" }));
+  await openViewActions();
   expect(
     screen.queryByRole("button", { name: "Copy client references" }),
   ).toBeNull();
@@ -372,14 +459,13 @@ it("discards a late prior-application context callback and clears origin on an e
       analyticalRead: { semantics: "own" },
     }),
   );
+  await openViewActions();
   expect(
     screen.queryByRole("button", { name: "Copy client references" }),
   ).toBeNull();
   expect(screen.queryByRole("button", { name: "Return to task" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Resolve saved view" }));
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Copy client references" }),
-  );
+  fireEvent.click(await viewAction("Copy client references"));
   await waitFor(() => expect(clipboard).toHaveBeenCalledOnce());
   const value = copiedReference(clipboard);
   expect(value.scope.applicationId).toBe("beta");
@@ -447,6 +533,7 @@ it("does not crash or silently discard an oversized legacy origin when copying a
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "unsupported reference",
   );
+  await openViewActions();
   expect(
     screen.queryByRole("button", { name: "Copy client references" }),
   ).toBeNull();
@@ -503,6 +590,7 @@ it.each([403, 404])(
     expect(
       screen.queryByRole("complementary", { name: "Selected task detail" }),
     ).toBeNull();
+    await openViewActions();
     expect(
       screen.queryByRole("button", { name: "Copy client references" }),
     ).toBeNull();
@@ -522,15 +610,12 @@ it("carries an inspected task through Grid and a canonical view back to the exac
     "#/monitor/0?workspace=ws&application=alpha&task=origin-task",
   );
   render(<App />);
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Open Grid from this task" }),
-  );
+  await screen.findByRole("heading", { name: "referenced.task" });
+  fireEvent.click(await viewAction("Browse data views"));
   await screen.findByText("Grid application: alpha");
   expect(window.location.hash).toContain("returnTask=origin-task");
   fireEvent.click(screen.getByRole("button", { name: "Resolve saved view" }));
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Copy client references" }),
-  );
+  fireEvent.click(await viewAction("Copy client references"));
   await waitFor(() => expect(clipboard).toHaveBeenCalledOnce());
   expect(copiedReference(clipboard).returnTo).toEqual({
     kind: "task",
@@ -599,7 +684,18 @@ it.each([
 ] as const)(
   "clears the legacy handoff before opening $section and preserves its explicit return destination",
   async ({ section, button, heading, returnTo }) => {
+    const unsupported = {
+      availability: {
+        version: 1,
+        kind: "current-definition-owner",
+        ownerFunction: "rules.numeric_sequence.template",
+        status: "unsupported",
+        code: "ORDERED_RULE_CURRENT_OWNER_UNSUPPORTED",
+      },
+    };
     const { calls } = setup(200, {
+      "rules.numeric_sequence.read": unsupported,
+      "rules.numeric_sequence.list": unsupported,
       "application.rule.read": {},
       "application.rule.list": {},
       "python.program.list": {},
@@ -608,6 +704,7 @@ it.each([
     const reference: ReferenceHandoff = {
       ...handoff,
       returnTo,
+      pendingOperation: { kind: "task", taskId: "existing-operation" },
       target: {
         kind: "definition",
         artifactKind: "ApplicationSequence",
@@ -637,6 +734,10 @@ it.each([
     expect(route.focus.artifactStateToken).toBeUndefined();
     expect(route.focus.artifactDigest).toBeUndefined();
     expect(route.focus.referenceHandoff).toBeUndefined();
+    expect(route.focus.pendingTaskId).toBe("existing-operation");
+    expect(
+      screen.getByRole("button", { name: "Inspect referenced operation" }),
+    ).toBeVisible();
     expect(route.focus.workspaceId).toBe("ws");
     expect(route.focus.applicationId).toBe("alpha");
     if (returnTo.kind === "task")
@@ -685,6 +786,32 @@ function taskHandoff(returnTo: ReferenceHandoff["returnTo"]): ReferenceHandoff {
     observed: {},
     pendingOperation: null,
   };
+}
+function assertOriginFeedbackReads(
+  calls: ReturnType<typeof setup>["calls"],
+  count = 1,
+) {
+  const reads = calls.filter(
+    ({ url, body }) =>
+      url === "/api/read" &&
+      (body!.program as { arguments: { eventLimit?: number } }).arguments
+        .eventLimit === 1,
+  );
+  expect(reads).toHaveLength(count);
+  for (const { body } of reads)
+    expect(body).toEqual({
+      ...handoff.scope,
+      program: {
+        languageVersion: 2,
+        function: "application.workflow.occurrence.read",
+        arguments: {
+          occurrenceId: workflowOrigin.occurrenceId,
+          eventLimit: 1,
+          afterEventOrdinal: 0,
+          includeCurrentReturns: true,
+        },
+      },
+    });
 }
 function assertOnlyInspection(calls: ReturnType<typeof setup>["calls"]) {
   expect(
@@ -857,7 +984,8 @@ it.each([403, 404])(
           (body!.program as { function: string }).function ===
             "application.workflow.occurrence.read",
       ),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
+    assertOriginFeedbackReads(calls);
     expect(
       screen.queryByRole("heading", { name: "Activity history" }),
     ).toBeNull();
@@ -898,7 +1026,10 @@ it.each([false, true])(
     expect(readPresentationRoute().page).toBe("monitor");
     expect(window.location.hash).toBe(hash);
     expect(screen.getByRole("button", { name: "list.task" })).toBeVisible();
-    expect(calls.filter(({ url }) => url === "/api/read")).toHaveLength(0);
+    expect(calls.filter(({ url }) => url === "/api/read")).toHaveLength(
+      hasHandoff ? 1 : 0,
+    );
+    assertOriginFeedbackReads(calls, hasHandoff ? 1 : 0);
     assertOnlyInspection(calls);
   },
 );
@@ -926,7 +1057,8 @@ it("keeps explicit task detail and its origin unchanged when Close navigation is
     expect(unsavedWorkSnapshot()).toEqual([
       { id: "unpreserved-editor", label: "Unpreserved editor" },
     ]);
-    expect(calls.filter(({ url }) => url === "/api/read")).toHaveLength(0);
+    expect(calls.filter(({ url }) => url === "/api/read")).toHaveLength(1);
+    assertOriginFeedbackReads(calls);
     expect(push).not.toHaveBeenCalled();
     fireEvent.click(close);
     fireEvent.click(
@@ -987,3 +1119,333 @@ it.each([200, 403])(
     assertOnlyInspection(calls);
   },
 );
+
+it("keeps exact work and pending inspection through lateral navigation, reload and return", async () => {
+  const { calls, clipboard } = setup(200, {
+    ...workflowReadFunctions,
+    "application.rule.list": {},
+    "application.rule.read": {},
+  });
+  window.history.replaceState(
+    null,
+    "",
+    referenceHandoffHash({
+      ...handoff,
+      returnTo: workflowOrigin,
+      pendingOperation: { kind: "task", taskId: operationTask },
+    }),
+  );
+  const view = render(<App />);
+  await screen.findByText("Grid application: alpha");
+  let navigation = within(
+    screen.getByRole("navigation", { name: "Application navigation" }),
+  );
+  fireEvent.click(navigation.getByRole("button", { name: "Calculations" }));
+  await screen.findByRole("heading", { name: "Calculation rules" });
+  expect(readPresentationRoute().focus).toMatchObject({
+    occurrenceId: workflowOrigin.occurrenceId,
+    activityId: "review",
+    pendingTaskId: operationTask,
+  });
+  fireEvent.click(navigation.getByRole("button", { name: "Activity" }));
+  await screen.findByRole("heading", { name: "Activity" });
+  // A reload retains identifiers, while the current server still decides visibility.
+  view.unmount();
+  render(<App />);
+  await screen.findByRole("heading", { name: "Activity" });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Inspect referenced operation" }),
+  );
+  await screen.findByRole("heading", { name: "referenced.task" });
+  expect(
+    calls
+      .filter(({ url }) => url === "/api/task")
+      .map(({ body }) => body?.taskId),
+  ).toEqual([operationTask]);
+  navigation = within(
+    screen.getByRole("navigation", { name: "Application navigation" }),
+  );
+  fireEvent.click(navigation.getByRole("button", { name: "Data views" }));
+  await screen.findByText("Grid application: alpha");
+  expect(readPresentationRoute().focus.returnTaskId).toBeUndefined();
+  expect(readPresentationRoute().focus.occurrenceId).toBe(
+    workflowOrigin.occurrenceId,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Resolve saved view" }));
+  fireEvent.click(await viewAction("Copy client references"));
+  await waitFor(() => expect(clipboard).toHaveBeenCalledOnce());
+  expect(copiedReference(clipboard).returnTo).toEqual(workflowOrigin);
+  expect(copiedReference(clipboard).pendingOperation).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Return to activity" }));
+  await screen.findByRole("heading", { name: "Original review activity" });
+  expect(readPresentationRoute().focus).toMatchObject({
+    occurrenceId: workflowOrigin.occurrenceId,
+    activityId: "review",
+  });
+  expect(
+    screen.queryByRole("button", { name: "Return to activity" }),
+  ).toBeNull();
+  expect(
+    calls.some(({ url }) =>
+      [
+        "/api/program",
+        "/api/cancel",
+        "/api/authorize",
+        "/api/operation-admission",
+      ].includes(url),
+    ),
+  ).toBe(false);
+});
+
+it.each([
+  ["raw", false, "own"],
+  ["raw", true, "stored"],
+  ["calculated", false, "stored"],
+  ["combined", false, "stored"],
+] as const)(
+  "uses the ordinary saved-view policy for %s views (group assignments: %s)",
+  async (kind, groupAssigned, expected) => {
+    const { calls } = setup(200, workflowReadFunctions, {
+      activeViewKind: kind,
+      groupAssigned,
+    });
+    window.history.replaceState(
+      null,
+      "",
+      referenceHandoffHash({
+        format: handoff.format,
+        scope: handoff.scope,
+        origin: { kind: "task", taskId: originalTask },
+        target: workflowOrigin,
+        returnTo: null,
+        observed: {},
+        pendingOperation: null,
+      }),
+    );
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Open Capacity by team" }),
+    );
+    await screen.findByText("Grid application: alpha");
+    expect(screen.getByText(/^Requested policy:/)).toHaveTextContent(
+      `Requested policy: ${expected}`,
+    );
+    const reference = readPresentationRoute().focus.referenceHandoff!;
+    expect(reference.target).toEqual({
+      kind: "savedView",
+      viewId: "capacity_by_team",
+    });
+    expect(reference.observed).toEqual({ viewDigest: "d".repeat(64) });
+    expect(reference.origin).toEqual(workflowOrigin);
+    expect(reference.returnTo).toEqual(workflowOrigin);
+    expect(
+      calls.filter(
+        ({ body }) =>
+          (body?.program as { function?: string })?.function ===
+          "grid.definition.read",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
+it.each([false, true])(
+  "resolves a missing view source on open and cancels abandoned navigation: %s",
+  async (leave) => {
+    setup(200, workflowReadFunctions, { activeViewKind: "raw" });
+    const original = vi.mocked(fetch).getMockImplementation()!;
+    let reads = 0;
+    let finish!: (value: Response) => void;
+    let signal: AbortSignal | null | undefined;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (body?.program?.function === "grid.definition.read") {
+          reads++;
+          if (reads === 1)
+            return Promise.resolve(
+              Response.json(
+                { error: "View temporarily unavailable" },
+                { status: 404 },
+              ),
+            );
+          signal = init?.signal;
+          return new Promise<Response>((resolve) => {
+            finish = resolve;
+          });
+        }
+        return original(input, init);
+      }),
+    );
+    window.history.replaceState(
+      null,
+      "",
+      referenceHandoffHash({
+        format: handoff.format,
+        scope: handoff.scope,
+        origin: { kind: "task", taskId: originalTask },
+        target: workflowOrigin,
+        returnTo: null,
+        observed: {},
+        pendingOperation: null,
+      }),
+    );
+    render(<App />);
+    const open = await screen.findByRole("button", {
+      name: "Open view capacity_by_team",
+    });
+    await act(async () => {});
+    expect(reads).toBe(1);
+    fireEvent.click(open);
+    expect(
+      await screen.findByRole("button", { name: "Opening work…" }),
+    ).toBeDisabled();
+    expect(reads).toBe(2);
+    if (leave) {
+      await act(async () => {
+        window.location.hash = "/grid/0?workspace=ws&application=beta";
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      await screen.findByText("Grid application: beta");
+      expect(signal?.aborted).toBe(true);
+    }
+    await act(async () =>
+      finish(
+        Response.json({
+          result: {
+            gridId: "capacity_by_team",
+            canonicalDigest: "d".repeat(64),
+            name: "Capacity by team",
+            definition: { dataSource: { kind: "raw", resultKey: null } },
+          },
+        }),
+      ),
+    );
+    if (leave) {
+      expect(screen.getByText("Grid application: beta")).toBeVisible();
+      expect(readPresentationRoute().focus.referenceHandoff).toBeUndefined();
+    } else {
+      await screen.findByText("Grid application: alpha");
+      expect(screen.getByText("Requested policy: own")).toBeVisible();
+      expect(readPresentationRoute().focus.referenceHandoff?.returnTo).toEqual(
+        workflowOrigin,
+      );
+    }
+  },
+);
+
+it("records a deliberate current-view choice without a stale digest and retains work context", async () => {
+  setup();
+  const received: ReferenceHandoff = {
+    ...handoff,
+    observed: { viewDigest: "e".repeat(64) },
+    analyticalRead: { semantics: "stored" },
+    pendingOperation: { kind: "task", taskId: "pending-task" },
+  };
+  const original = referenceHandoffHash(received);
+  window.history.replaceState(null, "", original);
+  render(<App />);
+  const choose = await screen.findByRole("button", {
+    name: "Choose current view",
+  });
+  act(() => setUnsavedWork("unpreserved-editor", "Unpreserved editor", true));
+  fireEvent.click(choose);
+  fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+  expect(window.location.hash).toBe(original);
+  fireEvent.click(choose);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Discard and continue" }),
+  );
+  await waitFor(() =>
+    expect(readPresentationRoute().focus.referenceHandoff).toEqual({
+      ...received,
+      observed: {},
+    }),
+  );
+  expect(screen.getByText("Requested policy: stored")).toBeVisible();
+  expect(unsavedWorkSnapshot()).toEqual([]);
+});
+
+it("replaces only the initiating exact view address after its confirmed save", async () => {
+  setup();
+  const received: ReferenceHandoff = {
+    ...handoff,
+    pendingOperation: { kind: "task", taskId: "pending-task" },
+  };
+  window.history.replaceState(null, "", referenceHandoffHash(received));
+  render(<App />);
+  await screen.findByText("Grid application: alpha");
+  const confirm = fixture.saves.get("alpha")!;
+  const length = window.history.length;
+  await act(async () => {
+    expect(
+      confirm({
+        viewId: "different-view",
+        analyticalRead: { semantics: "stored" },
+      }),
+    ).toBe(false);
+  });
+  expect(readPresentationRoute().focus.referenceHandoff).toEqual(received);
+  await act(async () => {
+    expect(
+      confirm({
+        viewId: "capacity_by_team",
+        analyticalRead: handoff.analyticalRead!,
+      }),
+    ).toBe(true);
+  });
+  await waitFor(() =>
+    expect(readPresentationRoute().focus.referenceHandoff).toEqual({
+      ...received,
+      observed: {},
+    }),
+  );
+  expect(window.history.length).toBe(length);
+  await changeHash("#/grid/1?workspace=ws&application=beta");
+  await screen.findByText("Grid application: beta");
+  const peer = window.location.hash;
+  await act(async () => {
+    expect(
+      confirm({
+        viewId: "capacity_by_team",
+        analyticalRead: handoff.analyticalRead!,
+      }),
+    ).toBe(false);
+  });
+  expect(window.location.hash).toBe(peer);
+});
+
+it("gives a saved local draft a current-object address with its work return", async () => {
+  setup();
+  window.history.replaceState(
+    null,
+    "",
+    "#/grid/0?workspace=ws&application=alpha&returnTask=original-task",
+  );
+  render(<App />);
+  await screen.findByText("Grid application: alpha");
+  const length = window.history.length;
+  await act(async () => {
+    expect(
+      fixture.saves.get("alpha")!({
+        viewId: "created-view",
+        analyticalRead: { semantics: "stored" },
+      }),
+    ).toBe(true);
+  });
+  await waitFor(() =>
+    expect(readPresentationRoute().focus.referenceHandoff?.target).toEqual({
+      kind: "savedView",
+      viewId: "created-view",
+    }),
+  );
+  expect(readPresentationRoute().focus.referenceHandoff?.returnTo).toEqual({
+    kind: "task",
+    taskId: "original-task",
+  });
+  expect(readPresentationRoute().focus.referenceHandoff?.observed).toEqual({});
+  expect(
+    readPresentationRoute().focus.referenceHandoff?.analyticalRead,
+  ).toEqual({ semantics: "stored" });
+  expect(window.history.length).toBe(length);
+});

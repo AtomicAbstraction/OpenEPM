@@ -76,6 +76,13 @@ it("finds a named workspace administrator and lists that exact person's applicat
     expect(Object.keys(body).sort()).toEqual(["program", "workspaceId"]);
     expect(body.workspaceId).toBe(workspaceId);
     if (body.program.function === workspacePeople) {
+      if (body.program.arguments.query === undefined) {
+        expect(body.program.arguments).toEqual({
+          limit: 25,
+          administratorsOnly: false,
+        });
+        return reply(workspacePeople, { ...base, people: [person] });
+      }
       expect(body.program.arguments).toEqual({
         limit: 25,
         query: "Alex",
@@ -116,7 +123,7 @@ it("finds a named workspace administrator and lists that exact person's applicat
   vi.stubGlobal("fetch", fetch);
   render(<Applications {...props} catalog={catalog} />);
   fireEvent.click(
-    screen.getByRole("button", { name: "Review people and administrators" }),
+    screen.getByRole("button", { name: "Workspace administration" }),
   );
   fireEvent.change(
     screen.getByRole("searchbox", { name: "Name or username" }),
@@ -141,7 +148,7 @@ it("finds a named workspace administrator and lists that exact person's applicat
     screen.getByText(/Inherited through workspace administration/),
   ).toBeInTheDocument();
   expect(screen.getByText(/Partial workspace coverage/)).toBeInTheDocument();
-  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(fetch).toHaveBeenCalledTimes(3);
 });
 
 it("suppresses stale workspace people after a permission or context change and rejects a mismatched result", async () => {
@@ -155,10 +162,7 @@ it("suppresses stale workspace people after a permission or context change and r
   vi.stubGlobal("fetch", fetch);
   const view = render(<Applications {...props} catalog={catalog} />);
   fireEvent.click(
-    screen.getByRole("button", { name: "Review people and administrators" }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "List workspace people" }),
+    screen.getByRole("button", { name: "Workspace administration" }),
   );
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "unavailable or has changed",
@@ -225,15 +229,12 @@ it("selects only an eligible administrator group and verifies the returned boots
     target: { value: "New model" },
   });
   expect(
-    screen.getByRole("button", { name: "Create for selected group" }),
+    screen.getByRole("button", { name: "Create application" }),
   ).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: "List eligible groups" }));
-  fireEvent.change(await screen.findByLabelText("Administrator group"), {
-    target: { value: "admin-team" },
-  });
   fireEvent.click(
-    screen.getByRole("checkbox", { name: /I reviewed the workspace/ }),
+    await screen.findByRole("button", { name: /^Choose Model administrators/ }),
   );
+
   fireEvent.click(
     screen.getByRole("button", { name: "Create for selected group" }),
   );
@@ -277,19 +278,14 @@ it("keeps a missing or different bootstrap receipt unresolved and replays the id
   vi.stubGlobal("fetch", fetch);
   render(<Applications {...props} created={created} catalog={catalog} />);
   fireEvent.click(screen.getByRole("button", { name: "Create application" }));
-  fireEvent.click(screen.getByRole("button", { name: "List eligible groups" }));
-  fireEvent.change(await screen.findByLabelText("Administrator group"), {
-    target: { value: "mine" },
-  });
+  fireEvent.click(await screen.findByRole("button", { name: /^Choose Mine/ }));
   fireEvent.change(screen.getByLabelText("Stable application ID"), {
     target: { value: "new-model" },
   });
   fireEvent.change(screen.getByLabelText("Application name"), {
     target: { value: "New model" },
   });
-  fireEvent.click(
-    screen.getByRole("checkbox", { name: /I reviewed the workspace/ }),
-  );
+
   fireEvent.click(screen.getByRole("button", { name: "Create and open" }));
   expect(
     await screen.findByRole("heading", {

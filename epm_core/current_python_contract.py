@@ -280,11 +280,13 @@ def source_read_program_contract(function: str) -> dict:
                    "resultCurrent": {"type": "null"}, "reason": {"type": ["string", "null"]},
                    "definition": obj({"kind": {"enum": [*kinds, "MemberList"]}, "definitionId": identifier})}
     if function == PROGRAM_READ:
+        from .python_authoring_inventory import environment_authoring_schema
         arguments = obj({"programId": identifier})
         opened = {**summary, "defined": {"const": True}, "sourceText": {"type": "string"},
                   "updatedAt": {"type": "string", "format": "date-time"}}
         result = {"oneOf": [obj({"programId": identifier, "defined": {"const": False}}),
-                            obj({**owner_state, **opened}, list(opened))]}
+                            obj({**owner_state, **opened,
+                                 "environmentAuthoring":environment_authoring_schema()}, list(opened))]}
         examples = [read_example(function, {"programId": "example-ordered-source"},
             name="Open the current source by program ID",
             binding="Use the exact programId from a saved source or the authorized source list.")]
@@ -311,6 +313,7 @@ def source_read_program_contract(function: str) -> dict:
             "with a matching current rule owner. Other IDs produce defined=false. A designer can see progress of their own current automatic Validation. The latestImpactTest field summarizes the tester’s own current-scope run. The Impact section contains private before/after values for the authorized cells. Other build sections and diagnostics require separate authority.",
             "An unknown program ID returns defined=false. An empty list is a successful read under current authority.",
             "Use stateToken for a reviewed source change and sourceToken for its exact build or Test. Validation status and executable state answer different questions.",
+            "A single-source read may include environmentAuthoring for its exact environment binding. It contains inert image-bound SDK guidance, no deployment image/network information. Unavailable guidance does not establish method support; ordinary source validation still applies.",
             "Validation and latestImpactTest describe the exact current source token. An explicit Validation and any ImpactTest are visible only to their owner under current dimensional authority. The source save may expose its automatic Validation summary. Only a caller-owned current build is eligible to activate. Parameter summaries omit validation samples.",
             "A sealed validation may become stale when application revisions change. Activation and Run recheck the current source, build and authority. Refresh the catalogue and reread after PYTHON_PROGRAM_READ_AUTHORIZATION_STALE.",
         ])

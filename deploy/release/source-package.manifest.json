@@ -68,7 +68,8 @@
     "deploy/release/source-package.manifest.json",
     "deploy/release/release-manifest.schema.json",
     "deploy/release/release-manifest.example.json",
-    "deploy/release/epm_python_builder_profiles.example.json"
+    "deploy/release/epm_python_builder_profiles.example.json",
+    "deploy/python-authoring-catalog.empty.json"
   ],
   "excludedClasses": [
     "credentials",

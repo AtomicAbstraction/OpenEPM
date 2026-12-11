@@ -22,6 +22,12 @@ export function Breadcrumbs({
             {item.href ? (
               <a
                 href={item.href}
+                onFocus={(event) =>
+                  event.currentTarget.scrollIntoView?.({
+                    block: "nearest",
+                    inline: "center",
+                  })
+                }
                 onClick={(event) => {
                   if (
                     !item.onNavigate ||

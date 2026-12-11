@@ -44,7 +44,6 @@ _PROJECTION_BACKING = {
     'numeric_cell_current': 'numeric_cell_projection',
     'text_cell_current': 'text_cell_projection',
     'line_detail_current': 'line_detail_projection',
-    'generic_fact_current': 'generic_fact_projection',
     'coordinate_member': 'coordinate_member_projection',
     'coordinate_projection': 'coordinate_projection_state',
 }

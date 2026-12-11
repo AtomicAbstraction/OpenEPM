@@ -32,9 +32,18 @@ const aligned = { Account: "Hours", Period: "M01" };
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each([false, true])(
-  "opens stored Grid comparison and offers copy only with current copy capabilities (%s)",
-  async (canCopy) => {
+it.each([
+  [false, false],
+  [true, false],
+  [true, true],
+])(
+  "opens stored Grid comparison with copy capability %s and compact layout %s",
+  async (canCopy, compact) => {
+    vi.stubGlobal("matchMedia", () => ({
+      matches: compact,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
     const response = (result: unknown) => Response.json({ result });
     const paths: string[] = [];
     vi.stubGlobal(
@@ -192,7 +201,7 @@ it.each([false, true])(
       />,
     );
     const layout = await screen.findByRole("button", {
-      name: "Configure layout",
+      name: "New view",
     });
     await waitFor(() => expect(layout).toBeEnabled());
     fireEvent.click(layout);
@@ -201,22 +210,23 @@ it.each([false, true])(
     });
     await waitFor(() => expect(suggest).toBeEnabled());
     fireEvent.click(suggest);
-    const read = await screen.findByRole("button", { name: "Read grid" });
+    const read = await screen.findByRole("button", { name: "Apply layout" });
     await waitFor(() => expect(read).toBeEnabled());
     fireEvent.click(read);
     fireEvent.click(
       await screen.findByRole("button", { name: /Account Hours.*1\.00000000/ }),
     );
     const inspector = within(
-      screen.getByRole("complementary", { name: "Cell details and writeback" }),
+      screen.getByRole("complementary", { name: "Cell details" }),
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "WRITEBACK_UNAVAILABLE",
     );
     expect(inspector.getByText("Compare scenarios")).toBeVisible();
     expect(
-      inspector.getByRole("button", { name: "Submit durable writeback" }),
-    ).toBeDisabled();
+      inspector.queryByRole("button", { name: "Save changes" }),
+    ).toBeNull();
+    expect(inspector.queryByLabelText("Value", { exact: true })).toBeNull();
     fireEvent.click(inspector.getByText("Compare scenarios"));
     const opener = inspector.getByRole("button", {
       name: "Choose alternative scenario",
@@ -236,8 +246,13 @@ it.each([false, true])(
     );
     fireEvent.click(within(dialog).getByRole("button", { name: "Search" }));
     expect(
-      within(dialog).getByText("No members match this search."),
-    ).toBeVisible();
+      await within(dialog).findByRole("button", {
+        name: "Retry member search",
+      }),
+    ).toBeEnabled();
+    expect(
+      within(dialog).queryByText("No members match this search."),
+    ).toBeNull();
     expect(within(dialog).queryByText("Restricted")).toBeNull();
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -267,6 +282,14 @@ it.each([false, true])(
     fireEvent.click(setup!);
     expect(summary.parentElement).toHaveAttribute("open");
     expect(summary).toHaveFocus();
+    if (compact)
+      expect(
+        screen.queryByRole("complementary", { name: "Cell details" }),
+      ).toBeNull();
+    else
+      expect(
+        screen.getByRole("complementary", { name: "Cell details" }),
+      ).toBeInTheDocument();
     const offer = screen.getByRole("region", { name: "Compared copy source" });
     expect(offer).toHaveTextContent("alternative Approved");
     fireEvent.click(
@@ -526,7 +549,7 @@ it.each([
         }}
       />,
     );
-    const read = await screen.findByRole("button", { name: "Read grid" });
+    const read = await screen.findByRole("button", { name: "Refresh data" });
     await waitFor(() => expect(read).toBeEnabled());
     fireEvent.click(read);
     fireEvent.click(
@@ -537,7 +560,7 @@ it.each([
       }),
     );
     const inspector = within(
-      screen.getByRole("complementary", { name: "Cell details and writeback" }),
+      screen.getByRole("complementary", { name: "Cell details" }),
     );
     fireEvent.click(inspector.getByText("Compare scenarios"));
     fireEvent.change(inspector.getByLabelText("Alternative scenario ID"), {
@@ -598,9 +621,7 @@ it.each([
     fireEvent.click(compare);
     await waitFor(() => expect(refreshCatalogue).toHaveBeenCalledTimes(1));
     expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Cell details and writeback"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Cell details")).not.toBeInTheDocument();
     expect(
       screen.queryByLabelText("Calculated result provenance"),
     ).not.toBeInTheDocument();
@@ -733,12 +754,10 @@ it.each(["numeric", "missing", "stale"] as const)(
     );
     fireEvent.click(
       await dialog.findByRole("button", {
-        name: "Extra hours",
+        name: /^Extra hours(?:\s|$)/,
       }),
     );
-    fireEvent.click(
-      dialog.getByRole("button", { name: "Add selected member" }),
-    );
+
     fireEvent.click(dialog.getByRole("button", { name: "Apply selection" }));
     expect(picker).toHaveFocus();
     const run = screen.getByRole("button", { name: "Read comparison" });

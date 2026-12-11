@@ -15,6 +15,7 @@ const paths: Record<string, string> = {
   administration: "M3 7h18M3 17h18M7 4v6M17 14v6",
   search: "M16 16l6 6M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0",
   print: "M7 8V3h10v5M7 17H3V8h18v9h-4M7 13h10v8H7zM17 11h.01",
+  more: "M5 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3M12 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3M19 10.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3",
   link: "m9 15 6-6M10 7l2-2a5 5 0 0 1 7 7l-2 2M14 17l-2 2a5 5 0 0 1-7-7l2-2",
   notifications: "M6 8a6 6 0 0 1 12 0v5l3 4H3l3-4zM9 21h6",
   help: "M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20M9 8a3 3 0 0 1 6 0c0 2-3 2-3 5M12 17h.01",

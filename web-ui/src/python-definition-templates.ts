@@ -10,8 +10,7 @@ def build(context, parameters):
     # Replace the names and example calculation with your rule.
     app = context.app
     chosen = app.cube.select(app.dimension("dimension-name").member("member-name"))
-    # Increase the definition version when changing an activated rule.
-    return ApplicationRule("rule-id", 1, chosen.set(chosen.value * Ratio("2")))
+    return ApplicationRule("rule-id", chosen.set(chosen.value * Ratio("2")))
 `,
   MemberList: `from openepm import MemberListDefinition, MemberListExpression
 
@@ -22,17 +21,31 @@ def build(context, parameters):
         MemberListExpression.explicit("member-id"),
     )
 `,
-  CalculatedMember: `from openepm import CalculatedMember, CubeExpression, CubeSelection, DimensionSelection, Ratio
+  CalculatedMember: `from openepm import CalculatedMember, CubeExpression, CubeSelection, DimensionSelection, MemberListExpression, Ratio
 
 def build(context, parameters):
     # Replace the IDs and example expression with your calculation.
-    chosen = CubeSelection(context.metadata_revision, (
-        DimensionSelection.member("dimension-id", "source-member-id"),
+    # Include every cube dimension. Narrow the other selections as needed.
+    all_members = MemberListExpression({
+        "kind": "navigation", "operation": "all", "scope": "dimension",
+        "hierarchyId": None, "anchor": None,
+        "includeSelf": False, "allParents": False,
+    })
+    chosen = CubeSelection(context.metadata_revision, tuple(
+        DimensionSelection.member(axis, "source-member-id")
+        if axis == "dimension-id" else DimensionSelection.expression(axis, all_members)
+        for axis in context.app.cube.dimensions
     ))
-    # Increase the definition version when changing an activated calculation.
     return CalculatedMember(
-        "calculation-id", 1, "Calculation", "dimension-id", "target-member-id",
-        "dynamic", chosen, CubeExpression.source_amount() * Ratio("2"), "amount",
+        definition_id="calculation-id",
+        name="Calculation",
+        target_dimension_id="dimension-id",
+        target_member_id="target-member-id",
+        source_selection=chosen,
+        expression=CubeExpression.source_amount() * Ratio("2"),
+        evaluation="dynamic",
+        result_key=None,
+        result_unit="amount",
     )
 `,
 };

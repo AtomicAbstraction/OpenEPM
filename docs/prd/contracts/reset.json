@@ -1,0 +1,26 @@
+{
+  "format": "openepm-prd-function-reference-v1",
+  "functions": {
+    "workspace.reset.apply": {
+      "_family": "reset",
+      "_handlerBoundary": "isolated_migration_owner_adapter",
+      "arguments": {
+        "expiresAt": "epoch seconds from prepare",
+        "manifestDigest": "sha256 from prepare",
+        "signature": "signature from prepare"
+      },
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "apply_v2_workspace_reset"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator_and_workspace_admin_and_migration_owner",
+      "previewRequired": true,
+      "requiredCapabilities": [],
+      "result": "retained reset receipt after bounded workspace deletion",
+      "workClass": "long"
+    }
+  },
+  "scope": "reset",
+  "sourceContractDigest": "aa7cb26e46c83d880698817793430f2050fb28b0478fc4d22e194d44939f2f4d"
+}

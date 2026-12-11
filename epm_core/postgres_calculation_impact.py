@@ -260,6 +260,9 @@ def _source_reference_matches(db, scope, source_id: str,
         elif object_type=='line-detail':
             candidate_domains=['line_detail']
         for domain in candidate_domains:
+            if (domain in _FACT_OBJECT_TYPES
+                    and dependency['dependency_kind'] not in {'raw','absence_range'}):
+                continue
             total,index=indexes.get(domain,(0,{}))
             if not total:
                 continue
@@ -339,7 +342,7 @@ def process_next_calculation_impact(db, scope, *, claim_id: str,
          event['descriptor']['causalRevision'],fanout_limit + 1)).fetchall()
     if len(dependencies) > fanout_limit:
         raise ValueError('CALCULATION_IMPACT_FANOUT_LIMIT')
-    if event['descriptor']['sourceKind']=='source_replace':
+    if event['descriptor']['sourceKind'] in ('source_replace','numeric_transform'):
         matches=_source_reference_matches(db,scope,
             event['descriptor']['sourceId'],dependencies,
             {effect['domain'] for effect in event['descriptor']['effects']})

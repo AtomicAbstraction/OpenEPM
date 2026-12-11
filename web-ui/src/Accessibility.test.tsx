@@ -87,7 +87,7 @@ it("has no automatically detectable shell accessibility violations", async () =>
   await waitFor(() =>
     expect(screen.getAllByText("Pilot FP&A").length).toBeGreaterThan(0),
   );
-  await screen.findByRole("button", { name: "Grid" });
+  await screen.findByRole("button", { name: "Data views" });
   expect(await accessibilityViolations(container)).toEqual([]);
 });
 

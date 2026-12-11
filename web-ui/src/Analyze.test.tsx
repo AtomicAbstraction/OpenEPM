@@ -8,22 +8,16 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import * as exactCellMutation from "./exact-cell-mutation";
+import { ViewMemoryProvider } from "./view-memory";
 import {
   Analyze,
-  aggregateQueryIntent,
-  aggregateReadProgram,
-  aggregateRequestProgram,
   buildScanArguments,
   buildWritebackProgram,
   canOpenSavedGrid,
   collectAnalyzeDimensions,
   collectAnalyzeMembers,
-  collectGenericTables,
   collectSavedGrids,
   cubeViewRowsToCells,
-  genericSnapshotArguments,
-  genericTableListArguments,
-  genericValueText,
   gridDensityStorageKey,
   gridKeyTarget,
   hasResolvedNextPage,
@@ -34,12 +28,72 @@ import {
   cellClass,
   cellPresence,
   cellValue,
+  ExactGridNumber,
+  GridCellValue,
   savedGridDeleteProgram,
   savedGridListArguments,
   savedGridSaveProgram,
 } from "./Analyze";
 import { operationAdmissionResponse } from "./test-setup";
 import { unsavedWorkSnapshot } from "./unsaved-work";
+import { canonicalProgramDigest } from "./canonical-program-digest";
+
+it.each([
+  "9007199254740993.12345678",
+  "-0.00000001",
+  "+1250000.00000000",
+  "0001234.00000000",
+  "0",
+  "-0.00000000",
+  "1e-8",
+  "not a decimal",
+  "",
+])("preserves exact numeric text for display and selection: %s", (value) => {
+  const view = render(<ExactGridNumber value={value} />);
+  expect(view.container.textContent).toBe(value);
+});
+
+it("keeps separate source values, missing values and empty text distinct in the grid", () => {
+  const value = (
+    text: string | null,
+    unit: string | Record<string, unknown>,
+  ) => ({
+    present: text !== null,
+    value: text,
+    unit,
+    origin: "input",
+    currentness: "current",
+    resultStateToken: null,
+  });
+  const cell = {
+    members: {},
+    kind: "text" as const,
+    layerValues: {
+      raw: [value("9007199254740993.12345678", "amount"), value("", "text")],
+      calculated: [value(null, "amount"), value("1.20", { memberId: "CHF" })],
+    },
+  };
+  const view = render(<GridCellValue cell={cell} />);
+  const sources = view.container.querySelectorAll(".grid-source-layer");
+  expect(sources).toHaveLength(2);
+  expect(sources[0]).toHaveTextContent(
+    "Raw: 9007199254740993.12345678Empty text",
+  );
+  expect(sources[1]).toHaveTextContent("Calculated: Missing1.20 CHF");
+});
+
+function gridLayoutEntry() {
+  return (
+    screen.queryByRole("button", { name: "Edit layout" }) ||
+    screen.getByRole("button", { name: "New view" })
+  );
+}
+
+function showViewLibrary() {
+  const views = screen.queryByRole("button", { name: "Views" });
+  if (views?.getAttribute("aria-expanded") === "false") fireEvent.click(views);
+  expect(screen.getByRole("region", { name: "Saved views" })).toBeVisible();
+}
 
 it("waits for the catalogue and describes omitted metadata reads without a permission claim", () => {
   const fetch = vi.fn();
@@ -138,9 +192,9 @@ it.each(["initial mount", "application switch"])(
     );
     if (entry === "application switch") {
       await waitFor(() =>
-        expect(screen.getByLabelText("Value semantics")).toHaveValue("own"),
+        expect(screen.getByLabelText("Values to show")).toHaveValue("own"),
       );
-      fireEvent.change(screen.getByLabelText("Value semantics"), {
+      fireEvent.change(screen.getByLabelText("Values to show"), {
         target: { value: "stored" },
       });
       view.rerender(
@@ -155,9 +209,9 @@ it.each(["initial mount", "application switch"])(
       <Analyze app={currentApp} catalog={catalog} index={1} subject="owner" />,
     );
     await waitFor(() =>
-      expect(screen.getByLabelText("Value semantics")).toHaveValue("own"),
+      expect(screen.getByLabelText("Values to show")).toHaveValue("own"),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+    fireEvent.click(gridLayoutEntry());
     await waitFor(() =>
       expect(screen.getAllByRole("option", { name: "Account" })).toHaveLength(
         2,
@@ -186,8 +240,8 @@ it.each(["initial mount", "application switch"])(
       dialog.getByRole("button", { name: "Add checked members" }),
     );
     fireEvent.click(dialog.getByRole("button", { name: "Apply selection" }));
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
     await waitFor(() =>
       expect(
         calls.filter(
@@ -229,8 +283,8 @@ it("preserves an explicit read policy across catalogue loading, grant refresh an
   const view = render(
     <Analyze app={savedViewApp} catalog={catalog} index={0} subject="owner" />,
   );
-  expect(screen.getByLabelText("Value semantics")).toHaveValue("own");
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  expect(screen.getByLabelText("Values to show")).toHaveValue("own");
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "stored" },
   });
   view.rerender(
@@ -244,8 +298,8 @@ it("preserves an explicit read policy across catalogue loading, grant refresh an
       subject="owner"
     />,
   );
-  expect(screen.getByLabelText("Value semantics")).toHaveValue("stored");
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  expect(screen.getByLabelText("Values to show")).toHaveValue("stored");
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "effective" },
   });
   view.rerender(
@@ -259,7 +313,7 @@ it("preserves an explicit read policy across catalogue loading, grant refresh an
   view.rerender(
     <Analyze app={savedViewApp} catalog={catalog} index={0} subject="owner" />,
   );
-  expect(screen.getByLabelText("Value semantics")).toHaveValue("effective");
+  expect(screen.getByLabelText("Values to show")).toHaveValue("effective");
   expect(screen.getByLabelText("Grid read unavailable")).toHaveTextContent(
     "Choose a current active binding",
   );
@@ -322,7 +376,7 @@ it("discards old dimension evidence after an in-place grant change", async () =>
       subject="reader"
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() =>
     expect(
       screen.getAllByRole("option", { name: "Current dimension" }),
@@ -629,12 +683,8 @@ it("applies an ordered axis member selection to the canonical resolved read", as
     />,
   );
 
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Configure layout" }),
-    ).toBeEnabled(),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  await waitFor(() => expect(gridLayoutEntry()).toBeEnabled());
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() => expect(screen.getByLabelText("Rows")).toBeEnabled());
   fireEvent.change(screen.getByLabelText("Rows"), {
     target: { value: "Account" },
@@ -663,7 +713,7 @@ it("applies an ordered axis member selection to the canonical resolved read", as
   fireEvent.click(
     within(chooser).getByRole("button", { name: "Apply selection" }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(
       calls.some((call) => call.function === "facts.cube.resolved.read"),
@@ -746,6 +796,7 @@ it("preserves governed origin, currentness, unit, state and lineage", () => {
     resolvedRowsToCells({
       snapshot: { commitRevision: 29 },
       presentation: {
+        memberOrder: { Account: ["GrossProfit"] },
         pageSize: 100,
         suppression: { missing: false, zero: false },
         rowCount: 1,
@@ -783,6 +834,7 @@ it("keeps resolved text zero and empty text typed as text", () => {
   const page = {
     snapshot: { commitRevision: 29 },
     presentation: {
+      memberOrder: { Account: ["0", "empty"] },
       pageSize: 2,
       suppression: { missing: false, zero: true },
       rowCount: 2,
@@ -877,20 +929,6 @@ it("reads complete Analyze discovery catalogues beyond former caps", async () =>
   });
   expect(members.rows).toHaveLength(10100);
 
-  let tablePage = 0;
-  const tables = await collectGenericTables(async () => {
-    const current = tablePage++;
-    return {
-      rows: Array.from({ length: 100 }, (_unused, row) => ({
-        table_id: `t-${current}-${row}`,
-        name: "Table",
-        status: "Active",
-      })),
-      nextAfterTableId: current === 10 ? null : `t-cursor-${current + 1}`,
-    };
-  });
-  expect(tables.rows).toHaveLength(1100);
-
   let gridPage = 0;
   const grids = await collectSavedGrids(async () => {
     const current = gridPage++;
@@ -912,9 +950,10 @@ it("reads complete Analyze discovery catalogues beyond former caps", async () =>
 
 it("rejects malformed, repeated, duplicate, and drifting Analyze continuations", async () => {
   await expect(
-    collectGenericTables(async () => ({
+    collectAnalyzeDimensions(async () => ({
       rows: [],
-      nextAfterTableId: "" as never,
+      nextAfterDimensionId: "" as never,
+      metadataRevision: 1,
     })),
   ).rejects.toThrow("cursor is invalid");
   let page = 0;
@@ -999,6 +1038,7 @@ it("scopes grid density to identity and application without changing data", asyn
       subject="owner@example.com"
     />,
   );
+  fireEvent.click(gridLayoutEntry());
   const compact = await screen.findByRole("button", {
     name: "Use compact grid",
   });
@@ -1092,7 +1132,7 @@ it("defers effective binding discovery until effective semantics are selected", 
     expect(functionsCalled).toContain("metadata.dimension.list"),
   );
   expect(functionsCalled).not.toContain("facts.cube.resolved.binding.list");
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "effective" },
   });
   await waitFor(() =>
@@ -1103,8 +1143,151 @@ it("defers effective binding discovery until effective semantics are selected", 
       `active-binding:${"a".repeat(64)}`,
     ),
   );
-  expect(screen.getByLabelText("Value semantics")).toHaveValue("effective");
+  expect(screen.getByLabelText("Values to show")).toHaveValue("effective");
 });
+
+it.each(["complete", "refused", "departed"])(
+  "handles %s binding continuation without exposing a partial list",
+  async (outcome) => {
+    const binding = (index: number) => ({
+      bindingId: `binding-${String(index).padStart(3, "0")}`,
+      stateToken: index === 100 ? "b".repeat(64) : "a".repeat(64),
+      bindingDigest: "d".repeat(64),
+      metadataRevision: 11,
+      stages: [{ stageId: "total", kind: "hierarchy_node" }],
+    });
+    const firstPage = Array.from({ length: 100 }, (_, index) => binding(index));
+    const last = binding(100);
+    const pages: unknown[] = [];
+    const reads: any[] = [];
+    let finishSecond!: (value: Response) => void;
+    let secondSignal: AbortSignal | undefined;
+    const response = (result: unknown) => Response.json({ result });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        if (program.function === "metadata.dimension.list")
+          return savedViewDimensions();
+        if (program.function === "metadata.member.list")
+          return response({
+            rows: [{ member_id: "member", name: "Member", status: "Active" }],
+            metadataRevision: 11,
+            nextAfterMemberId: null,
+          });
+        if (program.function === "facts.cube.resolved.binding.list") {
+          pages.push(program.arguments);
+          if (!program.arguments.afterBindingId)
+            return response({
+              bindings: firstPage,
+              nextAfterBindingId: "binding-099",
+            });
+          expect(program.arguments).toEqual({
+            limit: 100,
+            afterBindingId: "binding-099",
+          });
+          secondSignal = init?.signal as AbortSignal;
+          return new Promise<Response>((resolve) => {
+            finishSecond = resolve;
+          });
+        }
+        expect(program.function).toBe("facts.cube.resolved.read");
+        reads.push(program);
+        return response({
+          rows: [],
+          snapshot: { commitRevision: 20 },
+          stages: [],
+          presentation: {
+            pageSize: 100,
+            rowCount: 0,
+            suppression: { missing: false, zero: false },
+          },
+        });
+      }),
+    );
+    render(
+      <Analyze
+        app={savedViewApp}
+        catalog={{
+          ...savedViewCatalog(),
+          functions: {
+            "metadata.dimension.list": {},
+            "metadata.member.list": {},
+            "facts.cube.resolved.read": {},
+            "facts.cube.resolved.binding.list": {},
+          },
+        }}
+        index={0}
+        subject="owner"
+      />,
+    );
+    fireEvent.click(gridLayoutEntry());
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Suggest layout" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+    await waitFor(() => expect(reads).toHaveLength(1));
+    fireEvent.change(screen.getByLabelText("Values to show"), {
+      target: { value: "effective" },
+    });
+    await waitFor(() => expect(finishSecond).toBeTypeOf("function"));
+    expect(screen.getByLabelText("Effective binding")).toBeDisabled();
+    expect(screen.queryByRole("option", { name: /binding-000/ })).toBeNull();
+    expect(reads).toHaveLength(1);
+    if (outcome === "refused") {
+      await act(async () =>
+        finishSecond(Response.json({ code: "ACCESS_DENIED" }, { status: 403 })),
+      );
+      await waitFor(() =>
+        expect(screen.getByLabelText("Effective binding")).toBeEnabled(),
+      );
+      expect(
+        within(screen.getByLabelText("Effective binding")).getAllByRole(
+          "option",
+        ),
+      ).toHaveLength(1);
+      expect(reads).toHaveLength(1);
+      return;
+    }
+    if (outcome === "departed") {
+      fireEvent.change(screen.getByLabelText("Values to show"), {
+        target: { value: "own" },
+      });
+      await waitFor(() => expect(reads).toHaveLength(2));
+      expect(secondSignal?.aborted).toBe(true);
+      await act(async () =>
+        finishSecond(
+          response({ bindings: [last], nextAfterBindingId: "binding-100" }),
+        ),
+      );
+      expect(pages).toHaveLength(2);
+      expect(reads).toHaveLength(2);
+      expect(reads[1].arguments.source.semantics).toBe("own");
+      expect(screen.queryByLabelText("Effective binding")).toBeNull();
+      return;
+    }
+    await act(async () =>
+      finishSecond(response({ bindings: [last], nextAfterBindingId: null })),
+    );
+    await waitFor(() => expect(reads).toHaveLength(2));
+    expect(pages).toEqual([
+      { limit: 100 },
+      { limit: 100, afterBindingId: "binding-099" },
+    ]);
+    fireEvent.change(screen.getByLabelText("Effective binding"), {
+      target: { value: `${last.bindingId}:${last.stateToken}` },
+    });
+    await waitFor(() => expect(reads).toHaveLength(3));
+    expect(reads[2].arguments.source).toMatchObject({
+      semantics: "effective",
+      bindingId: last.bindingId,
+      bindingStateToken: last.stateToken,
+    });
+  },
+);
 
 it("preserves shared saved-grid list and current-save contracts", () => {
   expect(savedGridListArguments()).toEqual({ limit: 100 });
@@ -1188,59 +1371,6 @@ it("preserves shared saved-grid list and current-save contracts", () => {
   ).toBe(true);
 });
 
-it("builds the qualified exact aggregate request and page contracts", () => {
-  const query = aggregateQueryIntent(
-    [
-      { dimension_id: "Account", model_role: "Account" },
-      { dimension_id: "Period", model_role: "Period" },
-      { dimension_id: "Scenario", model_role: "Scenario" },
-      { dimension_id: "Channel", model_role: "Custom" },
-      { dimension_id: "Currency", model_role: "Currency" },
-    ],
-    "Account",
-    "Period",
-    { Scenario: "Actual" },
-    ["SumAmount", "CountPresent"],
-  );
-  expect(query).toEqual({
-    source: "raw_numeric",
-    grain: {
-      inputDimensions: ["Account", "Period", "Scenario", "Channel"],
-      groupBy: ["Account", "Period"],
-      reduceDimensions: ["Channel"],
-    },
-    selectors: {
-      Scenario: { kind: "Members", memberIds: ["Actual"] },
-    },
-    measures: [{ kind: "SumAmount" }, { kind: "CountPresent" }],
-    missing: "exclude",
-    aggregation: "unique_coordinate_sum",
-  });
-  expect(aggregateRequestProgram(query, 100)).toEqual({
-    languageVersion: 2,
-    function: "facts.cube.aggregate.request",
-    arguments: { query, limits: { pageSize: 100 } },
-  });
-  expect(aggregateReadProgram("query-1", 100, "cursor-2")).toEqual({
-    languageVersion: 2,
-    function: "facts.cube.aggregate.read",
-    arguments: { queryId: "query-1", pageSize: 100, cursor: "cursor-2" },
-  });
-  expect(() =>
-    aggregateQueryIntent(
-      [
-        { dimension_id: "Account", model_role: "Account" },
-        { dimension_id: "Period", model_role: "Period" },
-        { dimension_id: "Scenario", model_role: "Scenario" },
-      ],
-      "Account",
-      "Period",
-      {},
-      ["SumAmount"],
-    ),
-  ).toThrow("Fix non-custom dimensions before reduction: Scenario.");
-});
-
 it("moves keyboard focus within bounded grid coordinates", () => {
   expect(gridKeyTarget("ArrowRight", 1, 1, 3, 4)).toEqual({
     row: 1,
@@ -1266,6 +1396,7 @@ it("labels only exact current materialized empty evidence as empty", () => {
   const emptyPage = {
     snapshot: { commitRevision: 29 },
     presentation: {
+      memberOrder: { Account: [] },
       pageSize: 100,
       suppression: { missing: false, zero: false },
       rowCount: 0,
@@ -1337,158 +1468,6 @@ it("maps saved-view suppression to explicit server inclusion flags", () => {
     includeMissing: true,
     includeZero: false,
   });
-});
-
-it("preserves the generic-fact read contracts", () => {
-  expect(genericTableListArguments()).toEqual({
-    afterTableId: null,
-    limit: 100,
-  });
-  expect(genericTableListArguments("table-1")).toEqual({
-    afterTableId: "table-1",
-    limit: 100,
-  });
-  expect(genericSnapshotArguments("table-1")).toEqual({
-    tableId: "table-1",
-    cursor: null,
-    limit: 100,
-  });
-  expect(genericSnapshotArguments("table-1", "cursor-2")).toEqual({
-    tableId: "table-1",
-    cursor: "cursor-2",
-    limit: 100,
-  });
-  expect(genericValueText({ amount: "1.25000000" })).toBe(
-    '{"amount":"1.25000000"}',
-  );
-});
-
-it("reads generic facts through unchanged authorized V2 programs", async () => {
-  const calls: Array<{
-    program: { function: string; arguments: Record<string, unknown> };
-  }> = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body));
-      calls.push(body);
-      if (body.program.function === "metadata.dimension.list")
-        return new Response(
-          JSON.stringify({
-            result: {
-              rows: [],
-              nextAfterDimensionId: null,
-              metadataRevision: 11,
-            },
-          }),
-        );
-      if (body.program.function === "facts.generic.table.list")
-        return new Response(
-          JSON.stringify({
-            result: {
-              rows: [
-                {
-                  table_id: "rates",
-                  name: "External rates",
-                  status: "Active",
-                },
-              ],
-              nextAfterTableId: null,
-            },
-          }),
-        );
-      return new Response(
-        JSON.stringify({
-          result: {
-            rows: [
-              {
-                series_key: "USD:FY27:P1",
-                value: { amount: "1.25000000" },
-                change_id: "change-9",
-                last_revision: 14,
-              },
-            ],
-            nextCursor: null,
-            snapshotRevision: 14,
-          },
-        }),
-      );
-    }),
-  );
-
-  render(
-    <Analyze
-      app={{
-        workspaceId: "ws",
-        applicationId: "app",
-        name: "Plan",
-        status: "active",
-      }}
-      catalog={{
-        applicationAccess: {
-          role: "Administrator",
-          workspaceAdministrator: true,
-        },
-        enabledCapabilities: [],
-        functions: {
-          "metadata.dimension.list": {},
-          "metadata.member.list": {},
-          "facts.generic.table.list": {},
-          "facts.generic.value.snapshot.scan": {},
-        },
-        revisions: {
-          metadata: 11,
-          data: 14,
-          policy: 1,
-          security: 1,
-          commit: 14,
-        },
-      }}
-      index={0}
-      subject="owner"
-    />,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  expect(
-    screen.getByRole("button", { name: "KPI" }),
-  ).toHaveAccessibleDescription(/Read the grid/);
-  expect(
-    screen.getByRole("button", { name: "Chart" }),
-  ).toHaveAccessibleDescription(/Read the grid/);
-  await waitFor(() =>
-    expect(screen.getByLabelText("Generic fact table")).toHaveValue("rates"),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-  await waitFor(() =>
-    expect(screen.getByLabelText("Generic facts")).toHaveTextContent(
-      "USD:FY27:P1",
-    ),
-  );
-  expect(screen.getByLabelText("Generic facts")).toHaveTextContent(
-    '{"amount":"1.25000000"}',
-  );
-  expect(screen.getByLabelText("Generic facts")).toHaveTextContent(
-    "1 current records",
-  );
-  expect(screen.getByLabelText("Generic facts")).not.toHaveTextContent(
-    "source snapshot 14",
-  );
-  expect(calls).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        program: expect.objectContaining({
-          function: "facts.generic.table.list",
-          arguments: { afterTableId: null, limit: 100 },
-        }),
-      }),
-      expect.objectContaining({
-        program: expect.objectContaining({
-          function: "facts.generic.value.snapshot.scan",
-          arguments: { tableId: "rates", cursor: null, limit: 100 },
-        }),
-      }),
-    ]),
-  );
 });
 
 it("preserves exact Add and Clear writeback literals", () => {
@@ -1606,15 +1585,12 @@ it("reads and saves shared grid definitions through unchanged governed contracts
       return new Response(
         JSON.stringify({
           result: {
-            gridId: "actual-by-period",
+            gridId: body.program.arguments.gridId,
             stateToken: "c".repeat(64),
             name: "Actual by period",
-            definition: viewDefinition({
-              id: "actual-by-period",
-              name: "Actual by period",
-            }),
+            definition: body.program.arguments.definition,
             metadataRevision: 11,
-            canonicalDigest: "digest-1",
+            canonicalDigest: "d".repeat(64),
           },
         }),
       );
@@ -1654,20 +1630,22 @@ it("reads and saves shared grid definitions through unchanged governed contracts
     />,
   );
   await waitFor(() => expect(screen.getByLabelText("Rows")).toHaveValue(""));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  const createdId = (screen.getByTestId("saved-view-id") as HTMLInputElement)
+    .value;
+  expect(createdId).toMatch(/^view-[0-9a-f-]{36}$/);
   fireEvent.change(screen.getByLabelText("Rows"), {
     target: { value: "Account" },
   });
   fireEvent.change(screen.getByLabelText("Columns"), {
     target: { value: "Period" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Refresh views" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
   await waitFor(() =>
     expect(screen.getByText("0 saved views")).toBeInTheDocument(),
   );
-  fireEvent.click(screen.getByText("Save current view"));
-  fireEvent.change(screen.getByLabelText("Stable grid ID"), {
-    target: { value: "actual-by-period" },
-  });
   fireEvent.change(screen.getByLabelText("Display name"), {
     target: { value: "Actual by period" },
   });
@@ -1699,9 +1677,9 @@ it("reads and saves shared grid definitions through unchanged governed contracts
             languageVersion: 2,
             function: "grid.definition.save",
             arguments: {
-              gridId: "actual-by-period",
+              gridId: createdId,
               definition: viewDefinition({
-                id: "actual-by-period",
+                id: createdId,
                 name: "Actual by period",
               }),
               expectedMetadataRevision: 11,
@@ -1809,21 +1787,21 @@ it("uses the shared two-pane chooser instead of a native POV member dropdown", a
     target: { value: "Period" },
   });
   expect(
-    screen.queryByRole("combobox", { name: "Entity point of view" }),
+    screen.queryByRole("combobox", { name: /^Entity .*point of view$/ }),
   ).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Entity point of view" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: /^Entity .*point of view$/ }),
+  );
   const dialog = await screen.findByRole("dialog", {
     name: "Choose one Entity member",
   });
   fireEvent.click(within(dialog).getByRole("button", { name: /Germany/ }));
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: "Add selected member" }),
-  );
+
   fireEvent.click(
     within(dialog).getByRole("button", { name: "Apply selection" }),
   );
   expect(
-    screen.getByRole("button", { name: "Entity point of view" }),
+    screen.getByRole("button", { name: /^Entity .*point of view$/ }),
   ).toHaveTextContent("Germany");
 });
 
@@ -1993,9 +1971,13 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
       onRefreshCatalog={refreshCatalogue}
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Refresh views" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
   await waitFor(() =>
-    expect(screen.getByLabelText("Saved view")).toHaveValue("forecast-grid"),
+    expect(screen.getByRole("radio", { checked: true })).toHaveAttribute(
+      "value",
+      "forecast-grid",
+    ),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
   expect(screen.getByLabelText("Opened grid layout")).toHaveTextContent(
@@ -2004,9 +1986,10 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
   expect(screen.getByLabelText("Opened grid layout")).not.toHaveTextContent(
     "forecast.calculated",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
   await waitFor(() =>
-    expect(screen.getByText("125.00000000")).toBeInTheDocument(),
+    expect(
+      screen.getByRole("button", { name: /\. 125\.00000000$/ }),
+    ).toBeInTheDocument(),
   );
   expect(
     screen.getByLabelText("Calculated result context"),
@@ -2020,7 +2003,7 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
   expect(screen.getByLabelText("Grid snapshot status")).toHaveTextContent(
     "1 loaded cells",
   );
-  expect(screen.queryByText("No snapshot read")).not.toBeInTheDocument();
+  expect(screen.queryByText("No values loaded")).not.toBeInTheDocument();
   fireEvent.click(
     screen.getByRole("button", {
       name: /Account Revenue, Entity CH, Period P1, Scenario Forecast/,
@@ -2028,7 +2011,7 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
   );
   expect(
     screen.getByRole("complementary", {
-      name: "Cell details and writeback",
+      name: "Cell details",
     }),
   ).toHaveTextContent("Calculated result details");
   expect(
@@ -2038,14 +2021,14 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
     screen.getByLabelText("Calculated result provenance"),
   ).toHaveTextContent("Matches at read");
   expect(
-    screen.queryByRole("button", { name: "Submit durable writeback" }),
+    screen.queryByRole("button", { name: "Save changes" }),
   ).not.toBeInTheDocument();
   await waitFor(() =>
-    expect(
-      screen.getByLabelText("Authoritative editability decision"),
-    ).not.toHaveTextContent("CALCULATED_RESULT_READ_ONLY"),
+    expect(screen.getByLabelText("Cell editability")).not.toHaveTextContent(
+      "CALCULATED_RESULT_READ_ONLY",
+    ),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Close writeback" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close cell details" }));
   canInspect = false;
   fireEvent.click(
     screen.getByRole("button", {
@@ -2053,16 +2036,16 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
     }),
   );
   expect(await screen.findByRole("alert")).toHaveTextContent(/access|grant/i);
-  expect(screen.queryAllByText("125.00000000")).toHaveLength(0);
+  expect(
+    screen.queryAllByRole("button", { name: /\. 125\.00000000$/ }),
+  ).toHaveLength(0);
   expect(
     screen.queryByLabelText("Calculated result context"),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByLabelText("Calculated result provenance"),
   ).not.toBeInTheDocument();
-  expect(
-    screen.queryByLabelText("Cell details and writeback"),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Cell details")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
   expect(screen.getByLabelText("Grid snapshot status")).not.toHaveTextContent(
     "1 loaded cells",
@@ -2072,8 +2055,10 @@ it("opens an exact multi-axis calculated grid through the existing scan contract
     calls.filter(({ program }) => program.function === "facts.cube.scan"),
   ).toEqual([]);
   canInspect = true;
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-  expect(await screen.findByText("125.00000000")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
+  expect(
+    await screen.findByRole("button", { name: /\. 125\.00000000$/ }),
+  ).toBeVisible();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(calls).toEqual(
     expect.arrayContaining([
@@ -2167,230 +2152,14 @@ it("opens the exact digest-pinned grid supplied by a workflow destination", asyn
     />,
   );
   await waitFor(() => expect(calls).toContain("grid.definition.read"));
-  expect(screen.getByLabelText("Current grid layout")).toHaveTextContent(
+  fireEvent.click(gridLayoutEntry());
+  expect(screen.getByRole("group", { name: "Rows" })).toHaveTextContent(
     "Account",
   );
-  expect(screen.getByLabelText("Current grid layout")).toHaveTextContent(
+  expect(screen.getByRole("group", { name: "Columns" })).toHaveTextContent(
     "Period",
   );
 });
-
-it.each(["cancellation", "incompatible amount measure"])(
-  "reports durable aggregate %s through the native contract",
-  async (outcome) => {
-    const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
-    let ratioRefused = false;
-    vi.stubGlobal(
-      "confirm",
-      vi.fn(() => true),
-    );
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const path = String(input);
-        const body = JSON.parse(String(init?.body)) as Record<
-          string,
-          unknown
-        > & {
-          program: { function: string; arguments: Record<string, unknown> };
-        };
-        calls.push({ path, body });
-        if (body.program.function === "metadata.dimension.list")
-          return new Response(
-            JSON.stringify({
-              result: {
-                rows: [
-                  {
-                    dimension_id: "Account",
-                    name: "Account",
-                    model_role: "Account",
-                    status: "Active",
-                  },
-                  {
-                    dimension_id: "Period",
-                    name: "Period",
-                    model_role: "Period",
-                    status: "Active",
-                  },
-                ],
-                nextAfterDimensionId: null,
-                metadataRevision: 11,
-              },
-            }),
-          );
-        if (body.program.function === "facts.cube.aggregate.request")
-          return new Response(
-            JSON.stringify({ result: { queryId: "query-1", status: "ready" } }),
-          );
-        if (body.program.function === "facts.cube.aggregate.read")
-          return new Response(
-            JSON.stringify({
-              result: {
-                queryId: "query-1",
-                status: ratioRefused ? "failed" : "running",
-                ...(ratioRefused
-                  ? { errorCode: "CUBE_AGGREGATE_AMOUNT_MEASURE_REQUIRED" }
-                  : {}),
-              },
-            }),
-          );
-        return new Response(
-          JSON.stringify({
-            result: { queryId: "query-1", status: "cancel_requested" },
-          }),
-        );
-      }),
-    );
-
-    render(
-      <Analyze
-        app={{
-          workspaceId: "ws",
-          applicationId: "app",
-          name: "Plan",
-          status: "active",
-        }}
-        catalog={{
-          applicationAccess: {
-            role: "Administrator",
-            workspaceAdministrator: true,
-          },
-          enabledCapabilities: [],
-          functions: {
-            "metadata.dimension.list": {},
-            "metadata.member.list": {},
-            "facts.cube.aggregate.request": {},
-            "facts.cube.aggregate.read": {},
-            "facts.cube.aggregate.cancel": {},
-          },
-          revisions: {
-            metadata: 11,
-            data: 9,
-            policy: 1,
-            security: 1,
-            commit: 9,
-          },
-        }}
-        index={0}
-        subject="owner"
-      />,
-    );
-    await waitFor(() =>
-      expect(screen.getByLabelText("Rows")).toHaveTextContent("Account"),
-    );
-    fireEvent.change(screen.getByLabelText("Rows"), {
-      target: { value: "Account" },
-    });
-    fireEvent.change(screen.getByLabelText("Columns"), {
-      target: { value: "Period" },
-    });
-    fireEvent.click(screen.getByText("Aggregate large cube selections"));
-    fireEvent.click(
-      screen.getByLabelText("I reviewed this exact aggregate query"),
-    );
-    const aggregateRequest = screen.getByRole("button", {
-      name: "Request durable aggregate",
-    });
-    await waitFor(() => expect(aggregateRequest).toBeEnabled());
-    fireEvent.click(aggregateRequest);
-    await waitFor(() =>
-      expect(screen.getByText(/Aggregate request · ready/)).toHaveAttribute(
-        "role",
-        "status",
-      ),
-    );
-    expect(screen.queryByText("query-1")).not.toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Aggregate query ID"),
-    ).not.toBeInTheDocument();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByText(/Aggregate request · running/),
-      ).toBeInTheDocument(),
-    );
-    expect(
-      screen.queryByLabelText("Aggregate results"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/CubeAggregateTechnical/),
-    ).not.toBeInTheDocument();
-    if (outcome === "incompatible amount measure") {
-      ratioRefused = true;
-      fireEvent.click(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      );
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        "This query includes ratios. Select Count present alone to count cells, or calculate the rate from its underlying quantities.",
-      );
-      expect(screen.getByText("Aggregate request · failed")).toHaveAttribute(
-        "role",
-        "status",
-      );
-      expect(
-        screen.queryByLabelText("Aggregate results"),
-      ).not.toBeInTheDocument();
-      expect(
-        calls.filter(
-          ({ body }) =>
-            (body.program as { function?: string })?.function ===
-            "facts.cube.aggregate.request",
-        ),
-      ).toHaveLength(1);
-      return;
-    }
-    fireEvent.click(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "Request cancellation" }),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByText(/Aggregate request · cancel_requested/),
-      ).toHaveAttribute("role", "status"),
-    );
-    expect(calls).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          path: "/api/aggregate",
-          body: expect.objectContaining({
-            confirmed: true,
-            program: expect.objectContaining({
-              function: "facts.cube.aggregate.request",
-              arguments: expect.objectContaining({ limits: { pageSize: 100 } }),
-            }),
-          }),
-        }),
-        expect.objectContaining({
-          path: "/api/aggregate",
-          body: expect.objectContaining({
-            program: {
-              languageVersion: 2,
-              function: "facts.cube.aggregate.read",
-              arguments: { queryId: "query-1", pageSize: 100 },
-            },
-          }),
-        }),
-        expect.objectContaining({
-          path: "/api/aggregate",
-          body: expect.objectContaining({
-            confirmed: true,
-            program: {
-              languageVersion: 2,
-              function: "facts.cube.aggregate.cancel",
-              arguments: { queryId: "query-1" },
-            },
-          }),
-        }),
-      ]),
-    );
-  },
-);
 
 it("reads the authorized metadata and cube through unchanged V2 programs", async () => {
   const calls: Array<Record<string, unknown>> = [];
@@ -2510,6 +2279,11 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
           "facts.numeric.batch": {},
           "facts.text.batch": {},
           "facts.cell.editability.read": {},
+          "facts.cube.scan": {},
+          "facts.cube.resolved.read": {},
+          "facts.cube.aggregate.request": {},
+          "facts.cube.aggregate.read": {},
+          "facts.cube.aggregate.cancel": {},
         },
         revisions: {
           metadata: 11,
@@ -2526,12 +2300,11 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
       }}
     />,
   );
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Configure layout" }),
-    ).toBeEnabled(),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  await waitFor(() => expect(gridLayoutEntry()).toBeEnabled());
+  fireEvent.click(gridLayoutEntry());
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "stored" },
+  });
   expect(
     screen.getByRole("complementary", {
       name: "Pages, rows, columns and filters",
@@ -2544,11 +2317,13 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
-    expect(screen.getByText("0.00000000")).toBeInTheDocument(),
+    expect(
+      screen.getByRole("button", { name: /\. 0\.00000000$/ }),
+    ).toBeInTheDocument(),
   );
   fireEvent.click(
     screen.getByRole("button", {
@@ -2558,33 +2333,35 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
   await waitFor(() =>
     expect(
       screen.getByRole("complementary", {
-        name: "Cell details and writeback",
+        name: "Cell details",
       }),
     ).toHaveTextContent("Present numeric zero"),
   );
   expect(
     screen.getByRole("complementary", {
-      name: "Cell details and writeback",
+      name: "Cell details",
     }),
   ).not.toHaveTextContent("change-1");
-  expect(
-    screen.getByRole("heading", { name: "Details and exact writeback" }),
-  ).toHaveFocus();
+  expect(screen.getByRole("heading", { name: "Cell details" })).toHaveFocus();
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Close writeback" }),
+      screen.getByRole("button", { name: "Close cell details" }),
     ).toBeEnabled(),
   );
-  expect(
-    screen.getByLabelText("Authoritative editability decision"),
-  ).not.toHaveTextContent("PLANNING_INTERSECTION_LOCKED");
-  expect(
-    screen.getByRole("button", { name: "Submit durable writeback" }),
-  ).toBeDisabled();
+  expect(screen.getByLabelText("Cell editability")).not.toHaveTextContent(
+    "PLANNING_INTERSECTION_LOCKED",
+  );
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
   fireEvent.change(screen.getByLabelText("Value"), {
     target: { value: "12.50000000" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Close writeback" }));
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "own" },
+  });
+  expect(acceptTransition).toBeTypeOf("function");
+  expect(screen.getByLabelText("Values to show")).toHaveValue("stored");
+  expect(screen.getByLabelText("Value")).toHaveValue("12.50000000");
+  fireEvent.click(screen.getByRole("button", { name: "Close cell details" }));
   expect(screen.getByLabelText("Value")).toHaveValue("12.50000000");
   expect(
     screen.getByRole("button", {
@@ -2594,22 +2371,22 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
   expect(acceptTransition).toBeTypeOf("function");
   act(() => acceptTransition?.());
   expect(
-    screen.queryByRole("complementary", { name: "Cell details and writeback" }),
+    screen.queryByRole("complementary", { name: "Cell details" }),
   ).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "KPI" }));
-  expect(screen.getByLabelText("Snapshot KPI cards")).toHaveTextContent(
-    "Revenue · P1",
-  );
-  expect(screen.getByLabelText("Snapshot KPI cards")).toHaveTextContent(
-    "0.00000000",
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Chart" }));
-  expect(screen.getByLabelText("Snapshot value chart")).toHaveTextContent(
-    "Labels retain the exact values from the current authorized read",
-  );
-  expect(screen.getByLabelText("Snapshot value chart")).toHaveTextContent(
-    "0.00000000",
-  );
+  for (const name of ["Grid", "KPI", "Chart", "Generic facts"]) {
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  }
+  expect(
+    screen.queryByText("Aggregate large cube selections"),
+  ).not.toBeInTheDocument();
+  expect(
+    calls.some((call) =>
+      (call.program as { function: string }).function.startsWith(
+        "facts.cube.aggregate.",
+      ),
+    ),
+  ).toBe(false);
+  expect(screen.getByRole("grid", { name: "Pivot results" })).toBeVisible();
   const scan = calls.find(
     (call) =>
       (call.program as { function: string }).function === "facts.cube.scan",
@@ -2627,19 +2404,20 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
       arguments: { members: { Scenario: "Actual" }, limit: 100 },
     },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Grid" }));
   denyGrid = true;
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
   await waitFor(() =>
     expect(screen.getByRole("alert")).toHaveTextContent(
       "METADATA_SELECTION_SCOPE_UNAVAILABLE",
     ),
   );
-  expect(screen.queryByText("0.00000000")).not.toBeInTheDocument();
-  expect(screen.getByText("No snapshot read")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /\. 0\.00000000$/ }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByText("No values loaded")).toBeInTheDocument();
   denyGrid = false;
   cellUnavailable = true;
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
   const zeroCell = await screen.findByRole("button", {
     name: "Account Revenue, Period P1, Scenario Actual. 0.00000000",
   });
@@ -2648,9 +2426,7 @@ it("reads the authorized metadata and cube through unchanged V2 programs", async
     "The selected cell is unavailable.",
   );
   expect(zeroCell).not.toBeInTheDocument();
-  expect(
-    screen.queryByLabelText("Cell details and writeback"),
-  ).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Cell details")).not.toBeInTheDocument();
 });
 
 it("clears cell context on application change and ignores its late identity read", async () => {
@@ -2659,6 +2435,7 @@ it("clears cell context on application change and ignores its late identity read
     "metadata.dimension.list": {},
     "metadata.member.list": {},
     "facts.numeric.batch": {},
+    "facts.cube.scan": {},
   };
   const catalog = {
     applicationAccess: { role: "Editor", workspaceAdministrator: false },
@@ -2716,7 +2493,7 @@ it("clears cell context on application change and ignores its late identity read
   const rendered = render(
     <Analyze app={app} catalog={catalog} index={0} subject="editor" />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
@@ -2724,14 +2501,16 @@ it("clears cell context on application change and ignores its late identity read
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   const trigger = await screen.findByRole("button", {
     name: "Account Revenue, Period Jan. 12.50",
   });
   fireEvent.click(trigger);
-  expect(screen.getByRole("button", { name: "Close writeback" })).toBeEnabled();
+  expect(
+    screen.getByRole("button", { name: "Close cell details" }),
+  ).toBeEnabled();
   expect(trigger).toBeDisabled();
   expect(resolveCell).toBeTypeOf("function");
   rendered.rerender(
@@ -2751,13 +2530,18 @@ it("clears cell context on application change and ignores its late identity read
     ),
   );
   expect(
-    screen.queryByRole("complementary", { name: "Cell details and writeback" }),
+    screen.queryByRole("complementary", { name: "Cell details" }),
   ).not.toBeInTheDocument();
   expect(
     screen.queryByDisplayValue("first-app-change"),
   ).not.toBeInTheDocument();
-  expect(screen.queryByText("12.50")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Read grid" })).toBeDisabled();
+  expect(
+    screen.queryByRole("button", { name: /\. 12\.50$/ }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Refresh data" })).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Refresh data", hidden: true }),
+  ).toBeDisabled();
 });
 
 it("reviews the reread value with its identity and preserves an exact proposal across conflict recovery", async () => {
@@ -2850,6 +2634,7 @@ it("reviews the reread value with its identity and preserves an exact proposal a
           "metadata.member.list": {},
           "facts.numeric.batch": {},
           "facts.cell.editability.read": {},
+          "facts.cube.scan": {},
         },
         revisions: { metadata: 2, data: 2, policy: 1, security: 1, commit: 2 },
       }}
@@ -2857,21 +2642,21 @@ it("reviews the reread value with its identity and preserves an exact proposal a
       subject="editor"
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
     ).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   fireEvent.click(
     await screen.findByRole("button", {
       name: "Account Revenue, Period Jan. 100.00000000",
     }),
   );
   await waitFor(() => expect(screen.getByLabelText("Value")).toBeEnabled());
-  expect(screen.getByLabelText("Authoritative cell details")).toHaveTextContent(
+  expect(screen.getByLabelText("Current cell details")).toHaveTextContent(
     "120.00000001",
   );
   expect(screen.getByLabelText("Value")).toHaveValue("120.00000001");
@@ -2885,27 +2670,26 @@ it("reviews the reread value with its identity and preserves an exact proposal a
   currentAmount = "130.00000001";
   currentIdentity = "current-2";
   readyPrograms.length = 0;
+  fireEvent.click(screen.getByText("More cell actions"));
   await act(async () => {
     fireEvent.click(
       screen.getByRole("button", {
-        name: "Reread current cell and keep my edit",
+        name: "Reload cell",
       }),
     );
   });
   await waitFor(() => expect(screen.getByLabelText("Value")).toBeEnabled());
   expect(screen.getByLabelText("Value")).toHaveValue("5.00000001");
   expect(screen.getByLabelText("Operation")).toHaveValue("add");
-  expect(screen.getByLabelText("Authoritative cell details")).toHaveTextContent(
+  expect(screen.getByLabelText("Current cell details")).toHaveTextContent(
     "130.00000001",
   );
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Preview exact mutation" }),
+      screen.getByRole("button", { name: "Preview change" }),
     ).toBeEnabled(),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact mutation" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Preview change" }));
   await waitFor(() => {
     const previews = calls.filter((call) => call.path === "/api/preview");
     expect(previews).toHaveLength(1);
@@ -2931,13 +2715,11 @@ it("reviews the reread value with its identity and preserves an exact proposal a
       ),
     ),
   );
-  const reviewed = screen.getByLabelText("I reviewed this exact cell mutation");
+  const reviewed = screen.getByRole("button", { name: "Save changes" });
   await waitFor(() => expect(reviewed).toBeEnabled());
-  fireEvent.click(reviewed);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Submit durable writeback" }),
-  );
-  expect(await screen.findByText(/Request status: ready/)).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByText(/Changes submitted/)).toBeInTheDocument();
   const submitted = calls.find((call) => call.path === "/api/submit");
   expect(submitted.program).toEqual(
     buildWritebackProgram(
@@ -3027,6 +2809,8 @@ function savedViewDimensions() {
 function canonicalReshapeFixture(
   kind: "raw" | "calculated" | "combined" = "combined",
   withPovSets = false,
+  authorizationModel: "legacy" | "group_assignments" = "legacy",
+  withReceiptRead = false,
 ) {
   const base = viewDefinition({
     id: "complete-view",
@@ -3070,6 +2854,18 @@ function canonicalReshapeFixture(
   const calls: Array<{ function: string; arguments: any }> = [];
   const response = (result: unknown) =>
     new Response(JSON.stringify({ result }));
+  const deletionResponse = (body: any) =>
+    new Response(
+      JSON.stringify({
+        languageVersion: 2,
+        function: "grid.definition.delete",
+        result: {
+          operationId: body.idempotencyKey,
+          gridId: body.program.arguments.gridId,
+          status: "Deleted",
+        },
+      }),
+    );
   const grid = {
     ...savedView(definition.viewId),
     name: definition.name,
@@ -3077,8 +2873,10 @@ function canonicalReshapeFixture(
   };
   const control: {
     save?: (body: any) => Promise<Response>;
-    remove?: (body: any) => Promise<Response>;
-    list?: () => Response;
+    remove?: (body: any, signal?: AbortSignal) => Promise<Response>;
+    list?: () => Response | Promise<Response>;
+    read?: (body: any) => Promise<Response> | Response;
+    receipt?: (body: any) => Promise<Response> | Response;
     rows?: any[];
   } = {};
   vi.stubGlobal(
@@ -3124,19 +2922,29 @@ function canonicalReshapeFixture(
         return control.save ? control.save(body) : response(grid);
       if (program.function === "grid.definition.delete")
         return control.remove
-          ? control.remove(body)
-          : response({ gridId: grid.gridId, status: "Deleted" });
+          ? control.remove(body, init.signal)
+          : deletionResponse(body);
+      if (
+        program.function === "application.operation.receipt.read" &&
+        control.receipt
+      )
+        return control.receipt(body);
       if (program.function === "facts.cube.resolved.read")
-        return response({
-          format: "openepm-cube-view-read-v1",
-          dataSource:
-            program.arguments.view?.dataSource || definition.dataSource,
-          readPolicy: program.arguments.readPolicy,
-          complete: true,
-          rows: control.rows || [],
-          snapshot: { commitRevision: 9 },
-          presentation: { pageSize: 37, rowCount: control.rows?.length || 0 },
-        });
+        return control.read
+          ? control.read(body)
+          : response({
+              format: "openepm-cube-view-read-v1",
+              dataSource:
+                program.arguments.view?.dataSource || definition.dataSource,
+              readPolicy: program.arguments.readPolicy,
+              complete: true,
+              rows: control.rows || [],
+              snapshot: { commitRevision: 9 },
+              presentation: {
+                pageSize: 37,
+                rowCount: control.rows?.length || 0,
+              },
+            });
       if (program.function === "facts.cell.editability.read")
         return response({
           editable: false,
@@ -3148,20 +2956,804 @@ function canonicalReshapeFixture(
   );
   const catalog = {
     ...savedViewCatalog(),
+    applicationAccess: {
+      ...savedViewCatalog().applicationAccess,
+      authorizationModel,
+    },
     functions: {
       ...savedViewCatalog().functions,
       "facts.cube.resolved.read": {
         canonicalViewRead: "openepm-cube-view-read-v1",
       },
       "grid.definition.delete": {},
+      ...(withReceiptRead ? { "application.operation.receipt.read": {} } : {}),
       "facts.cell.editability.read": {},
     },
   };
   const view = render(
     <Analyze app={savedViewApp} catalog={catalog} index={0} subject="owner" />,
   );
-  return { definition, grid, calls, control, response, view, catalog };
+  return {
+    definition,
+    grid,
+    calls,
+    control,
+    response,
+    deletionResponse,
+    view,
+    catalog,
+  };
 }
+
+it("retains an uncertain view deletion through remount and checks its original outcome", async () => {
+  const f = canonicalReshapeFixture("raw");
+  const effects: any[] = [];
+  f.control.remove = async (body) => {
+    effects.push(structuredClone(body));
+    if (effects.length === 1) throw new TypeError("Response lost after delete");
+    return new Response(
+      JSON.stringify({
+        languageVersion: 2,
+        function: "grid.definition.delete",
+        result: {
+          operationId: body.idempotencyKey,
+          gridId: f.grid.gridId,
+          status: "Deleted",
+        },
+      }),
+    );
+  };
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Delete view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete view" }));
+  await waitFor(() => expect(effects).toHaveLength(1));
+  f.view.unmount();
+  f.control.list = () =>
+    f.response({
+      grids: [],
+      nextAfterGridId: null,
+      collectionToken: "d".repeat(64),
+    });
+  render(
+    <Analyze
+      app={savedViewApp}
+      catalog={f.catalog}
+      index={0}
+      subject="owner"
+    />,
+  );
+  const recovery = await screen.findByRole("region", {
+    name: "Unconfirmed view deletion",
+  });
+  fireEvent.click(
+    within(recovery).getByRole("button", { name: "Check deletion outcome" }),
+  );
+  await waitFor(() => expect(effects).toHaveLength(2));
+  expect(effects[1]).toEqual(effects[0]);
+  expect(
+    vi
+      .mocked(fetch)
+      .mock.calls.filter(([path]) => path === "/api/operation-admission"),
+  ).toHaveLength(1);
+  await screen.findByText(`Original deletion of ${f.grid.name} completed.`);
+  expect(
+    screen.queryByRole("region", { name: "Unconfirmed view deletion" }),
+  ).not.toBeInTheDocument();
+});
+
+it.each(["legacy", "group_assignments"] as const)(
+  "does not accept a different deletion reply under %s access",
+  async (authorization) => {
+    const f = canonicalReshapeFixture(
+      "raw",
+      false,
+      authorization,
+      authorization === "group_assignments",
+    );
+    let packet: any;
+    f.control.remove = async (body) => {
+      packet = body;
+      return new Response(
+        JSON.stringify({
+          languageVersion: 2,
+          function: "grid.definition.delete",
+          result: {
+            operationId: body.idempotencyKey,
+            gridId: "different-view",
+            status: "Deleted",
+          },
+        }),
+      );
+    };
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Delete view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete view" }));
+    await screen.findByText(
+      "The reply did not confirm the original view deletion.",
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Deletion not confirmed" }),
+      ).toHaveFocus(),
+    );
+    expect(
+      screen.queryByText(/^Original deletion of /),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete view" })).toBeDisabled();
+    f.control.remove = async (body) => {
+      expect(body).toEqual(packet);
+      return f.deletionResponse(body);
+    };
+    fireEvent.click(
+      screen.getByRole("button", { name: "Check deletion outcome" }),
+    );
+    await screen.findByText(`Original deletion of ${f.grid.name} completed.`);
+  },
+);
+
+it("checks the exact deletion receipt and preserves a recreated view with the same ID", async () => {
+  const f = canonicalReshapeFixture("raw", false, "legacy", true);
+  let packet: any;
+  let deletionCalls = 0;
+  f.control.remove = async (body) => {
+    packet = body;
+    deletionCalls++;
+    throw new TypeError("Lost reply");
+  };
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Delete view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete view" }));
+  await screen.findByText("The original view deletion is still unconfirmed.");
+  f.view.unmount();
+  const recreated = {
+    ...f.grid,
+    stateToken: "d".repeat(64),
+    name: "Recreated view",
+    definition: { ...f.definition, name: "Recreated view" },
+  };
+  f.control.list = () =>
+    f.response({
+      grids: [recreated],
+      nextAfterGridId: null,
+      collectionToken: "e".repeat(64),
+    });
+  const receipt = {
+    operationId: packet.idempotencyKey,
+    actorId: "owner",
+    committedRevision: 10,
+    committedAt: "2026-12-01T19:00:00Z",
+    outcome: { status: "Deleted" },
+    commandDigest: await canonicalProgramDigest({
+      scope: ["ws", "app"],
+      identity: ["issuer", "owner"],
+      program: packet.program,
+    }),
+  };
+  f.control.receipt = (body) => {
+    expect(body.program.arguments).toEqual({
+      operationId: packet.idempotencyKey,
+    });
+    return f.response({ ...receipt, commandDigest: "f".repeat(64) });
+  };
+  render(
+    <Analyze
+      app={savedViewApp}
+      catalog={f.catalog}
+      index={0}
+      subject="owner"
+    />,
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await screen.findByRole("heading", { name: "Recreated view" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check deletion outcome" }),
+  );
+  await screen.findByText(
+    "The receipt could not confirm the original view deletion.",
+  );
+  expect(screen.queryByText(/^Original deletion of /)).not.toBeInTheDocument();
+  f.control.receipt = () => f.response(receipt);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check deletion outcome" }),
+  );
+  await screen.findByText(`Original deletion of ${f.grid.name} completed.`);
+  expect(screen.getByRole("heading", { name: "Recreated view" })).toBeVisible();
+  expect(screen.getByLabelText("Display name")).toHaveValue("Recreated view");
+  expect(deletionCalls).toBe(1);
+  expect(
+    screen.queryByRole("region", { name: "Unconfirmed view deletion" }),
+  ).not.toBeInTheDocument();
+});
+
+it("releases a definitively stale delete and explains how to choose the current target", async () => {
+  const f = canonicalReshapeFixture("raw");
+  f.control.remove = async () =>
+    new Response(JSON.stringify({ code: "SAVED_GRID_STATE_CONFLICT" }), {
+      status: 409,
+    });
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Delete view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete view" }));
+  await screen.findByText(
+    "This saved view changed. Refresh the list before deleting it.",
+  );
+  expect(
+    screen.queryByRole("region", { name: "Unconfirmed view deletion" }),
+  ).not.toBeInTheDocument();
+  expect(
+    unsavedWorkSnapshot().filter((item) => item.retainedOperation),
+  ).toHaveLength(0);
+  expect(screen.getByRole("button", { name: "Delete view" })).toBeEnabled();
+});
+
+async function navigationReturnFixture() {
+  const fixture = canonicalReshapeFixture("raw");
+  fixture.view.unmount();
+  fixture.grid.canonicalDigest = "d".repeat(64);
+  const context = vi.fn();
+  const tree = (
+    visible = true,
+    overrides: Partial<Parameters<typeof Analyze>[0]> = {},
+    identity = "owner",
+  ) => (
+    <ViewMemoryProvider identity={identity}>
+      {visible && (
+        <Analyze
+          app={savedViewApp}
+          catalog={fixture.catalog}
+          index={0}
+          subject="owner"
+          onViewContextChange={context}
+          {...overrides}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Find a saved view" }),
+    { target: { value: "complete" } },
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() =>
+    expect(context).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        viewId: fixture.grid.gridId,
+        viewDigest: fixture.grid.canonicalDigest,
+      }),
+    ),
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Loaded grid read")).toBeVisible(),
+  );
+  const reads = () =>
+    fixture.calls.filter(
+      (call) => call.function === "facts.cube.resolved.read",
+    );
+  return { ...fixture, view, tree, context, reads };
+}
+
+it("shows saved POV exclusions without changing the canonical request", async () => {
+  const f = canonicalReshapeFixture("raw", true);
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() =>
+    expect(
+      f.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+    ).toHaveLength(1),
+  );
+  expect(
+    f.calls.find((c) => c.function === "facts.cube.resolved.read")!.arguments
+      .view.selection,
+  ).toEqual(f.definition.selection);
+  expect(
+    screen.getByRole("button", {
+      name: "Scenario Plan, Actual · excluding Actual, point of view",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", {
+      name: "Version Current, Prior · excluding Prior, point of view",
+    }),
+  ).toBeVisible();
+});
+
+it("resumes an unchanged saved view with a fresh exact read and retains its library search", async () => {
+  const f = await navigationReturnFixture();
+  const before = f.reads().length;
+  f.view.rerender(f.tree(false));
+  f.view.rerender(f.tree());
+  await waitFor(() =>
+    expect(screen.getByLabelText("Loaded grid read")).toBeVisible(),
+  );
+  expect(f.reads()).toHaveLength(before + 1);
+  expect(f.reads().at(-1)?.arguments).toEqual(f.reads()[0].arguments);
+  fireEvent.click(screen.getByRole("button", { name: "Views" }));
+  expect(
+    screen.getByRole("searchbox", { name: "Find a saved view" }),
+  ).toHaveValue("complete");
+  expect(screen.getByRole("radio")).toBeChecked();
+});
+
+it.each([
+  "removed",
+  "changed",
+  "read failure",
+  "policy",
+  "identity",
+  "application",
+  "draft",
+  "new view",
+  "explicit target",
+])("does not silently resume a saved view after %s", async (reason) => {
+  const f = await navigationReturnFixture();
+  const response = (result: unknown) =>
+    new Response(JSON.stringify({ result }));
+  if (reason === "draft") {
+    fireEvent.click(screen.getByText("Name and save view", { exact: true }));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Unsaved new name" },
+    });
+  }
+  if (reason === "new view") {
+    fireEvent.click(screen.getByRole("button", { name: "Views" }));
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  }
+  f.view.rerender(f.tree(false));
+  const before = f.reads().length;
+  if (reason === "removed")
+    f.control.list = () =>
+      response({
+        grids: [],
+        nextAfterGridId: null,
+        collectionToken: "b".repeat(64),
+      });
+  if (reason === "changed") f.grid.canonicalDigest = "e".repeat(64);
+  if (reason === "read failure")
+    f.control.list = () =>
+      new Response(
+        JSON.stringify({ code: "READ_FAILED", message: "Read unavailable" }),
+        { status: 500 },
+      );
+  const overrides =
+    reason === "policy"
+      ? {
+          catalog: {
+            ...f.catalog,
+            revisions: { ...f.catalog.revisions, policy: 2 },
+          },
+        }
+      : reason === "application"
+        ? { app: { ...savedViewApp, applicationId: "other-app" } }
+        : reason === "explicit target"
+          ? { targetViewId: "explicit-other-view" }
+          : {};
+  f.view.rerender(
+    f.tree(true, overrides, reason === "identity" ? "other-person" : "owner"),
+  );
+  if (reason === "read failure") await screen.findByText("Read unavailable");
+  else
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Refresh list" }),
+      ).toBeEnabled(),
+    );
+  expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
+  expect(f.reads()).toHaveLength(before);
+  if (["policy", "identity", "application"].includes(reason))
+    expect(
+      screen.getByRole("searchbox", { name: "Find a saved view" }),
+    ).toHaveValue("");
+});
+
+it("waits for current catalogue access and lets New view supersede a pending return", async () => {
+  const f = await navigationReturnFixture();
+  f.view.rerender(f.tree(false));
+  let release: ((response: Response) => void) | undefined;
+  f.control.list = () =>
+    new Promise<Response>((done) => {
+      release = done;
+    });
+  const before = f.reads().length;
+  f.view.rerender(f.tree());
+  await waitFor(() => expect(release).toBeDefined());
+  expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
+  expect(f.reads()).toHaveLength(before);
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  await act(async () =>
+    release!(
+      new Response(
+        JSON.stringify({
+          result: {
+            grids: [f.grid],
+            nextAfterGridId: null,
+            collectionToken: "b".repeat(64),
+          },
+        }),
+      ),
+    ),
+  );
+  expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "Data views" })).toBeVisible();
+  expect(f.reads()).toHaveLength(before);
+});
+
+it("opens a group-assigned raw view with its supported stored read", async () => {
+  const fixture = canonicalReshapeFixture("raw", false, "group_assignments");
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() =>
+    expect(
+      fixture.calls.filter(
+        ({ function: name }) => name === "facts.cube.resolved.read",
+      ),
+    ).toHaveLength(1),
+  );
+  const read = fixture.calls.find(
+    ({ function: name }) => name === "facts.cube.resolved.read",
+  );
+  expect(read?.arguments.readPolicy).toEqual({ semantics: "stored" });
+  expect(
+    screen.queryByLabelText("Grid value semantics"),
+  ).not.toBeInTheDocument();
+});
+
+it("reads a changed value policy automatically and batches policy changes while editing the layout", async () => {
+  const fixture = canonicalReshapeFixture("raw");
+  const reads = () =>
+    fixture.calls.filter(
+      ({ function: fn }) => fn === "facts.cube.resolved.read",
+    );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() => expect(reads()).toHaveLength(1));
+  expect(screen.getByLabelText("Values to show")).toHaveValue("own");
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "stored" },
+  });
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  expect(reads()[1].arguments.readPolicy).toEqual({ semantics: "stored" });
+  expect(reads()[1].arguments.view).toEqual(fixture.definition);
+  fireEvent.click(gridLayoutEntry());
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "own" },
+  });
+  expect(reads()).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+  await waitFor(() => expect(reads()).toHaveLength(3));
+  expect(reads()[2].arguments.readPolicy).toEqual({ semantics: "own" });
+});
+
+it.each(["RESOURCE_LIMIT", "API_UNAVAILABLE"])(
+  "recovers a bounded saved view by its error code %s without replacing its definition",
+  async (code) => {
+    const f = canonicalReshapeFixture("raw", true);
+    const original = structuredClone(f.definition);
+    f.control.read = () =>
+      Response.json({ code, message: "Resource limit" }, { status: 409 });
+    const reads = () =>
+      f.calls.filter((call) => call.function === "facts.cube.resolved.read");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    await screen.findByRole("alert");
+    expect(reads()).toHaveLength(1);
+    if (code !== "RESOURCE_LIMIT") {
+      expect(
+        screen.getByRole("heading", { name: "Values unavailable" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Adjust selection" }),
+      ).toBeNull();
+      return;
+    }
+    expect(
+      screen.getByRole("heading", { name: "Choose a smaller selection" }),
+    ).toBeVisible();
+    const adjust = screen.getByRole("button", { name: "Adjust selection" });
+    fireEvent.click(adjust);
+    const heading = screen.getByRole("heading", {
+      name: "Pages, rows, columns and filters",
+    });
+    expect(heading).toHaveFocus();
+    // Re-entering an already open layout must focus it without another read.
+    act(() => adjust.focus());
+    fireEvent.click(adjust);
+    expect(heading).toHaveFocus();
+    expect(reads()).toHaveLength(1);
+    expect(f.grid.definition).toEqual(original);
+    fireEvent.click(
+      screen.getByRole("button", { name: /^Scenario .*point of view$/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Choose one Scenario member",
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Member Scenario-member" }),
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Apply selection" }),
+    );
+    expect(reads()).toHaveLength(1);
+    f.control.read = undefined;
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+    await screen.findByLabelText("Current empty result");
+    expect(reads()).toHaveLength(2);
+    expect(reads()[1].arguments).toEqual({
+      ...reads()[0].arguments,
+      view: {
+        ...original,
+        selection: {
+          ...original.selection,
+          dimensions: original.selection.dimensions.map((axis) =>
+            axis.dimensionId === "Scenario"
+              ? {
+                  ...axis,
+                  include: { kind: "member", memberId: "Scenario-member" },
+                  exclude: null,
+                }
+              : axis,
+          ),
+        },
+      },
+    });
+    expect(f.grid.definition).toEqual(original);
+    expect(
+      f.calls.filter((call) => call.function === "grid.definition.save"),
+    ).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: "Adjust selection" }),
+    ).toBeNull();
+  },
+);
+
+it("loads once on Open, Apply layout and a committed point-of-view choice", async () => {
+  const fixture = canonicalReshapeFixture();
+  const reads = () =>
+    fixture.calls.filter(
+      ({ function: fn }) => fn === "facts.cube.resolved.read",
+    );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() => expect(reads()).toHaveLength(1));
+  fireEvent.click(gridLayoutEntry());
+  fireEvent.change(screen.getByLabelText("Rows"), {
+    target: { value: "Region" },
+  });
+  expect(reads()).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  expect(reads()[1].arguments.view.layout.rows[0]).toBe("Region");
+
+  fireEvent.click(
+    screen.getByRole("button", { name: /^Scenario .*point of view$/ }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "Choose one Scenario member",
+  });
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Member Scenario-member" }),
+  );
+
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Apply selection" }),
+  );
+  await waitFor(() => expect(reads()).toHaveLength(3));
+  expect(
+    reads()[2].arguments.view.selection.dimensions.find(
+      (dimension: any) => dimension.dimensionId === "Scenario",
+    )?.include,
+  ).toEqual({ kind: "member", memberId: "Scenario-member" });
+});
+
+it("waits for effective bindings, reads a selected binding automatically and ignores a departed binding lookup", async () => {
+  const reads: any[] = [];
+  let finishBindings!: (response: Response) => void;
+  let bindingSignal: AbortSignal | undefined;
+  const response = (result: unknown) => Response.json({ result });
+  const bindings = ["regional", "corporate"].map((bindingId) => ({
+    bindingId,
+    stateToken: "a".repeat(64),
+    stages: [],
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      if (program.function === "metadata.dimension.list")
+        return savedViewDimensions();
+      if (program.function === "metadata.member.list")
+        return response({
+          rows: [{ member_id: "member", name: "Member", status: "Active" }],
+          metadataRevision: 11,
+          nextAfterMemberId: null,
+        });
+      if (program.function === "facts.cube.resolved.binding.list") {
+        bindingSignal = init?.signal as AbortSignal;
+        return new Promise<Response>((resolve) => {
+          finishBindings = resolve;
+        });
+      }
+      expect(program.function).toBe("facts.cube.resolved.read");
+      reads.push(program);
+      return response({
+        rows: [],
+        snapshot: { commitRevision: 20 },
+        stages: [],
+        presentation: {
+          pageSize: 100,
+          rowCount: 0,
+          suppression: { missing: false, zero: false },
+        },
+      });
+    }),
+  );
+  render(
+    <Analyze
+      app={savedViewApp}
+      catalog={{
+        ...savedViewCatalog(),
+        functions: {
+          "metadata.dimension.list": {},
+          "metadata.member.list": {},
+          "facts.cube.resolved.read": {},
+          "facts.cube.resolved.binding.list": {},
+        },
+      }}
+      index={0}
+      subject="owner"
+    />,
+  );
+  fireEvent.click(gridLayoutEntry());
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Suggest layout" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+  await waitFor(() => expect(reads).toHaveLength(1));
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "effective" },
+  });
+  await waitFor(() => expect(finishBindings).toBeTypeOf("function"));
+  expect(screen.getByLabelText("Effective binding")).toBeDisabled();
+  expect(reads).toHaveLength(1);
+  await act(async () =>
+    finishBindings(response({ bindings, nextAfterBindingId: null })),
+  );
+  await waitFor(() => expect(reads).toHaveLength(2));
+  expect(reads[1].arguments.source).toMatchObject({
+    semantics: "effective",
+    bindingId: "regional",
+    bindingStateToken: "a".repeat(64),
+  });
+  fireEvent.change(screen.getByLabelText("Effective binding"), {
+    target: { value: `corporate:${"a".repeat(64)}` },
+  });
+  await waitFor(() => expect(reads).toHaveLength(3));
+  expect(reads[2].arguments.source.bindingId).toBe("corporate");
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "own" },
+  });
+  await waitFor(() => expect(reads).toHaveLength(4));
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "effective" },
+  });
+  await waitFor(() =>
+    expect(screen.getByLabelText("Effective binding")).toBeDisabled(),
+  );
+  fireEvent.change(screen.getByLabelText("Values to show"), {
+    target: { value: "own" },
+  });
+  await waitFor(() => expect(reads).toHaveLength(5));
+  expect(bindingSignal?.aborted).toBe(true);
+  await act(async () =>
+    finishBindings(response({ bindings, nextAfterBindingId: null })),
+  );
+  expect(reads).toHaveLength(5);
+  expect(reads[4].arguments.source.semantics).toBe("own");
+  expect(screen.getByLabelText("Loaded grid read")).toHaveTextContent(
+    "Own input",
+  );
+});
+
+it("keeps the newer automatically opened view after an earlier read rejects", async () => {
+  const fixture = canonicalReshapeFixture();
+  const otherDefinition = {
+    ...structuredClone(fixture.definition),
+    viewId: "other-view",
+    name: "Other view",
+  };
+  const other = {
+    ...fixture.grid,
+    gridId: "other-view",
+    name: "Other view",
+    canonicalDigest: "digest-other-view",
+    definition: otherDefinition,
+  };
+  fixture.control.list = () =>
+    fixture.response({
+      grids: [fixture.grid, other],
+      nextAfterGridId: null,
+      collectionToken: "b".repeat(64),
+    });
+  let rejectEarlier!: (response: Response) => void;
+  fixture.control.read = (body) =>
+    body.program.arguments.view.viewId === fixture.grid.gridId
+      ? new Promise<Response>((resolve) => {
+          rejectEarlier = resolve;
+        })
+      : fixture.response({
+          format: "openepm-cube-view-read-v1",
+          dataSource: otherDefinition.dataSource,
+          readPolicy: body.program.arguments.readPolicy,
+          complete: true,
+          rows: [],
+          snapshot: { commitRevision: 9 },
+          presentation: { pageSize: 37, rowCount: 0 },
+        });
+  const reads = () =>
+    fixture.calls.filter(
+      ({ function: fn }) => fn === "facts.cube.resolved.read",
+    );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
+  await waitFor(() => expect(screen.getByText("2 saved views")).toBeVisible());
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() => expect(reads()).toHaveLength(1));
+  showViewLibrary();
+  fireEvent.click(
+    screen.getByRole("radio", {
+      name: `Select view ${other.name} (${other.gridId})`,
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Loaded grid read")).toBeVisible(),
+  );
+  await act(async () =>
+    rejectEarlier(
+      new Response(
+        JSON.stringify({
+          code: "ACCESS_DENIED",
+          message: "Earlier scope denied",
+        }),
+        { status: 403 },
+      ),
+    ),
+  );
+  expect(screen.getByLabelText("Loaded grid read")).toBeVisible();
+  expect(screen.queryByText("Earlier scope denied")).not.toBeInTheDocument();
+  showViewLibrary();
+  expect(screen.getByRole("radio", { checked: true })).toHaveAttribute(
+    "value",
+    other.gridId,
+  );
+});
 
 it.each(["raw", "calculated", "combined"] as const)(
   "reshapes an opened %s canonical view without resetting its other meaning",
@@ -3171,10 +3763,13 @@ it.each(["raw", "calculated", "combined"] as const)(
       expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    fireEvent.click(gridLayoutEntry());
+    fireEvent.click(screen.getByText("Swap first row axis"));
+    expect(screen.getByRole("combobox", { name: "Rows" })).toBeVisible();
     fireEvent.change(screen.getByLabelText("Rows"), {
       target: { value: "Region" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
     await waitFor(() =>
       expect(
         fixture.calls.some(
@@ -3212,10 +3807,8 @@ it("describes canonical layout and explicit read links without a conflicting sca
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
-  const layout = screen.getByLabelText("Current grid layout");
-  expect(layout).toHaveTextContent("PAGES1 axis · Scenario");
-  expect(layout).toHaveTextContent("FILTERS1 axis · Version");
+  fireEvent.click(gridLayoutEntry());
+  expect(screen.queryByLabelText("Current grid layout")).toBeNull();
   const drawer = screen.getByRole("complementary", {
     name: "Pages, rows, columns and filters",
   });
@@ -3227,14 +3820,16 @@ it("describes canonical layout and explicit read links without a conflicting sca
   ).toHaveTextContent("Version");
   expect(drawer.querySelector(".layout-drawer-summary")).toBeNull();
   expect(drawer).not.toHaveTextContent("No fixed members");
-  const semantics = screen.getByLabelText("Grid value semantics");
+  fireEvent.click(screen.getByTitle("Value settings"));
+  fireEvent.click(screen.getByText("About these values"));
+  const semantics = screen.getByText("About these values").closest("details")!;
+  expect(semantics).toBeVisible();
   expect(semantics).toHaveTextContent(
-    "an explicit view link restores its stated supported read policy or refuses the read",
+    "View links restore their stated read option or refuse the read",
   );
   expect(semantics).toHaveTextContent(
-    "Effective bindings are session-only and are not restored by saved views or view links",
+    "Effective bindings are session-only; saved views and links do not restore them",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
   await waitFor(() =>
     expect(
       fixture.calls.find(
@@ -3243,6 +3838,183 @@ it("describes canonical layout and explicit read links without a conflicting sca
     ).toEqual(fixture.definition),
   );
 });
+
+it.each(["rename", "copy"] as const)(
+  "reads the exact current saved view after %s without a refresh click",
+  async (mode) => {
+    const fixture = canonicalReshapeFixture("raw");
+    const onViewContextChange = vi.fn();
+    const onSavedView = vi.fn(() => false);
+    fixture.view.rerender(
+      <Analyze
+        app={savedViewApp}
+        catalog={fixture.catalog}
+        index={0}
+        subject="owner"
+        onViewContextChange={onViewContextChange}
+        onSavedView={onSavedView}
+      />,
+    );
+    let saved: typeof fixture.grid | null = null;
+    fixture.control.save = async (body) => {
+      const definition = body.program.arguments.definition;
+      saved = {
+        ...fixture.grid,
+        gridId: definition.viewId,
+        name: definition.name,
+        definition,
+        stateToken: "e".repeat(64),
+        canonicalDigest: "f".repeat(64),
+      };
+      return fixture.response(saved);
+    };
+    fixture.control.list = () =>
+      fixture.response({
+        grids: saved
+          ? saved.gridId === fixture.grid.gridId
+            ? [saved]
+            : [fixture.grid, saved]
+          : [fixture.grid],
+        nextAfterGridId: null,
+        collectionToken: "b".repeat(64),
+      });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    await waitFor(() =>
+      expect(
+        fixture.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+      ).toHaveLength(1),
+    );
+    showViewLibrary();
+    if (mode === "copy")
+      fireEvent.click(screen.getByRole("button", { name: "Save as" }));
+    else fireEvent.click(screen.getByText("Name and save view"));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Reviewed exact view" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    await screen.findByText("Saved Reviewed exact view.");
+    await waitFor(() =>
+      expect(
+        fixture.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+      ).toHaveLength(2),
+    );
+    expect(
+      fixture.calls
+        .filter((c) => c.function === "facts.cube.resolved.read")
+        .at(-1)?.arguments.view,
+    ).toEqual(saved!.definition);
+    await waitFor(() =>
+      expect(onViewContextChange).toHaveBeenLastCalledWith({
+        viewId: saved!.gridId,
+        viewDigest: "f".repeat(64),
+        analyticalRead: { semantics: "own" },
+      }),
+    );
+    expect(onSavedView).toHaveBeenCalledExactlyOnceWith({
+      viewId: saved!.gridId,
+      analyticalRead: { semantics: "own" },
+    });
+    expect(unsavedWorkSnapshot()).toHaveLength(0);
+    expect(
+      fixture.calls.filter((c) => c.function === "grid.definition.save"),
+    ).toHaveLength(1);
+  },
+);
+
+it.each(["newer-edit", "changed-authority", "newer-server-version"] as const)(
+  "does not adopt or read an earlier save after %s during directory refresh",
+  async (change) => {
+    const fixture = canonicalReshapeFixture("raw");
+    let saved: typeof fixture.grid | null = null;
+    let finishList: ((response: Response) => void) | undefined;
+    fixture.control.save = async (body) => {
+      const definition = body.program.arguments.definition;
+      saved = {
+        ...fixture.grid,
+        name: definition.name,
+        definition,
+        stateToken: "e".repeat(64),
+        canonicalDigest: "f".repeat(64),
+      };
+      return fixture.response(saved);
+    };
+    fixture.control.list = () =>
+      saved && !finishList
+        ? new Promise<Response>((resolve) => {
+            finishList = resolve;
+          })
+        : fixture.response({
+            grids: [saved || fixture.grid],
+            nextAfterGridId: null,
+            collectionToken: "b".repeat(64),
+          });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    await waitFor(() =>
+      expect(
+        fixture.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+      ).toHaveLength(1),
+    );
+    showViewLibrary();
+    fireEvent.click(screen.getByText("Name and save view"));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Reviewed exact view" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    await waitFor(() => expect(finishList).toBeDefined());
+    if (change === "newer-edit") {
+      fireEvent.change(screen.getByLabelText("Display name"), {
+        target: { value: "Intervening edit" },
+      });
+      fireEvent.change(screen.getByLabelText("Display name"), {
+        target: { value: "Reviewed exact view" },
+      });
+    } else if (change === "changed-authority")
+      fixture.view.rerender(
+        <Analyze
+          app={savedViewApp}
+          catalog={{
+            ...fixture.catalog,
+            revisions: { ...fixture.catalog.revisions, security: 2 },
+          }}
+          index={0}
+          subject="owner"
+        />,
+      );
+    const current =
+      change === "newer-server-version"
+        ? {
+            ...saved!,
+            stateToken: "9".repeat(64),
+            canonicalDigest: "8".repeat(64),
+          }
+        : saved!;
+    await act(async () =>
+      finishList!(
+        fixture.response({
+          grids: [current],
+          nextAfterGridId: null,
+          collectionToken: "b".repeat(64),
+        }),
+      ),
+    );
+    expect(
+      fixture.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+    ).toHaveLength(1);
+    expect(unsavedWorkSnapshot()).toHaveLength(1);
+    if (change === "newer-edit")
+      expect(
+        screen.getByText(/Your newer view edits are still unsaved/),
+      ).toBeVisible();
+    if (change === "newer-server-version")
+      expect(screen.getByText(/but it changed again/)).toBeVisible();
+  },
+);
 
 it("does not clear a newer view draft when an earlier save acknowledgement arrives", async () => {
   const fixture = canonicalReshapeFixture();
@@ -3255,7 +4027,8 @@ it("does not clear a newer view draft when an earlier save acknowledgement arriv
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByText("Save current view"));
+  showViewLibrary();
+  fireEvent.click(screen.getByText("Name and save view"));
   fireEvent.change(screen.getByLabelText("Display name"), {
     target: { value: "Original reviewed view" },
   });
@@ -3275,19 +4048,196 @@ it("does not clear a newer view draft when an earlier save acknowledgement arriv
   expect(unsavedWorkSnapshot()).toHaveLength(1);
 });
 
+it("starts a separate new view draft without carrying the opened view selection", async () => {
+  const fixture = canonicalReshapeFixture();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  expect(
+    (screen.getByTestId("saved-view-id") as HTMLInputElement).value,
+  ).toMatch(/^view-[0-9a-f-]{36}$/);
+  expect(screen.getByTestId("saved-view-id")).not.toHaveValue(
+    fixture.grid.gridId,
+  );
+  expect(screen.getByLabelText("Display name")).toHaveValue("");
+  expect(screen.getByLabelText("Rows")).toHaveValue("");
+  expect(screen.getByLabelText("Columns")).toHaveValue("");
+  expect(screen.queryByRole("radio", { checked: true })).toBeNull();
+});
+
+it("copies the complete opened view into a new identity without a replace token", async () => {
+  const fixture = canonicalReshapeFixture();
+  let copied: typeof fixture.grid | null = null;
+  fixture.control.list = () =>
+    fixture.response({
+      grids: copied ? [fixture.grid, copied] : [fixture.grid],
+      nextAfterGridId: null,
+      collectionToken: "b".repeat(64),
+    });
+  fixture.control.save = async (body) => {
+    const definition = body.program.arguments.definition;
+    copied = {
+      ...fixture.grid,
+      gridId: body.program.arguments.gridId,
+      name: definition.name,
+      definition,
+      stateToken: "e".repeat(64),
+      canonicalDigest: "f".repeat(64),
+    };
+    return fixture.response(copied);
+  };
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Save as" }));
+  const newId = (screen.getByTestId("saved-view-id") as HTMLInputElement).value;
+  expect(newId).toMatch(/^view-[0-9a-f-]{36}$/);
+  expect(newId).not.toBe(fixture.grid.gridId);
+  expect(screen.getByLabelText("Display name")).toHaveValue(
+    `${fixture.grid.name} copy`,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+  await waitFor(() =>
+    expect(
+      fixture.calls.some(
+        ({ function: fn, arguments: args }) =>
+          fn === "grid.definition.save" && args.gridId === newId,
+      ),
+    ).toBe(true),
+  );
+  const saved = fixture.calls.find(
+    ({ function: fn, arguments: args }) =>
+      fn === "grid.definition.save" && args.gridId === newId,
+  )!.arguments;
+  expect(saved.expectedStateToken).toBeUndefined();
+  expect(saved.definition).toEqual({
+    ...fixture.definition,
+    viewId: newId,
+    name: `${fixture.grid.name} copy`,
+  });
+  expect(screen.queryByRole("region", { name: "Saved views" })).toBeNull();
+  await waitFor(() =>
+    expect(screen.getByText(`Saved ${fixture.grid.name} copy.`)).toBeVisible(),
+  );
+  showViewLibrary();
+  await waitFor(() =>
+    expect(screen.getByRole("radio", { checked: true })).toHaveAttribute(
+      "value",
+      newId,
+    ),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByText(`Saved ${fixture.grid.name} copy.`),
+    ).toBeInTheDocument(),
+  );
+  expect(screen.getByTestId("saved-view-id")).toHaveValue(newId);
+  fireEvent.change(screen.getByLabelText("Display name"), {
+    target: { value: "Reviewed copy" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+  await waitFor(() =>
+    expect(
+      fixture.calls.filter(({ function: fn }) => fn === "grid.definition.save"),
+    ).toHaveLength(2),
+  );
+  expect(
+    fixture.calls.filter(({ function: fn }) => fn === "grid.definition.save")[1]
+      .arguments.expectedStateToken,
+  ).toBe("e".repeat(64));
+});
+
+it("replays the admitted saved-view operation after a lost acknowledgement", async () => {
+  const fixture = canonicalReshapeFixture();
+  const submissions: any[] = [];
+  fixture.control.save = async (body) => {
+    submissions.push(body);
+    if (submissions.length === 1) throw new TypeError("Connection interrupted");
+    return fixture.response({
+      ...fixture.grid,
+      name: body.program.arguments.definition.name,
+      definition: body.program.arguments.definition,
+      stateToken: "e".repeat(64),
+      canonicalDigest: "f".repeat(64),
+    });
+  };
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByText("Name and save view"));
+  fireEvent.change(screen.getByLabelText("Display name"), {
+    target: { value: "Reviewed view" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+  await waitFor(() => expect(submissions).toHaveLength(1));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Check original view save" }),
+    ).toBeEnabled(),
+  );
+  expect(screen.getByRole("button", { name: "Save view" })).toBeDisabled();
+  expect(
+    unsavedWorkSnapshot().some(
+      (item) => item.label === "Unconfirmed saved view",
+    ),
+  ).toBe(true);
+  fixture.view.unmount();
+  render(
+    <Analyze
+      app={savedViewApp}
+      catalog={fixture.catalog}
+      index={0}
+      subject="owner"
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Check original view save" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check original view save" }),
+  );
+  await waitFor(() => expect(submissions).toHaveLength(2));
+  expect(submissions[1].idempotencyKey).toBe(submissions[0].idempotencyKey);
+  expect(submissions[1].program).toEqual(submissions[0].program);
+  await waitFor(() =>
+    expect(
+      screen.getByText("Saved Reviewed view. Reopen it to continue editing."),
+    ).toBeVisible(),
+  );
+  expect(
+    unsavedWorkSnapshot().some(
+      (item) => item.label === "Unconfirmed saved view",
+    ),
+  ).toBe(false);
+});
+
 it("keeps canonical selection and source when swapping first axes across layout roles", async () => {
   const fixture = canonicalReshapeFixture();
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  fireEvent.click(gridLayoutEntry());
+  fireEvent.click(screen.getByText("Swap first row axis"));
+  expect(screen.getByRole("combobox", { name: "Rows" })).toBeVisible();
   fireEvent.change(screen.getByLabelText("Rows"), {
     target: { value: "Month" },
   });
+  fireEvent.click(screen.getByText("Swap first column axis"));
+  expect(screen.getByRole("combobox", { name: "Columns" })).toBeVisible();
   fireEvent.change(screen.getByLabelText("Columns"), {
     target: { value: "Scenario" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(
       fixture.calls.some(
@@ -3315,7 +4265,7 @@ it("moves and reorders every canonical layout role without changing selection or
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   fireEvent.change(screen.getByLabelText("Company axis location"), {
     target: { value: "filters" },
   });
@@ -3325,6 +4275,7 @@ it("moves and reorders every canonical layout role without changing selection or
   fireEvent.click(
     screen.getByRole("button", { name: "Move Month earlier in Columns" }),
   );
+  expect(screen.getByLabelText("Month axis location")).toHaveFocus();
   fireEvent.change(screen.getByLabelText("Scenario axis location"), {
     target: { value: "rows" },
   });
@@ -3347,7 +4298,7 @@ it("moves and reorders every canonical layout role without changing selection or
     target: { value: "rows" },
   });
   expect(screen.getByLabelText("Month axis location")).toHaveValue("columns");
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(
       fixture.calls.some(
@@ -3385,9 +4336,9 @@ it("suggests primary axes for an opened canonical view without regenerating its 
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(
       fixture.calls.some(
@@ -3421,7 +4372,8 @@ it.each(["same-values-again", "changed-authority", "newer-layout"] as const)(
       expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-    fireEvent.click(screen.getByText("Save current view"));
+    showViewLibrary();
+    fireEvent.click(screen.getByText("Name and save view"));
     fireEvent.change(screen.getByLabelText("Display name"), {
       target: { value: "Reviewed view" },
     });
@@ -3467,20 +4419,32 @@ it.each(["same-values-again", "changed-authority", "newer-layout"] as const)(
 );
 
 it.each(["save", "delete"] as const)(
-  "releases obsolete %s presentation on authority refresh without clearing a newer operation's busy state",
+  "reconciles an earlier %s after authority refresh before settling a newer save",
   async (operation) => {
     const fixture = canonicalReshapeFixture();
     const pending: Array<(response: Response) => void> = [];
-    fixture.control.save = () =>
+    const packets: any[] = [];
+    fixture.control.save = (body) =>
       new Promise<Response>((resolve) => {
+        packets.push(body);
         pending.push(resolve);
       });
-    fixture.control.remove = fixture.control.save;
+    fixture.control.remove = (body, signal) =>
+      new Promise<Response>((resolve, reject) => {
+        packets.push(body);
+        pending.push(resolve);
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      });
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-    fireEvent.click(screen.getByText("Save current view"));
+    showViewLibrary();
+    fireEvent.click(screen.getByText("Name and save view"));
     fireEvent.change(screen.getByLabelText("Display name"), {
       target: { value: "Earlier authority" },
     });
@@ -3502,35 +4466,60 @@ it.each(["save", "delete"] as const)(
       />,
     );
     const save = screen.getByRole("button", { name: "Save view" });
-    await waitFor(() => expect(save).toBeEnabled());
+    if (operation === "save") {
+      expect(save).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Check original view save" }),
+      ).toBeInTheDocument();
+      await act(async () =>
+        pending[0](
+          fixture.response({ ...fixture.grid, name: "Earlier authority" }),
+        ),
+      );
+      await waitFor(() => expect(save).toBeEnabled());
+    } else {
+      expect(save).toBeDisabled();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Check deletion outcome" }),
+        ).toBeEnabled(),
+      );
+      fireEvent.click(
+        screen.getByRole("button", { name: "Check deletion outcome" }),
+      );
+      await waitFor(() => expect(pending).toHaveLength(2));
+      expect(packets[1]).toEqual(packets[0]);
+      await act(async () => pending[1](fixture.deletionResponse(packets[1])));
+      await waitFor(() => expect(save).toBeEnabled());
+    }
     fireEvent.change(screen.getByLabelText("Display name"), {
       target: { value: "Current authority" },
     });
     fireEvent.click(save);
-    await waitFor(() => expect(pending).toHaveLength(2));
-    await act(async () =>
-      pending[0](
-        fixture.response(
-          operation === "save"
-            ? { ...fixture.grid, name: "Earlier authority" }
-            : { gridId: fixture.grid.gridId, status: "Deleted" },
-        ),
-      ),
-    );
+    const saveIndex = operation === "delete" ? 2 : 1;
+    await waitFor(() => expect(pending).toHaveLength(saveIndex + 1));
+    if (operation === "delete")
+      await act(async () => pending[0](fixture.deletionResponse(packets[0])));
     expect(save).toBeDisabled();
     expect(
       screen.queryByText(/^Saved Earlier authority/),
     ).not.toBeInTheDocument();
-    expect(screen.queryByText(/^Deleted /)).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Stable grid ID")).toHaveValue(
+    expect(
+      screen.queryByText(/^Original deletion of /),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("saved-view-id")).toHaveValue(
       fixture.definition.viewId,
     );
     expect(screen.getByLabelText("Display name")).toHaveValue(
       "Current authority",
     );
-    expect(unsavedWorkSnapshot()).toHaveLength(1);
+    expect(
+      unsavedWorkSnapshot().some(
+        (item) => item.label === "Unconfirmed saved view",
+      ),
+    ).toBe(true);
     await act(async () =>
-      pending[1](
+      pending[saveIndex](
         fixture.response({ ...fixture.grid, name: "Current authority" }),
       ),
     );
@@ -3548,7 +4537,7 @@ it.each(["filtered", "refused"] as const)(
     await waitFor(() => expect(open).toBeEnabled());
     fireEvent.click(open);
     expect(screen.getByLabelText("Configured grid source")).toHaveTextContent(
-      "combined",
+      "Raw and calculated",
     );
     fixture.control.list = () =>
       outcome === "filtered"
@@ -3565,15 +4554,18 @@ it.each(["filtered", "refused"] as const)(
             }),
             { status: 403 },
           );
-    fireEvent.click(screen.getByRole("button", { name: "Refresh views" }));
+    showViewLibrary();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
     await waitFor(() => expect(open).toBeDisabled());
     await waitFor(() =>
       expect(screen.getByLabelText("Configured grid source")).toHaveTextContent(
-        "raw",
+        /^Source layer: Raw\.$/,
       ),
     );
     expect(
-      screen.queryByRole("option", { name: fixture.grid.name }),
+      screen.queryByRole("radio", {
+        name: `Select view ${fixture.grid.name} (${fixture.grid.gridId})`,
+      }),
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/^Opened /)).not.toBeInTheDocument();
   },
@@ -3582,30 +4574,30 @@ it.each(["filtered", "refused"] as const)(
 it("keeps a newer local view draft after deletion of its original saved definition completes", async () => {
   const fixture = canonicalReshapeFixture();
   let finish!: (response: Response) => void;
-  fixture.control.remove = () =>
+  let packet: any;
+  fixture.control.remove = (body) =>
     new Promise<Response>((resolve) => {
+      packet = body;
       finish = resolve;
     });
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByText("Save current view"));
+  showViewLibrary();
+  fireEvent.click(screen.getByText("Name and save view"));
+  showViewLibrary();
   fireEvent.click(screen.getByRole("button", { name: "Delete view" }));
   await waitFor(() => expect(finish).toBeDefined());
   fireEvent.change(screen.getByLabelText("Display name"), {
     target: { value: "Newer local definition" },
   });
-  await act(async () =>
-    finish(
-      fixture.response({ gridId: fixture.grid.gridId, status: "Deleted" }),
-    ),
-  );
+  await act(async () => finish(fixture.deletionResponse(packet)));
   expect(screen.getByLabelText("Display name")).toHaveValue(
     "Newer local definition",
   );
   expect(screen.getByLabelText("Configured grid source")).toHaveTextContent(
-    "combined",
+    "Raw and calculated",
   );
   expect(unsavedWorkSnapshot()).toHaveLength(1);
 });
@@ -3640,18 +4632,21 @@ it("retains the reshaped canonical draft when inspecting a cell and returning to
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByText("Save current view"));
+  showViewLibrary();
+  fireEvent.click(screen.getByText("Name and save view"));
   fireEvent.change(screen.getByLabelText("Rows"), {
     target: { value: "Region" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
   const cell = await screen.findByRole("button", { name: /125\.00000000/ });
   fireEvent.click(cell);
-  const close = await screen.findByRole("button", { name: "Close writeback" });
+  const close = await screen.findByRole("button", {
+    name: "Close cell details",
+  });
   await waitFor(() => expect(close).toBeEnabled());
   fireEvent.click(close);
   expect(cell).toHaveFocus();
-  expect(screen.getByLabelText("Stable grid ID")).toHaveValue(
+  expect(screen.getByTestId("saved-view-id")).toHaveValue(
     fixture.definition.viewId,
   );
   expect(screen.getByLabelText("Display name")).toHaveValue(
@@ -3706,9 +4701,11 @@ it("automatically discovers all shared saved views in a visible region without a
   expect(screen.getByRole("region", { name: "Saved views" }).tagName).toBe(
     "SECTION",
   );
-  expect(screen.getByRole("combobox", { name: "Saved view" })).toBeVisible();
   expect(
-    screen.queryByRole("option", { name: "No saved views" }),
+    screen.getByRole("searchbox", { name: "Find a saved view" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByText("0 saved views", { exact: true }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Open view" })).toBeDisabled();
   await act(async () => {
@@ -3720,7 +4717,7 @@ it("automatically discovers all shared saved views in a visible region without a
     );
   });
   await waitFor(() => expect(screen.getByText("5 saved views")).toBeVisible());
-  expect(screen.getByRole("option", { name: /View five/ })).toBeInTheDocument();
+  expect(screen.getByRole("radio", { name: /View five/ })).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled();
   expect(requests).toEqual([
     {
@@ -3803,14 +4800,14 @@ it.each(["application", "authority", "issuer", "security"] as const)(
       pending[0].resolve(savedViewResponse([savedView("stale-private-view")]));
     });
     expect(
-      screen.queryByRole("option", { name: /stale-private-view/ }),
+      screen.queryByRole("radio", { name: /stale-private-view/ }),
     ).not.toBeInTheDocument();
     await act(async () => {
       pending[1].resolve(savedViewResponse([savedView("current-view")]));
     });
     await waitFor(() =>
       expect(
-        screen.getByRole("option", { name: /current-view/ }),
+        screen.getByRole("radio", { name: /current-view/ }),
       ).toBeInTheDocument(),
     );
     expect(pending[1].applicationId).toBe(
@@ -3848,7 +4845,7 @@ it("clears loaded view names immediately on permission revocation and loads when
   );
   await waitFor(() =>
     expect(
-      screen.getByRole("option", { name: /View authorized/ }),
+      screen.getByRole("radio", { name: /View authorized/ }),
     ).toBeInTheDocument(),
   );
   expect(reads).toBe(1);
@@ -3861,7 +4858,7 @@ it("clears loaded view names immediately on permission revocation and loads when
     />,
   );
   expect(
-    screen.queryByRole("option", { name: /View authorized/ }),
+    screen.queryByRole("radio", { name: /View authorized/ }),
   ).not.toBeInTheDocument();
   expect(reads).toBe(1);
 });
@@ -3894,13 +4891,14 @@ it("distinguishes a saved-view read failure from a verified empty catalog and re
     expect(screen.getByRole("alert")).toHaveTextContent("READ_UNAVAILABLE"),
   );
   expect(
-    screen.queryByRole("option", { name: "No saved views" }),
+    screen.queryByText("0 saved views", { exact: true }),
   ).not.toBeInTheDocument();
   expect(screen.queryByText("0 saved views")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Refresh views" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
   await waitFor(() =>
     expect(
-      screen.getByRole("option", { name: "No saved views" }),
+      screen.getByText("0 saved views", { exact: true }),
     ).toBeInTheDocument(),
   );
   expect(screen.getByText("0 saved views")).toBeVisible();
@@ -3931,10 +4929,11 @@ it("refreshes view discovery without losing a draft and guards opening another v
     />,
   );
   await waitFor(() => expect(screen.getByText("1 saved view")).toBeVisible());
-  fireEvent.click(screen.getByText("Save current view"));
-  fireEvent.change(screen.getByLabelText("Stable grid ID"), {
-    target: { value: "my-draft" },
-  });
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  const draftId = (screen.getByTestId("saved-view-id") as HTMLInputElement)
+    .value;
+  expect(draftId).toMatch(/^view-[0-9a-f-]{36}$/);
   fireEvent.change(screen.getByLabelText("Display name"), {
     target: { value: "Unsaved draft" },
   });
@@ -3944,20 +4943,21 @@ it("refreshes view discovery without losing a draft and guards opening another v
   fireEvent.change(screen.getByLabelText("Columns"), {
     target: { value: "Account" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Refresh views" }));
+  showViewLibrary();
+  fireEvent.click(screen.getByRole("button", { name: "Refresh list" }));
   await waitFor(() => expect(reads).toBe(2));
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
-  expect(screen.getByLabelText("Stable grid ID")).toHaveValue("my-draft");
+  expect(screen.getByTestId("saved-view-id")).toHaveValue(draftId);
   expect(screen.getByLabelText("Display name")).toHaveValue("Unsaved draft");
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
   expect(transition).toHaveBeenCalledOnce();
   expect(screen.getByLabelText("Rows")).toHaveValue("Period");
-  expect(screen.getByLabelText("Stable grid ID")).toHaveValue("my-draft");
+  expect(screen.getByTestId("saved-view-id")).toHaveValue(draftId);
   act(() => transition.mock.calls[0][0]());
   expect(screen.getByLabelText("Rows")).toHaveValue("Account");
-  expect(screen.getByLabelText("Stable grid ID")).toHaveValue("shared");
+  expect(screen.getByTestId("saved-view-id")).toHaveValue("shared");
 });
 
 it("shows every configured saved axis and labels the own read actually executed", async () => {
@@ -4029,7 +5029,7 @@ it("shows every configured saved axis and labels the own read actually executed"
           nextAfterMemberId: null,
         });
       if (program.function === "facts.cube.resolved.binding.list")
-        return response({ bindings: [] });
+        return response({ bindings: [], nextAfterBindingId: null });
       if (program.function === "facts.cube.resolved.read")
         return response({
           rows: [
@@ -4081,26 +5081,34 @@ it("shows every configured saved axis and labels the own read actually executed"
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  const summary = screen.getByLabelText("Current grid layout");
-  expect(summary).toHaveTextContent(`6 axes · ${rowIds.join(" / ")}`);
-  expect(summary).toHaveTextContent(`2 axes · ${columnIds.join(" / ")}`);
-  expect(summary).toHaveTextContent("1 axis · Scenario");
-  expect(summary).toHaveTextContent(
-    `6 axes · ${fixedIds.slice(1).join(" / ")}`,
-  );
+  fireEvent.click(gridLayoutEntry());
+  for (const [role, ids] of [
+    ["Rows", rowIds],
+    ["Columns", columnIds],
+    ["Pages", ["Scenario"]],
+    ["Filters", fixedIds.slice(1)],
+  ] as const) {
+    const area = screen.getByRole("group", { name: role });
+    expect(area.querySelectorAll(".layout-axis-item")).toHaveLength(ids.length);
+    for (const id of ids) expect(area).toHaveTextContent(id);
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Close layout" }));
   const secondary = screen.getByLabelText("Opened grid layout");
   for (const id of [...rowIds, ...columnIds, ...fixedIds])
     expect(secondary).toHaveTextContent(id);
-  expect(screen.getByText("No snapshot read")).toBeInTheDocument();
-  expect(screen.getByLabelText("Value semantics")).toHaveValue("own");
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-  await waitFor(() => expect(screen.getByText("25.00")).toBeInTheDocument());
+  expect(screen.getByLabelText("Values to show")).toHaveValue("own");
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: /\. 25\.00$/ }),
+    ).toBeInTheDocument(),
+  );
   expect(screen.getByLabelText("Loaded grid read")).toHaveTextContent(
     "Own input at each member · input · current",
   );
   expect(screen.getByLabelText("Loaded grid read")).not.toHaveTextContent(
     "effective",
   );
+  expect(screen.queryByLabelText("Configured read policy")).toBeNull();
   const read = calls.find(
     (call) => call.function === "facts.cube.resolved.read",
   );
@@ -4109,14 +5117,16 @@ it("shows every configured saved axis and labels the own read actually executed"
     selection: definition.selection,
     dynamicFallback: false,
   });
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "effective" },
   });
-  expect(screen.getByRole("button", { name: "Read grid" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Refresh data" })).toBeDisabled();
   expect(screen.getByLabelText("Grid read unavailable")).toHaveTextContent(
     "cannot replace that source layer",
   );
-  expect(screen.queryByText("25.00")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /\. 25\.00$/ }),
+  ).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
   expect(
     calls.filter((call) => call.function === "facts.cube.resolved.read"),
@@ -4158,22 +5168,23 @@ it("ignores a delayed grid result after its read policy changes", async () => {
           "metadata.dimension.list": {},
           "metadata.member.list": {},
           "facts.cube.resolved.read": {},
+          "facts.cube.scan": {},
         },
       }}
       index={0}
       subject="owner"
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
     ).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() => expect(resolveRead).toBeTypeOf("function"));
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "stored" },
   });
   expect(readSignal?.aborted).toBe(true);
@@ -4204,7 +5215,7 @@ it("ignores a delayed grid result after its read policy changes", async () => {
   );
   expect(screen.queryByText("stale-private-value")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
-  expect(screen.getByText("No snapshot read")).toBeInTheDocument();
+  expect(screen.getByText("No values loaded")).toBeInTheDocument();
   expect(screen.getByLabelText("Configured read policy")).toHaveTextContent(
     "Stored raw values",
   );
@@ -4235,6 +5246,7 @@ it("reports a failed effective read without substituting own or raw values", asy
               stages: [],
             },
           ],
+          nextAfterBindingId: null,
         });
       reads.push(program);
       return new Response(JSON.stringify({ code: "CALCULATION_REQUIRED" }), {
@@ -4258,20 +5270,20 @@ it("reports a failed effective read without substituting own or raw values", asy
       subject="owner"
     />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
     ).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
-  fireEvent.change(screen.getByLabelText("Value semantics"), {
+  fireEvent.change(screen.getByLabelText("Values to show"), {
     target: { value: "effective" },
   });
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(screen.getByRole("alert")).toHaveTextContent("CALCULATION_REQUIRED"),
   );
@@ -4287,7 +5299,7 @@ it("reports a failed effective read without substituting own or raw values", asy
       dynamicFallback: false,
     },
   });
-  expect(screen.getByText("No snapshot read")).toBeInTheDocument();
+  expect(screen.getByText("No values loaded")).toBeInTheDocument();
   expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
 });
 
@@ -4401,22 +5413,16 @@ it("reads the complete canonical combined selection and keeps its two values sep
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
   await waitFor(() =>
     expect(
-      screen.getByText("Raw: 100.00000000 · Calculated: 105.00000000"),
+      screen.getByRole("button", {
+        name: /Raw: 100\.00000000 · Calculated: 105\.00000000$/,
+      }),
     ).toBeInTheDocument(),
   );
   expect(screen.getByLabelText("Loaded grid read")).toHaveTextContent(
     "Separate raw and calculated values",
   );
-  expect(screen.getByRole("button", { name: "KPI" })).toBeDisabled();
-  expect(screen.getByRole("button", { name: "Chart" })).toBeDisabled();
-  expect(
-    screen.getByText(
-      /KPI and chart presentations require a single source layer/,
-    ),
-  ).toBeInTheDocument();
   const actual = calls.find(
     (call) => call.function === "facts.cube.resolved.read",
   );
@@ -4442,264 +5448,9 @@ it("reads the complete canonical combined selection and keeps its two values sep
     "Raw100.00000000Calculated105.00000000",
   );
   expect(
-    screen.queryByRole("button", { name: "Submit durable writeback" }),
+    screen.queryByRole("button", { name: "Save changes" }),
   ).not.toBeInTheDocument();
 });
-
-const presentationValue = (
-  value: string | null,
-  unit: string | Record<string, unknown> = "amount",
-) => ({
-  value,
-  unit,
-  present: value !== null,
-  origin: "input",
-  currentness: "current",
-  resultStateToken: null,
-});
-
-it.each([
-  { name: "empty results", values: [], reason: /loaded page has none/ },
-  {
-    name: "missing values",
-    values: [[presentationValue(null)]],
-    reason: /missing values are not treated as zero/,
-  },
-  {
-    name: "present empty text",
-    values: [[presentationValue("", "text")]],
-    reason: /loaded page contains text/,
-  },
-  {
-    name: "mixed text and numbers",
-    values: [
-      [presentationValue("0.00000000")],
-      [presentationValue("note", "text")],
-    ],
-    reason: /loaded page contains text/,
-  },
-  {
-    name: "different currencies",
-    values: [
-      [presentationValue("1.20000000", { type: "currency", memberId: "CHF" })],
-      [presentationValue("1.30000000", { type: "currency", memberId: "USD" })],
-    ],
-    reason: /loaded page contains different units/,
-  },
-  {
-    name: "multiple values at one coordinate",
-    values: [
-      [presentationValue("1.00000000"), presentationValue("2.00000000")],
-    ],
-    reason: /require one value per coordinate/,
-  },
-  {
-    name: "zero alongside a missing value in another unit",
-    values: [
-      [presentationValue("0.00000000")],
-      [presentationValue(null, "ratio")],
-    ],
-    reason: null,
-    label: "0.00000000",
-    scope: /Showing 1 of 1 present numeric values.*Missing values are omitted/,
-  },
-  {
-    name: "matching currencies with differently ordered unit fields",
-    values: [
-      [presentationValue("1.20000000", { type: "currency", memberId: "CHF" })],
-      [presentationValue("1.30000000", { memberId: "CHF", type: "currency" })],
-    ],
-    reason: null,
-    label: "1.20000000 CHF",
-    scope: /Showing 2 of 2 present numeric values/,
-  },
-  {
-    name: "bounded cards within a larger page",
-    values: Array.from({ length: 25 }, () => [presentationValue("0.00000000")]),
-    reason: null,
-    label: "0.00000000",
-    scope: /Showing 24 of 25 present numeric values/,
-  },
-  {
-    name: "an intermediate presentation page",
-    values: [
-      [presentationValue("1.00000000")],
-      [presentationValue("2.00000000")],
-    ],
-    pageSize: 1,
-    reason: null,
-    label: "1.00000000",
-    scope: /More grid pages are available; this is not the complete selection/,
-  },
-])(
-  "explains KPI/chart availability for $name without changing the read",
-  async (scenario) => {
-    const definition = viewDefinition();
-    const rows = scenario.values.map((values, index) => ({
-      members: { Account: `Account-${index}`, Period: "Period-member" },
-      values: { raw: values },
-    }));
-    definition.selection.dimensions[0].include = {
-      kind: "members",
-      memberIds: rows.length
-        ? rows.map((row) => row.members.Account)
-        : ["Account-empty"],
-    };
-    const calls: string[] = [];
-    let finishRead: ((response: Response) => void) | undefined;
-    const response = (result: unknown) =>
-      new Response(JSON.stringify({ result }));
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (_input, init) => {
-        const { program } = JSON.parse(String(init?.body));
-        calls.push(program.function);
-        if (program.function === "metadata.dimension.list")
-          return savedViewDimensions();
-        if (program.function === "grid.definition.list")
-          return response({
-            grids: [
-              { ...savedView("grid-a"), name: definition.name, definition },
-            ],
-            nextAfterGridId: null,
-            collectionToken: "b".repeat(64),
-          });
-        if (program.function === "metadata.member.list")
-          return response({
-            rows: [],
-            nextAfterMemberId: null,
-            metadataRevision: 11,
-          });
-        if (program.function !== "facts.cube.resolved.read")
-          throw new Error(`Unexpected ${program.function}`);
-        return new Promise<Response>((resolve) => {
-          finishRead = resolve;
-        });
-      }),
-    );
-    render(
-      <Analyze
-        app={savedViewApp}
-        catalog={{
-          ...savedViewCatalog(),
-          functions: {
-            ...savedViewCatalog().functions,
-            "facts.cube.resolved.read": {
-              canonicalViewRead: "openepm-cube-view-read-v1",
-            },
-          },
-        }}
-        index={0}
-        subject="owner"
-      />,
-    );
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-    expect(screen.getByRole("button", { name: "KPI" })).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "KPI" }),
-    ).toHaveAccessibleDescription(/Read the grid/);
-    expect(screen.getByText("No snapshot read")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-    await waitFor(() => expect(finishRead).toBeDefined());
-    expect(
-      screen.getByRole("button", { name: "Chart" }),
-    ).toHaveAccessibleDescription(/Reading the grid/);
-    expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
-    const result = {
-      format: "openepm-cube-view-read-v1",
-      dataSource: definition.dataSource,
-      readPolicy: { semantics: "own" },
-      complete: true,
-      snapshot: { commitRevision: 23 },
-      presentation: {
-        pageSize: scenario.pageSize || 100,
-        rowCount: rows.length,
-      },
-      rows,
-    };
-    await act(async () => finishRead!(response(result)));
-    expect(screen.getByLabelText("Loaded grid read")).toBeInTheDocument();
-    if (scenario.reason) {
-      for (const name of ["KPI", "Chart"]) {
-        expect(screen.getByRole("button", { name })).toBeDisabled();
-        expect(
-          screen.getByRole("button", { name }),
-        ).toHaveAccessibleDescription(scenario.reason);
-      }
-      expect(screen.getByRole("button", { name: "Grid" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      expect(
-        screen.queryByLabelText("Snapshot KPI cards"),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByLabelText("Snapshot value chart"),
-      ).not.toBeInTheDocument();
-    } else {
-      fireEvent.click(screen.getByRole("button", { name: "KPI" }));
-      const cards = screen.getByLabelText("Snapshot KPI cards");
-      expect(
-        within(cards).getAllByText(scenario.label!)[0],
-      ).toBeInTheDocument();
-      expect(cards.querySelectorAll("article")).toHaveLength(
-        Math.min(
-          24,
-          scenario.pageSize ||
-            scenario.values.filter((values) => values[0].present).length,
-        ),
-      );
-      expect(
-        screen.getByRole("button", { name: "KPI" }),
-      ).toHaveAccessibleDescription(scenario.scope!);
-      fireEvent.click(screen.getByRole("button", { name: "Chart" }));
-      expect(
-        within(screen.getByLabelText("Snapshot value chart")).getAllByText(
-          scenario.label!,
-        )[0],
-      ).toBeInTheDocument();
-      // A later valid read of text invalidates the selected numeric presentation.
-      finishRead = undefined;
-      fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-      await waitFor(() => expect(finishRead).toBeDefined());
-      await act(async () =>
-        finishRead!(
-          response({
-            ...result,
-            presentation: { pageSize: 100, rowCount: 1 },
-            rows: [
-              {
-                members: rows[0].members,
-                values: { raw: [presentationValue("", "text")] },
-              },
-            ],
-          }),
-        ),
-      );
-      expect(screen.getByRole("button", { name: "Grid" })).toHaveAttribute(
-        "aria-pressed",
-        "true",
-      );
-      expect(screen.getByRole("button", { name: "Chart" })).toBeDisabled();
-      expect(
-        screen.queryByLabelText("Snapshot value chart"),
-      ).not.toBeInTheDocument();
-    }
-    expect(
-      calls.every((name) =>
-        [
-          "metadata.dimension.list",
-          "metadata.member.list",
-          "grid.definition.list",
-          "facts.cube.resolved.read",
-        ].includes(name),
-      ),
-    ).toBe(true);
-  },
-);
 
 it("preserves empty text, missing values and multiple calculation units in canonical results", () => {
   const value = {
@@ -4714,7 +5465,11 @@ it("preserves empty text, missing values and multiple calculation units in canon
     readPolicy: { semantics: "stored" },
     complete: true,
     snapshot: { commitRevision: 4 },
-    presentation: { pageSize: 100, rowCount: 3 },
+    presentation: {
+      pageSize: 100,
+      rowCount: 3,
+      memberOrder: { Account: ["text", "missing", "currency"] },
+    },
     rows: [
       {
         members: { Account: "text" },
@@ -4770,6 +5525,36 @@ it.each(["own", "effective"] as const)(
               result: { ...savedView("linked-view"), canonicalDigest: digest },
             }),
           );
+        if (program.function === "metadata.member.list")
+          return new Response(
+            JSON.stringify({
+              result: {
+                rows: [
+                  {
+                    member_id: `${program.arguments.dimension}-member`,
+                    name: "Member",
+                    status: "Active",
+                  },
+                ],
+                metadataRevision: 11,
+                nextAfterMemberId: null,
+              },
+            }),
+          );
+        if (program.function === "facts.cube.resolved.read")
+          return new Response(
+            JSON.stringify({
+              result: {
+                format: "openepm-cube-view-read-v1",
+                dataSource: program.arguments.view.dataSource,
+                readPolicy: program.arguments.readPolicy,
+                complete: true,
+                snapshot: { commitRevision: 9 },
+                presentation: { pageSize: 100, rowCount: 0 },
+                rows: [],
+              },
+            }),
+          );
         throw new Error(`Unexpected ${program.function}`);
       }),
     );
@@ -4811,8 +5596,12 @@ it.each(["own", "effective"] as const)(
           analyticalRead: { semantics: "own" },
         }),
       );
-      expect(screen.getByLabelText("Value semantics")).toHaveValue("own");
-      expect(screen.getByText("No snapshot read")).toBeInTheDocument();
+      expect(screen.getByLabelText("Values to show")).toHaveValue("own");
+      await waitFor(() =>
+        expect(screen.getByLabelText("Loaded grid read")).toHaveTextContent(
+          "Own input at each member",
+        ),
+      );
       fireEvent.change(screen.getByLabelText("Rows"), {
         target: { value: "Period" },
       });
@@ -4824,14 +5613,14 @@ it.each(["own", "effective"] as const)(
         ),
       );
       expect(context).toHaveBeenLastCalledWith(null);
-      expect(screen.getByRole("button", { name: "Read grid" })).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Refresh data", hidden: true }),
+      ).toBeDisabled();
+      expect(screen.queryByRole("button", { name: "Refresh data" })).toBeNull();
     }
     expect(
-      calls.every(
-        (call) =>
-          call === "metadata.dimension.list" || call === "grid.definition.read",
-      ),
-    ).toBe(true);
+      calls.filter((call) => call === "facts.cube.resolved.read"),
+    ).toHaveLength(semantics === "own" ? 1 : 0);
   },
 );
 
@@ -5010,7 +5799,7 @@ it("preserves a reopened saved-view exclusion when editing only its includes", a
     expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(gridLayoutEntry());
   fireEvent.click(screen.getByRole("button", { name: "Choose row members" }));
   const picker = await screen.findByRole("dialog", {
     name: "Choose row members",
@@ -5020,10 +5809,10 @@ it("preserves a reopened saved-view exclusion when editing only its includes", a
   fireEvent.click(
     within(picker).getByRole("button", { name: "Apply selection" }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-  await waitFor(() => expect(reads).toHaveLength(1));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+  await waitFor(() => expect(reads).toHaveLength(2));
   expect(
-    reads[0].view.selection.dimensions.find(
+    reads[1].view.selection.dimensions.find(
       (dimension: any) => dimension.dimensionId === "Account",
     ),
   ).toMatchObject({
@@ -5054,15 +5843,15 @@ it.each(["raw", "calculated", "combined"] as const)(
       expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
     );
     fireEvent.click(screen.getByRole("button", { name: "Open view" }));
-    expect(screen.getByLabelText("Value semantics")).toHaveValue(
+    expect(screen.getByLabelText("Values to show")).toHaveValue(
       kind === "raw" ? "own" : "stored",
     );
-    fireEvent.change(screen.getByLabelText("Value semantics"), {
+    fireEvent.change(screen.getByLabelText("Values to show"), {
       target: { value: "effective" },
     });
     await act(async () => {});
-    expect(screen.getByLabelText("Value semantics")).toHaveValue("effective");
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeDisabled();
+    expect(screen.getByLabelText("Values to show")).toHaveValue("effective");
+    expect(screen.getByRole("button", { name: "Refresh data" })).toBeDisabled();
     expect(screen.getByLabelText("Grid read unavailable")).toHaveTextContent(
       "This saved source layer cannot be replaced by an effective binding.",
     );
@@ -5076,8 +5865,1305 @@ it.each(["raw", "calculated", "combined"] as const)(
         (call) => call.function === "facts.cube.resolved.read",
       ),
     ).toHaveLength(0);
-    expect(screen.getByLabelText("Current grid layout")).toHaveTextContent(
+    fireEvent.click(gridLayoutEntry());
+    expect(screen.getByLabelText("Ordered view layout")).toHaveTextContent(
       "Company",
     );
+  },
+);
+
+it("rejects a canonical response without a page size instead of displaying a false empty grid", async () => {
+  const fixture = canonicalReshapeFixture("raw");
+  fixture.control.read = (body) =>
+    fixture.response({
+      format: "openepm-cube-view-read-v1",
+      dataSource: body.program.arguments.view.dataSource,
+      readPolicy: body.program.arguments.readPolicy,
+      complete: true,
+      rows: [
+        {
+          members: {},
+          values: {
+            raw: [{ present: true, value: "125.00000000", unit: "amount" }],
+          },
+        },
+      ],
+      snapshot: { commitRevision: 9 },
+      presentation: { rowCount: 1 },
+    });
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  expect(
+    await screen.findByText(
+      "The returned read does not match the requested view and read policy.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByLabelText("Loaded grid read")).not.toBeInTheDocument();
+});
+
+it.each(["resolved", "canonical"])(
+  "keeps authoritative dynamic-list order across sparse axes and pages in a %s read",
+  async (mode) => {
+    const base = viewDefinition({
+      id: "ordered-list",
+      name: "View ordered-list",
+      rows: ["Account"],
+      columns: ["Period"],
+    });
+    const definition = {
+      ...base,
+      selection: {
+        ...base.selection,
+        dimensions: ["Account", "Period"].map((dimensionId) => ({
+          dimensionId,
+          include: {
+            kind: "member_list" as const,
+            listId: dimensionId + "-list",
+            parameters: {},
+          },
+          exclude: null,
+        })),
+      },
+    };
+    const memberOrder = {
+      Account: ["Revenue", "Cost", "Other"],
+      Period: ["Jan", "Feb"],
+    };
+    const coordinates = [
+      { Account: "Other", Period: "Jan" },
+      { Account: "Cost", Period: "Jan" },
+      { Account: "Revenue", Period: "Feb" },
+    ];
+    let reads = 0;
+    const response = (result: unknown) =>
+      new Response(JSON.stringify({ result }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        if (program.function === "metadata.dimension.list")
+          return savedViewDimensions();
+        if (program.function === "grid.definition.list")
+          return response({
+            grids: [{ ...savedView("ordered-list"), definition }],
+            nextAfterGridId: null,
+            collectionToken: "b".repeat(64),
+          });
+        if (program.function === "metadata.member.list")
+          return response({
+            rows: [
+              ...memberOrder[
+                program.arguments.dimension as keyof typeof memberOrder
+              ],
+            ]
+              .reverse()
+              .map((member_id) => ({
+                member_id,
+                name: member_id,
+                status: "Active",
+              })),
+            metadataRevision: 11,
+            nextAfterMemberId: null,
+          });
+        if (program.function === "facts.cube.resolved.read") {
+          reads++;
+          const selection = (program.arguments.view || program.arguments)
+            .selection;
+          expect(selection).toEqual(definition.selection);
+          const values = coordinates.map((members, index) => ({
+            members,
+            present: true,
+            value: `${index + 1}.00000001`,
+            resultUnit: "amount",
+            origin: "input",
+            currentness: "current",
+            resultStateToken: null,
+            lineage: [],
+          }));
+          const common = {
+            snapshot: { commitRevision: 9 },
+            presentation: {
+              pageSize: 2,
+              rowCount: 3,
+              memberOrder,
+              suppression: { missing: false, zero: false },
+            },
+          };
+          return mode === "canonical"
+            ? response({
+                ...common,
+                format: "openepm-cube-view-read-v1",
+                dataSource: definition.dataSource,
+                readPolicy: program.arguments.readPolicy,
+                complete: true,
+                rows: values.map(({ members, resultUnit, ...value }) => ({
+                  members,
+                  values: { raw: [{ ...value, unit: resultUnit }] },
+                })),
+              })
+            : response({ ...common, rows: values, stages: [] });
+        }
+        throw new Error(`Unexpected ${program.function}`);
+      }),
+    );
+    render(
+      <Analyze
+        app={savedViewApp}
+        catalog={{
+          ...savedViewCatalog(),
+          functions: {
+            ...savedViewCatalog().functions,
+            "facts.cube.resolved.read":
+              mode === "canonical"
+                ? { canonicalViewRead: "openepm-cube-view-read-v1" }
+                : {},
+          },
+        }}
+        index={0}
+        subject="owner"
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    const grid = () =>
+      within(screen.getByRole("region", { name: "Grid results" }));
+    await waitFor(() =>
+      expect(
+        grid()
+          .getAllByRole("rowheader")
+          .map((x) => x.textContent),
+      ).toEqual(["Revenue", "Cost"]),
+    );
+    expect(
+      grid()
+        .getAllByRole("columnheader")
+        .map((x) => x.textContent),
+    ).toEqual(["Account", "JanPeriod", "FebPeriod"]);
+    expect(
+      grid().getByRole("button", {
+        name: /Account Revenue, Period Feb.*3.00000001/,
+      }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    expect(
+      grid()
+        .getAllByRole("rowheader")
+        .map((x) => x.textContent),
+    ).toEqual(["Other"]);
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    expect(reads).toBe(1);
+  },
+);
+
+it.each([
+  {
+    code: "CUBE_SELECTION_MEMBER_LIST_UNPUBLISHED",
+    browseLists: true,
+    title: "Member list unavailable",
+  },
+  {
+    code: "CUBE_SELECTION_MEMBER_LIST_UNPUBLISHED",
+    browseLists: false,
+    title: "Member list unavailable",
+  },
+  {
+    code: "METADATA_SELECTION_SCOPE_UNAVAILABLE",
+    browseLists: true,
+    title: "Selection unavailable",
+  },
+])(
+  "recovers the same view after $code without a false empty result (list access: $browseLists)",
+  async ({ code, browseLists, title }) => {
+    const fixture = canonicalReshapeFixture("raw");
+    const openLists = vi.fn();
+    const catalog = {
+      ...fixture.catalog,
+      functions: {
+        ...fixture.catalog.functions,
+        ...(browseLists ? { "metadata.member_list.list": {} } : {}),
+      },
+    };
+    fixture.view.rerender(
+      <Analyze
+        app={savedViewApp}
+        catalog={catalog}
+        index={0}
+        subject="owner"
+        onOpenMemberLists={openLists}
+      />,
+    );
+    const members = Object.fromEntries(
+      fixture.definition.selection.dimensions.map((axis) => [
+        axis.dimensionId,
+        axis.include.kind === "member"
+          ? axis.include.memberId
+          : axis.include.memberIds[0],
+      ]),
+    );
+    let refused = false;
+    fixture.control.read = (body) =>
+      refused
+        ? new Response(JSON.stringify({ code }), {
+            status: code === "METADATA_SELECTION_SCOPE_UNAVAILABLE" ? 403 : 400,
+          })
+        : fixture.response({
+            format: "openepm-cube-view-read-v1",
+            dataSource: fixture.definition.dataSource,
+            readPolicy: body.program.arguments.readPolicy,
+            complete: true,
+            snapshot: { commitRevision: 9 },
+            presentation: {
+              pageSize: 37,
+              rowCount: 1,
+              memberOrder: Object.fromEntries(
+                Object.entries(members).map(([axis, member]) => [
+                  axis,
+                  [member],
+                ]),
+              ),
+            },
+            rows: [
+              {
+                members,
+                values: {
+                  raw: [
+                    {
+                      present: true,
+                      value: "123.45678901",
+                      unit: "amount",
+                      origin: "input",
+                      currentness: "current",
+                      resultStateToken: null,
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    await screen.findByRole("button", { name: /123\.45678901$/ });
+    const original = fixture.calls.find(
+      (x) => x.function === "facts.cube.resolved.read",
+    );
+    refused = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
+    const alert = await screen.findByRole("alert");
+    expect(within(alert).getByRole("heading", { name: title })).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /123\.45678901$/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Current empty result"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Use Refresh data to load the selected view."),
+    ).not.toBeInTheDocument();
+    expect(within(alert).getByText(code)).not.toBeVisible();
+    fireEvent.click(within(alert).getByText("Technical details"));
+    expect(within(alert).getByText(code)).toBeVisible();
+    if (browseLists && code === "CUBE_SELECTION_MEMBER_LIST_UNPUBLISHED") {
+      fireEvent.click(
+        within(alert).getByRole("button", { name: "Open member lists" }),
+      );
+      expect(openLists).toHaveBeenCalledOnce();
+    } else {
+      expect(
+        screen.queryByRole("button", { name: "Open member lists" }),
+      ).not.toBeInTheDocument();
+      expect(alert).toHaveTextContent(/administrator/);
+    }
+    refused = false;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
+    await screen.findByRole("button", { name: /123\.45678901$/ });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      fixture.calls.filter((x) => x.function === "facts.cube.resolved.read"),
+    ).toEqual([original, original, original]);
+    expect(
+      fixture.calls.some((x) => x.function === "grid.definition.save"),
+    ).toBe(false);
+  },
+);
+
+it.each([
+  "CUBE_SELECTION_MEMBER_LIST_UNPUBLISHED",
+  "METADATA_SELECTION_SCOPE_UNAVAILABLE",
+])(
+  "offers exact Member List recovery only for the specific failure (%s)",
+  async (code) => {
+    const f = canonicalReshapeFixture("raw");
+    f.grid.canonicalDigest = "d".repeat(64);
+    const axis = f.definition.selection.dimensions.find(
+      (item) => item.dimensionId === "Scenario",
+    )!;
+    Object.assign(axis, {
+      include: {
+        kind: "member_list",
+        listId: "planning-scenarios",
+        parameters: {},
+      },
+    });
+    const existing = vi.mocked(fetch).getMockImplementation()!;
+    const details: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.program.function === "grid.definition.read")
+          return f.response(f.grid);
+        if (body.program.function === "metadata.member_list.read") {
+          details.push(body.program.arguments.listId);
+          return f.response({
+            listId: "planning-scenarios",
+            name: "Planning scenarios",
+            dimensionId: "Scenario",
+            stateToken: "a".repeat(64),
+            canonicalDigest: "b".repeat(64),
+            status: "Inactive",
+            active: false,
+            valid: true,
+            executable: false,
+            definition: {},
+            currentMetadataRevision: 11,
+            policyRevision: 1,
+          });
+        }
+        return existing(url, init);
+      }),
+    );
+    const openLists = vi.fn();
+    f.control.read = () => Response.json({ code }, { status: 400 });
+    f.view.rerender(
+      <Analyze
+        app={savedViewApp}
+        catalog={{
+          ...f.catalog,
+          functions: {
+            ...f.catalog.functions,
+            "grid.definition.read": {},
+            "metadata.member_list.list": {},
+            "metadata.member_list.read": {},
+          },
+        }}
+        index={0}
+        subject="owner"
+        onOpenMemberLists={openLists}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    expect(details).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    const alert = await screen.findByRole("alert");
+    if (code === "METADATA_SELECTION_SCOPE_UNAVAILABLE") {
+      expect(details).toEqual([]);
+      expect(
+        within(alert).queryByRole("region", {
+          name: "Member lists used by this view",
+        }),
+      ).not.toBeInTheDocument();
+      expect(openLists).not.toHaveBeenCalled();
+      return;
+    }
+    const action = await within(alert).findByRole("button", {
+      name: "Open Planning scenarios",
+    });
+    expect(alert).toHaveTextContent("Inactive");
+    fireEvent.click(action);
+    expect(openLists).toHaveBeenCalledWith(
+      { listId: "planning-scenarios", dimensionId: "Scenario" },
+      {
+        viewId: f.definition.viewId,
+        viewDigest: "d".repeat(64),
+        analyticalRead: { semantics: "own" },
+      },
+    );
+    expect(details).toEqual(["planning-scenarios"]);
+    expect(
+      f.calls.some((call) => call.function === "grid.definition.save"),
+    ).toBe(false);
+  },
+);
+
+function readerRecoveryFixture() {
+  const f = canonicalReshapeFixture("raw", false, "group_assignments");
+  const members = Object.fromEntries(
+    f.definition.selection.dimensions.map((a) => [
+      a.dimensionId,
+      a.include.kind === "member" ? a.include.memberId : a.include.memberIds[0],
+    ]),
+  );
+  let denied = false;
+  f.control.read = (body) =>
+    denied
+      ? new Response(JSON.stringify({ code: "APPLICATION_ACTION_REQUIRED" }), {
+          status: 403,
+        })
+      : f.response({
+          format: "openepm-cube-view-read-v1",
+          dataSource: f.definition.dataSource,
+          readPolicy: body.program.arguments.readPolicy,
+          complete: true,
+          snapshot: { commitRevision: 9 },
+          presentation: { pageSize: 37, rowCount: 1 },
+          rows: [
+            {
+              members,
+              values: {
+                raw: [
+                  {
+                    present: true,
+                    value: "131.51250001",
+                    unit: "amount",
+                    origin: "input",
+                    currentness: "current",
+                    resultStateToken: null,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+  const withdrawn = {
+    ...f.catalog,
+    revisions: { ...f.catalog.revisions, security: 2 },
+    functions: Object.fromEntries(
+      Object.entries(f.catalog.functions).filter(
+        ([name]) => name !== "facts.cube.resolved.read",
+      ),
+    ),
+  };
+  const restored = {
+    ...f.catalog,
+    revisions: { ...f.catalog.revisions, security: 3 },
+  };
+  const refresh =
+    vi.fn<
+      NonNullable<React.ComponentProps<typeof Analyze>["onRefreshCatalog"]>
+    >();
+  const show = (
+    catalog: React.ComponentProps<typeof Analyze>["catalog"] = f.catalog,
+    extra: Partial<React.ComponentProps<typeof Analyze>> = {},
+  ) =>
+    f.view.rerender(
+      <Analyze
+        app={savedViewApp}
+        catalog={catalog}
+        index={0}
+        subject="owner"
+        onRefreshCatalog={refresh}
+        {...extra}
+      />,
+    );
+  const reads = () =>
+    f.calls.filter((x) => x.function === "facts.cube.resolved.read");
+  async function withdraw() {
+    show();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+    await screen.findByRole("button", { name: /131\.51250001$/ });
+    denied = true;
+    fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
+    expect(
+      await screen.findByRole("heading", { name: "View access unavailable" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /131\.51250001$/ }),
+    ).not.toBeInTheDocument();
+    show(withdrawn);
+    await screen.findByRole("heading", { name: "View access unavailable" });
+    expect(screen.queryByText(/Choose Own input/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Current empty result"),
+    ).not.toBeInTheDocument();
+  }
+  return {
+    ...f,
+    withdrawn,
+    restored,
+    refresh,
+    show,
+    reads,
+    withdraw,
+    allow: () => {
+      denied = false;
+    },
+  };
+}
+
+it.each(["catalogue-first", "promise-first"])(
+  "rechecks Reader access and reloads the same view without navigation (%s)",
+  async (order) => {
+    const f = readerRecoveryFixture();
+    await f.withdraw();
+    const original = f.reads()[0];
+    f.refresh.mockResolvedValueOnce(f.withdrawn);
+    fireEvent.click(screen.getByRole("button", { name: "Retry view" }));
+    expect(
+      await screen.findByText(/Access is still unavailable/),
+    ).toBeVisible();
+    expect(f.reads()).toHaveLength(2);
+    let finish!: (catalog: typeof f.catalog) => void;
+    f.refresh.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const retry = screen.getByRole("button", { name: "Retry view" });
+    retry.focus();
+    fireEvent.click(retry);
+    expect(
+      screen.getByRole("button", { name: "Checking access…" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(retry).toBeEnabled();
+    expect(retry).toHaveFocus();
+    fireEvent.click(retry);
+    expect(f.refresh).toHaveBeenCalledTimes(2);
+    f.allow();
+    if (order === "catalogue-first") f.show(f.restored);
+    await act(async () => finish(f.restored));
+    if (order === "promise-first") {
+      expect(f.reads()).toHaveLength(2);
+      f.show(f.restored);
+    }
+    const value = await screen.findByRole("button", { name: /131\.51250001$/ });
+    expect(f.reads()).toEqual([original, original, original]);
+    expect(value).toHaveFocus();
+    expect(
+      screen.queryByRole("heading", { name: "View access unavailable" }),
+    ).not.toBeInTheDocument();
+    expect(f.calls.some((x) => x.function === "grid.definition.save")).toBe(
+      false,
+    );
+  },
+);
+
+it.each(["application", "identity", "unmount"])(
+  "ignores an access recheck after changing %s",
+  async (change) => {
+    const f = readerRecoveryFixture();
+    await f.withdraw();
+    let finish!: (catalog: typeof f.catalog) => void;
+    let signal: AbortSignal | undefined;
+    f.refresh.mockImplementationOnce((requested) => {
+      signal = requested;
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry view" }));
+    if (change === "unmount") f.view.unmount();
+    else
+      f.show(
+        f.restored,
+        change === "application"
+          ? { app: { ...savedViewApp, applicationId: "other" } }
+          : { subject: "other" },
+      );
+    expect(signal?.aborted).toBe(true);
+    f.allow();
+    await act(async () => finish(f.restored));
+    expect(f.reads()).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /131\.51250001$/ }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("keeps the denied view recoverable after a failed access check", async () => {
+  const f = readerRecoveryFixture();
+  await f.withdraw();
+  f.refresh.mockRejectedValueOnce(new Error("Temporary connection failure"));
+  fireEvent.click(screen.getByRole("button", { name: "Retry view" }));
+  expect(await screen.findByText(/Temporary connection failure/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Retry view" })).toBeEnabled();
+  expect(f.reads()).toHaveLength(2);
+  expect(
+    screen.getByRole("heading", { name: f.definition.name }),
+  ).toBeVisible();
+});
+
+it("cancels a pending access retry even when a changed layout is changed back", async () => {
+  const f = readerRecoveryFixture();
+  await f.withdraw();
+  let finish!: (catalog: typeof f.catalog) => void;
+  let signal: AbortSignal | undefined;
+  f.refresh.mockImplementationOnce((requested) => {
+    signal = requested;
+    return new Promise((resolve) => {
+      finish = resolve;
+    });
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Retry view" }));
+  fireEvent.click(gridLayoutEntry());
+  await waitFor(() =>
+    expect(screen.getByLabelText("Rows")).toHaveValue("Company"),
+  );
+  fireEvent.change(screen.getByLabelText("Rows"), {
+    target: { value: "Region" },
+  });
+  fireEvent.change(screen.getByLabelText("Rows"), {
+    target: { value: "Company" },
+  });
+  expect(signal?.aborted).toBe(true);
+  f.allow();
+  f.show(f.restored);
+  await act(async () => finish(f.restored));
+  expect(f.reads()).toHaveLength(2);
+  expect(
+    screen.queryByRole("button", { name: /131\.51250001$/ }),
+  ).not.toBeInTheDocument();
+});
+
+it("keeps deliberate focus movement while an access retry completes", async () => {
+  const f = readerRecoveryFixture();
+  await f.withdraw();
+  let finish!: (catalog: typeof f.catalog) => void;
+  f.refresh.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const retry = screen.getByRole("button", { name: "Retry view" });
+  retry.focus();
+  fireEvent.click(retry);
+  const views = screen.getByRole("button", { name: "Views" });
+  views.focus();
+  f.allow();
+  f.show(f.restored);
+  await act(async () => finish(f.restored));
+  await screen.findByRole("button", { name: /131\.51250001$/ });
+  expect(views).toHaveFocus();
+});
+
+async function openSaveFeedbackFixture(
+  kind: "numeric" | "text",
+  outcome: "published" | "failed" | "uncertain" = "published",
+) {
+  const submitted: any[] = [];
+  let stored = kind === "text" ? "Original" : "10.00000000";
+  let changeId = "change-1";
+  let snapshot = 2;
+  const result = (value: unknown) => Response.json({ result: value });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input, init) => {
+      const path = String(input);
+      const body = JSON.parse(String(init?.body));
+      if (path === "/api/preview")
+        return Response.json({
+          previewToken: "save-feedback-preview",
+          programDigest: "a".repeat(64),
+          revisionVector: { data_revision: snapshot },
+        });
+      if (path === "/api/operation-admission")
+        return operationAdmissionResponse();
+      if (path === "/api/submit") {
+        submitted.push(structuredClone(body));
+        if (outcome === "uncertain")
+          throw new TypeError("Connection interrupted");
+        if (outcome === "published") {
+          stored =
+            kind === "text"
+              ? body.program.arguments.mutations[0].value.text
+              : "125.00000000";
+          changeId = "change-2";
+          snapshot = 3;
+        }
+        return Response.json({
+          jobId: "c".repeat(32),
+          status: outcome,
+          ...(outcome === "published"
+            ? { receipt_revision: snapshot }
+            : { error_code: "NUMERIC_OVERFLOW" }),
+        });
+      }
+      if (body.program?.function === "metadata.dimension.list")
+        return result({
+          rows: ["Account", "Period"].map((id) => ({
+            dimension_id: id,
+            name: id,
+            model_role: id,
+            status: "Active",
+          })),
+          metadataRevision: 2,
+          nextAfterDimensionId: null,
+        });
+      if (body.program?.function === "metadata.member.list") {
+        const id =
+          body.program.arguments.dimensionId === "Account" ? "Revenue" : "Jan";
+        return result({
+          rows: [{ member_id: id, name: id, status: "Active" }],
+          metadataRevision: 2,
+          nextAfterMemberId: null,
+        });
+      }
+      if (body.program?.function === "facts.cell.editability.read")
+        return result({ editable: true, reasonCode: "RAW_INPUT_EDITABLE" });
+      if (body.program?.function === "facts.cube.scan")
+        return result({
+          rows: [
+            {
+              members: { Account: "Revenue", Period: "Jan" },
+              kind,
+              ...(kind === "text"
+                ? { text: stored, textChangeId: changeId }
+                : { amount: stored, numericChangeId: changeId }),
+            },
+          ],
+          snapshotRevision: snapshot,
+          nextCursor: null,
+          source: "raw",
+        });
+      throw new Error(`Unexpected request: ${path}`);
+    }),
+  );
+  const view = render(
+    <Analyze
+      app={{
+        workspaceId: "ws",
+        applicationId: "save-feedback",
+        name: "Feedback",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: { role: "Editor", workspaceAdministrator: false },
+        enabledCapabilities: [],
+        functions: {
+          "metadata.dimension.list": {},
+          "metadata.member.list": {},
+          "facts.numeric.batch": {},
+          "facts.text.batch": {},
+          "facts.cell.editability.read": {},
+          "facts.cube.scan": {},
+        },
+        revisions: { metadata: 2, data: 2, policy: 1, security: 1, commit: 2 },
+      }}
+      index={0}
+      subject="editor"
+    />,
+  );
+  fireEvent.click(gridLayoutEntry());
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Suggest layout" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: `Account Revenue, Period Jan. ${kind === "text" ? "Text " : ""}${stored}`,
+    }),
+  );
+  await waitFor(() => expect(screen.getByLabelText("Value")).toBeEnabled());
+  return { ...view, submitted };
+}
+
+it.each(["Cafe\u0301 🧮\nReview", ""])(
+  "keeps an exact text save current after reread, then labels later drafts as previous: %j",
+  async (text) => {
+    const { container, submitted } = await openSaveFeedbackFixture("text");
+    fireEvent.change(screen.getByLabelText("Value"), {
+      target: { value: text },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => {
+      expect(screen.getByText("Changes saved.")).toBeVisible();
+      expect(screen.getByLabelText("Value")).toBeEnabled();
+      expect(screen.getByLabelText("Current text value").textContent).toBe(
+        text || "Empty text",
+      );
+    });
+    expect(container.querySelector(".grid-save-history")).toBeNull();
+    expect(submitted).toHaveLength(1);
+    expect(submitted[0].program).toEqual(
+      buildWritebackProgram(
+        "text",
+        "set",
+        { Account: "Revenue", Period: "Jan" },
+        text,
+        "change-1",
+      ),
+    );
+    fireEvent.change(screen.getByLabelText("Value"), {
+      target: { value: "Later draft" },
+    });
+    const history = container.querySelector("details.grid-save-history")!;
+    expect(history).not.toHaveAttribute("open");
+    expect(
+      within(history as HTMLElement).getByText("Previous save"),
+    ).toBeVisible();
+    expect(screen.getByText("Changes saved.")).not.toBeVisible();
+    expect(
+      within(history as HTMLElement).queryByText("Revenue", { exact: true }),
+    ).not.toBeInTheDocument();
+    // Returning to the same text is a new edit against the reread change ID.
+    fireEvent.change(screen.getByLabelText("Value"), {
+      target: { value: text },
+    });
+    expect(
+      container.querySelector("details.grid-save-history"),
+    ).not.toHaveAttribute("open");
+    expect(screen.getByLabelText("Value")).toHaveValue(text);
+    expect(submitted).toHaveLength(1);
+  },
+);
+
+it("keeps a failed current save visible and moves it to history only after the draft changes", async () => {
+  const { container, submitted } = await openSaveFeedbackFixture(
+    "numeric",
+    "failed",
+  );
+  fireEvent.change(screen.getByLabelText("Value"), {
+    target: { value: "9999999999999999999999999999999999999999999999999999" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  const failure = await screen.findByText(
+    /The value exceeds the supported numeric range/,
+  );
+  expect(failure).toBeVisible();
+  expect(container.querySelector(".grid-save-history")).toBeNull();
+  await waitFor(() => expect(screen.getByLabelText("Value")).toBeEnabled());
+  fireEvent.change(screen.getByLabelText("Value"), { target: { value: "12" } });
+  expect(
+    container.querySelector("details.grid-save-history"),
+  ).not.toHaveAttribute("open");
+  expect(failure).not.toBeVisible();
+  expect(submitted).toHaveLength(1);
+});
+
+it("keeps an uncertain grid save visible and blocks a replacement draft", async () => {
+  const { container, submitted } = await openSaveFeedbackFixture(
+    "numeric",
+    "uncertain",
+  );
+  fireEvent.change(screen.getByLabelText("Value"), { target: { value: "12" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  expect(
+    await screen.findByRole("button", { name: "Check original save status" }),
+  ).toBeVisible();
+  expect(container.querySelector(".grid-save-history")).toBeNull();
+  expect(screen.getByLabelText("Value")).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].program).toEqual(
+    buildWritebackProgram(
+      "numeric",
+      "set",
+      { Account: "Revenue", Period: "Jan" },
+      "12",
+      "change-1",
+    ),
+  );
+});
+
+it("recognizes a reopened committed numeric cell after core formatting without normalizing the draft", async () => {
+  const { container, submitted } = await openSaveFeedbackFixture("numeric");
+  fireEvent.change(screen.getByLabelText("Value"), {
+    target: { value: "+125" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => {
+    expect(screen.getByText("Changes saved.")).toBeVisible();
+    expect(screen.getByLabelText("Value")).toBeEnabled();
+    expect(screen.getByLabelText("Current cell details")).toHaveTextContent(
+      "125.00000000",
+    );
+  });
+  expect(screen.getByLabelText("Value")).toHaveValue("+125");
+  fireEvent.click(screen.getByRole("button", { name: "Close cell details" }));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Account Revenue, Period Jan. 125.00000000",
+    }),
+  );
+  await waitFor(() => expect(screen.getByLabelText("Value")).toBeEnabled());
+  expect(screen.getByLabelText("Value")).toHaveValue("125.00000000");
+  expect(screen.getByText("Changes saved.")).toBeVisible();
+  expect(container.querySelector(".grid-save-history")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Value"), {
+    target: { value: "+125" },
+  });
+  expect(
+    container.querySelector("details.grid-save-history"),
+  ).not.toHaveAttribute("open");
+  expect(screen.getByText("Changes saved.")).not.toBeVisible();
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].program.arguments.mutations[0].value.decimal).toBe(
+    "+125",
+  );
+});
+
+it("offers an explicit current-view recovery without discarding the received read mode", async () => {
+  const f = canonicalReshapeFixture("raw");
+  f.grid.canonicalDigest = "d".repeat(64);
+  const existing = vi.mocked(fetch).getMockImplementation()!;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "grid.definition.read")
+        return f.response(f.grid);
+      return existing(url, init);
+    }),
+  );
+  const open = vi.fn();
+  const catalog = {
+    ...f.catalog,
+    functions: { ...f.catalog.functions, "grid.definition.read": {} },
+  };
+  const props = {
+    app: savedViewApp,
+    catalog,
+    index: 0,
+    subject: "owner",
+    targetViewId: f.grid.gridId,
+    targetViewDigest: "e".repeat(64),
+    targetAnalyticalRead: { semantics: "stored" as const },
+    onOpenSavedView: open,
+  };
+  f.view.rerender(<Analyze {...props} />);
+  const recover = await screen.findByRole("button", {
+    name: "Open current view",
+  });
+  expect(screen.getByText("View changed")).toBeVisible();
+  expect(screen.getByLabelText("Display name")).not.toBeVisible();
+  expect(screen.getByLabelText("Grid results")).not.toBeVisible();
+  expect(open).not.toHaveBeenCalled();
+  expect(
+    f.calls.some((call) => call.function === "facts.cube.resolved.read"),
+  ).toBe(false);
+  fireEvent.click(recover);
+  expect(open).toHaveBeenLastCalledWith({
+    viewId: f.grid.gridId,
+    analyticalRead: { semantics: "stored" },
+  });
+  f.view.rerender(
+    <Analyze
+      {...props}
+      catalog={{
+        ...catalog,
+        functions: f.catalog.functions,
+        revisions: { ...catalog.revisions, security: 2 },
+      }}
+    />,
+  );
+  expect(
+    screen.queryByRole("button", { name: "Open current view" }),
+  ).not.toBeInTheDocument();
+  f.view.rerender(
+    <Analyze
+      {...props}
+      catalog={{ ...catalog, revisions: { ...catalog.revisions, security: 3 } }}
+    />,
+  );
+  await screen.findByRole("button", { name: "Open current view" });
+  // Views remains an explicit alternative to accepting the current target.
+  // Ordinary library selection preserves its established default read mode.
+  fireEvent.click(screen.getByRole("button", { name: "Views" }));
+  expect(
+    screen.queryByRole("button", { name: "Open current view" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  expect(open).toHaveBeenLastCalledWith({
+    viewId: f.grid.gridId,
+    analyticalRead: { semantics: "own" },
+  });
+  expect(
+    f.calls.some((call) => call.function === "facts.cube.resolved.read"),
+  ).toBe(false);
+});
+
+it("does not offer a current-view recovery for a response belonging to another view", async () => {
+  const f = canonicalReshapeFixture("raw");
+  const existing = vi.mocked(fetch).getMockImplementation()!;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "grid.definition.read")
+        return f.response({
+          ...f.grid,
+          gridId: "wrong-view",
+          canonicalDigest: "d".repeat(64),
+        });
+      return existing(url, init);
+    }),
+  );
+  f.view.rerender(
+    <Analyze
+      app={savedViewApp}
+      catalog={{
+        ...f.catalog,
+        functions: { ...f.catalog.functions, "grid.definition.read": {} },
+      }}
+      index={0}
+      subject="owner"
+      targetViewId={f.grid.gridId}
+      targetViewDigest={"e".repeat(64)}
+      onOpenSavedView={vi.fn()}
+    />,
+  );
+  expect(
+    await screen.findByText(
+      "The saved-view response does not match the requested view.",
+    ),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Open current view" }),
+  ).not.toBeInTheDocument();
+  expect(
+    f.calls.some((call) => call.function === "facts.cube.resolved.read"),
+  ).toBe(false);
+});
+
+it("keeps a linked view's local definition draft across an authority refresh and can reopen the same current location", async () => {
+  const f = canonicalReshapeFixture("raw");
+  f.grid.canonicalDigest = "d".repeat(64);
+  const existing = vi.mocked(fetch).getMockImplementation()!;
+  let definitionReads = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "grid.definition.read") {
+        definitionReads++;
+        return f.response(f.grid);
+      }
+      return existing(url, init);
+    }),
+  );
+  const open = vi.fn();
+  const catalog = {
+    ...f.catalog,
+    functions: { ...f.catalog.functions, "grid.definition.read": {} },
+  };
+  const props = {
+    app: savedViewApp,
+    catalog,
+    index: 0,
+    subject: "owner",
+    targetViewId: f.grid.gridId,
+    targetAnalyticalRead: { semantics: "own" as const },
+    onOpenSavedView: open,
+  };
+  f.view.rerender(<Analyze {...props} />);
+  await screen.findByLabelText("Current empty result");
+  fireEvent.change(screen.getByLabelText("Display name"), {
+    target: { value: "Unpublished planning layout" },
+  });
+  f.view.rerender(
+    <Analyze
+      {...props}
+      catalog={{ ...catalog, revisions: { ...catalog.revisions, security: 2 } }}
+    />,
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Views" })).toBeEnabled(),
+  );
+  expect(screen.getByLabelText("Display name")).toHaveValue(
+    "Unpublished planning layout",
+  );
+  expect(definitionReads).toBe(1);
+  fireEvent.click(screen.getByRole("button", { name: "Views" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open view" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Open view" }));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Display name")).toHaveValue(f.grid.name),
+  );
+  expect(open).not.toHaveBeenCalled();
+  expect(definitionReads).toBe(1);
+  // A targetless draft is a different location. Returning after the parent
+  // authorizes discard must not be mistaken for a same-route catalogue update.
+  fireEvent.change(screen.getByLabelText("Display name"), {
+    target: { value: "Local copy draft" },
+  });
+  f.view.rerender(
+    <Analyze
+      {...props}
+      targetViewId={undefined}
+      targetAnalyticalRead={undefined}
+    />,
+  );
+  f.view.rerender(<Analyze {...props} />);
+  await waitFor(() => expect(definitionReads).toBe(2));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Display name")).toHaveValue(f.grid.name),
+  );
+});
+
+it.each([
+  "confirmed",
+  "retry",
+  "retry-newer-edit",
+  "newer-server-version",
+  "changed-authority",
+  "changed-application",
+] as const)(
+  "canonicalizes only the adopted exact-linked save after %s",
+  async (mode) => {
+    const f = canonicalReshapeFixture("raw");
+    f.grid.canonicalDigest = "d".repeat(64);
+    let current = f.grid;
+    const delegate = vi.mocked(fetch).getMockImplementation()!;
+    let definitionReads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.program.function === "grid.definition.read") {
+          definitionReads++;
+          return f.response(current);
+        }
+        return delegate(url, init);
+      }),
+    );
+    const onSavedView = vi.fn(() => true);
+    const catalog = {
+      ...f.catalog,
+      functions: { ...f.catalog.functions, "grid.definition.read": {} },
+    };
+    const props = {
+      app: savedViewApp,
+      catalog,
+      index: 0,
+      subject: "owner",
+      targetViewId: f.grid.gridId,
+      targetViewDigest: f.grid.canonicalDigest,
+      targetAnalyticalRead: { semantics: "stored" as const },
+      onSavedView,
+    };
+    f.view.rerender(<Analyze {...props} />);
+    await screen.findByLabelText("Current empty result");
+    const submissions: any[] = [];
+    let finish!: (response: Response) => void;
+    let saved: typeof f.grid;
+    f.control.save = async (body) => {
+      submissions.push(structuredClone(body));
+      const definition = body.program.arguments.definition;
+      saved = {
+        ...f.grid,
+        name: definition.name,
+        definition,
+        stateToken: "e".repeat(64),
+        canonicalDigest: "f".repeat(64),
+      };
+      current = saved;
+      if (mode.startsWith("retry") && submissions.length === 1)
+        throw new TypeError("Lost acknowledgement");
+      if (mode === "changed-authority" || mode === "changed-application")
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      return f.response(saved);
+    };
+    f.control.list = () =>
+      f.response({
+        grids: [
+          mode === "newer-server-version" && saved
+            ? {
+                ...current,
+                stateToken: "8".repeat(64),
+                canonicalDigest: "9".repeat(64),
+              }
+            : current,
+        ],
+        nextAfterGridId: null,
+        collectionToken: "b".repeat(64),
+      });
+    showViewLibrary();
+    fireEvent.click(screen.getByText("Name and save view"));
+    fireEvent.change(screen.getByLabelText("Display name"), {
+      target: { value: "Saved linked view" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save view" }));
+    if (mode.startsWith("retry")) {
+      const retry = await screen.findByRole("button", {
+        name: "Check original view save",
+      });
+      await waitFor(() => expect(retry).toBeEnabled());
+      expect(onSavedView).not.toHaveBeenCalled();
+      if (mode === "retry-newer-edit")
+        fireEvent.change(screen.getByLabelText("Display name"), {
+          target: { value: "Keep newer edits" },
+        });
+      fireEvent.click(retry);
+    }
+    if (mode === "changed-authority" || mode === "changed-application") {
+      await waitFor(() => expect(finish).toBeDefined());
+      if (mode === "changed-authority")
+        f.view.rerender(
+          <Analyze
+            {...props}
+            catalog={{
+              ...catalog,
+              revisions: { ...catalog.revisions, security: 2 },
+            }}
+          />,
+        );
+      else
+        f.view.rerender(
+          <Analyze
+            key="peer"
+            {...props}
+            app={{ ...savedViewApp, applicationId: "peer" }}
+            targetViewId={undefined}
+            targetViewDigest={undefined}
+          />,
+        );
+      await act(async () => finish(f.response(saved!)));
+      expect(onSavedView).not.toHaveBeenCalled();
+      expect(
+        screen.queryByText("Saved Saved linked view."),
+      ).not.toBeInTheDocument();
+      return;
+    }
+    if (mode === "retry-newer-edit") {
+      await screen.findByText(/Your newer view edits are still unsaved/);
+      expect(screen.getByLabelText("Display name")).toHaveValue(
+        "Keep newer edits",
+      );
+      expect(onSavedView).not.toHaveBeenCalled();
+    } else if (mode === "newer-server-version") {
+      await screen.findByText(/but it changed again/);
+      expect(onSavedView).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() =>
+        expect(onSavedView).toHaveBeenCalledExactlyOnceWith({
+          viewId: f.grid.gridId,
+          analyticalRead: { semantics: "stored" },
+        }),
+      );
+      f.view.rerender(<Analyze {...props} targetViewDigest={undefined} />);
+      await waitFor(() =>
+        expect(
+          f.calls.filter((c) => c.function === "facts.cube.resolved.read"),
+        ).toHaveLength(2),
+      );
+      expect(definitionReads).toBe(1);
+      expect(unsavedWorkSnapshot()).toHaveLength(0);
+      expect(screen.getByLabelText("Display name")).toHaveValue(
+        "Saved linked view",
+      );
+    }
+    if (mode.startsWith("retry")) {
+      expect(submissions).toHaveLength(2);
+      expect(submissions[1]).toEqual(submissions[0]);
+    } else expect(submissions).toHaveLength(1);
   },
 );

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ImportChangeReview, validateImportReview } from "./ImportChangeReview";
 
@@ -57,9 +57,18 @@ describe("typed import change review", () => {
     expect(screen.getByText("Empty text (present)")).toBeInTheDocument();
     expect(screen.getByText("100.00000001")).toBeInTheDocument();
     expect(screen.getByText("Clear omitted value")).toBeInTheDocument();
+    expect(screen.getByText("Old").closest("dl")).toHaveTextContent(
+      "Measure:Old",
+    );
     expect(
-      screen.getByText(/Department: D1; Period: P1; Measure: Old/),
-    ).toBeInTheDocument();
+      screen.getByLabelText("Members shared by displayed examples"),
+    ).toHaveTextContent("DepartmentD1PeriodP1");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Show full coordinates" }),
+    );
+    expect(screen.getByText("Old").closest("dl")).toHaveTextContent(
+      "Department:D1Period:P1Measure:Old",
+    );
     expect(screen.getAllByText("Absent")).toHaveLength(3);
   });
   it("does not describe a bounded or restricted sample as all changes", () => {
@@ -125,7 +134,7 @@ describe("typed import change review", () => {
           { setCount: 2, clearCount: 1 },
         ),
       ).toThrow(
-        "A change example falls outside the reviewed destination scope.",
+        "A change example falls outside the selected destination scope.",
       );
     },
   );
@@ -164,6 +173,94 @@ describe("typed import change review", () => {
     expect(screen.getByText("Training: 40")).toBeInTheDocument();
     expect(screen.getAllByText(/Linked detail/)).toHaveLength(2);
   });
+});
+
+it.each(["📈", "e\u0301", "👩🏽‍💻"])(
+  "keeps %s intact in compact and expanded import text",
+  (character) => {
+    const text = "a".repeat(179) + character + '\r\n café, "東京"  ';
+    render(
+      <ImportChangeReview
+        review={validateImportReview(
+          {
+            ...review,
+            examples: [
+              { ...review.examples[1], after: { present: true, text } },
+            ],
+          },
+          "replace",
+          { setCount: 1, clearCount: 0 },
+        )}
+      />,
+    );
+    const toggle = screen.getByRole("button", {
+      name: "Read full text: After change · Department: D1; Period: P1; Measure: Comment",
+    });
+    expect(
+      toggle.parentElement?.querySelector(".metadata-text-content")
+        ?.textContent,
+    ).toBe(text);
+    fireEvent.click(toggle);
+    const dialog = screen.getByRole("dialog", { name: "Full text" });
+    expect(dialog).toHaveAccessibleDescription(
+      "After change · Department: D1; Period: P1; Measure: Comment",
+    );
+    expect(screen.getByRole("region", { name: "Text value" }).textContent).toBe(
+      text,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(toggle).toHaveFocus();
+    // One example has no repeated context to factor out.
+    expect(
+      screen.queryByRole("button", { name: "Show full coordinates" }),
+    ).toBeNull();
+    expect(screen.getByText("Comment").closest("dl")).toHaveTextContent(
+      "Department:D1Period:P1Measure:Comment",
+    );
+  },
+);
+
+it("does not promote differing or omitted members into shared example context", () => {
+  const examples = [
+    {
+      ...review.examples[0],
+      members: { Entity: "E1", Period: "P1", Account: "A" },
+    },
+    {
+      ...review.examples[1],
+      members: { Entity: "E1", Period: "P2", Account: "B" },
+    },
+    { ...review.examples[2], members: { Entity: "E1", Account: "C" } },
+  ];
+  render(
+    <ImportChangeReview
+      review={validateImportReview(
+        { ...review, scopeAll: true, scopeMembers: {}, examples },
+        "replace",
+        { setCount: 2, clearCount: 1 },
+      )}
+    />,
+  );
+  const common = screen.getByLabelText("Members shared by displayed examples");
+  expect(common).toHaveTextContent("EntityE1");
+  expect(common).not.toHaveTextContent("Period");
+  expect(screen.getByText("A").closest("dl")).toHaveTextContent(
+    "Period:P1Account:A",
+  );
+  expect(screen.getByText("B").closest("dl")).toHaveTextContent(
+    "Period:P2Account:B",
+  );
+  expect(screen.getByText("C").closest("dl")).toHaveTextContent("Account:C");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show full coordinates" }),
+  );
+  expect(screen.getByText("C").closest("dl")).toHaveTextContent(
+    "Entity:E1Account:C",
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show differing members" }),
+  );
+  expect(screen.getByText("C").closest("dl")).toHaveTextContent("Account:C");
 });
 
 it("rejects excess samples per action and duplicate coordinate-kind examples", () => {

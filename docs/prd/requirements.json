@@ -1,0 +1,1154 @@
+{
+  "format": "openepm-prd-requirement-index-v1",
+  "meaning": "Navigation index; the linked prose owns each requirement and shared acceptance semantics. This is not a runtime verification matrix.",
+  "requirements": [
+    {
+      "id": "FR-PLATFORM-01",
+      "specification": "02-functional-requirements.md#f01--platform-and-identity",
+      "section": "F01 \u2014 Platform and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PLATFORM-02",
+      "specification": "02-functional-requirements.md#f01--platform-and-identity",
+      "section": "F01 \u2014 Platform and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PLATFORM-03",
+      "specification": "02-functional-requirements.md#f01--platform-and-identity",
+      "section": "F01 \u2014 Platform and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORKSPACE-01",
+      "specification": "02-functional-requirements.md#f02--workspaces-and-application-lifecycle",
+      "section": "F02 \u2014 Workspaces and application lifecycle",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORKSPACE-02",
+      "specification": "02-functional-requirements.md#f02--workspaces-and-application-lifecycle",
+      "section": "F02 \u2014 Workspaces and application lifecycle",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORKSPACE-03",
+      "specification": "02-functional-requirements.md#f02--workspaces-and-application-lifecycle",
+      "section": "F02 \u2014 Workspaces and application lifecycle",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SECURITY-01",
+      "specification": "02-functional-requirements.md#f03--authorization-and-access-explanation",
+      "section": "F03 \u2014 Authorization and access explanation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SECURITY-02",
+      "specification": "02-functional-requirements.md#f03--authorization-and-access-explanation",
+      "section": "F03 \u2014 Authorization and access explanation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SECURITY-03",
+      "specification": "02-functional-requirements.md#f03--authorization-and-access-explanation",
+      "section": "F03 \u2014 Authorization and access explanation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-MODEL-01",
+      "specification": "02-functional-requirements.md#f04--dimensions-and-members",
+      "section": "F04 \u2014 Dimensions and members",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-MODEL-02",
+      "specification": "02-functional-requirements.md#f04--dimensions-and-members",
+      "section": "F04 \u2014 Dimensions and members",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-MODEL-03",
+      "specification": "02-functional-requirements.md#f04--dimensions-and-members",
+      "section": "F04 \u2014 Dimensions and members",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-HIERARCHY-01",
+      "specification": "02-functional-requirements.md#f05--hierarchies-and-placements",
+      "section": "F05 \u2014 Hierarchies and placements",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-HIERARCHY-02",
+      "specification": "02-functional-requirements.md#f05--hierarchies-and-placements",
+      "section": "F05 \u2014 Hierarchies and placements",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-HIERARCHY-03",
+      "specification": "02-functional-requirements.md#f05--hierarchies-and-placements",
+      "section": "F05 \u2014 Hierarchies and placements",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-ATTRIBUTE-01",
+      "specification": "02-functional-requirements.md#f06--typed-attributes",
+      "section": "F06 \u2014 Typed attributes",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-ATTRIBUTE-02",
+      "specification": "02-functional-requirements.md#f06--typed-attributes",
+      "section": "F06 \u2014 Typed attributes",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-ATTRIBUTE-03",
+      "specification": "02-functional-requirements.md#f06--typed-attributes",
+      "section": "F06 \u2014 Typed attributes",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SELECTION-01",
+      "specification": "02-functional-requirements.md#f07--selections-and-member-lists",
+      "section": "F07 \u2014 Selections and member lists",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SELECTION-02",
+      "specification": "02-functional-requirements.md#f07--selections-and-member-lists",
+      "section": "F07 \u2014 Selections and member lists",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SELECTION-03",
+      "specification": "02-functional-requirements.md#f07--selections-and-member-lists",
+      "section": "F07 \u2014 Selections and member lists",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SELECTION-04",
+      "specification": "02-functional-requirements.md#f07--selections-and-member-lists",
+      "section": "F07 \u2014 Selections and member lists",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-LAYOUT-01",
+      "specification": "02-functional-requirements.md#f08--populated-model-layout",
+      "section": "F08 \u2014 Populated model layout",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-LAYOUT-02",
+      "specification": "02-functional-requirements.md#f08--populated-model-layout",
+      "section": "F08 \u2014 Populated model layout",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-LAYOUT-03",
+      "specification": "02-functional-requirements.md#f08--populated-model-layout",
+      "section": "F08 \u2014 Populated model layout",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-DATA-01",
+      "specification": "02-functional-requirements.md#f09--typed-facts-and-supporting-detail",
+      "section": "F09 \u2014 Typed facts and supporting detail",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-DATA-02",
+      "specification": "02-functional-requirements.md#f09--typed-facts-and-supporting-detail",
+      "section": "F09 \u2014 Typed facts and supporting detail",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-DATA-03",
+      "specification": "02-functional-requirements.md#f09--typed-facts-and-supporting-detail",
+      "section": "F09 \u2014 Typed facts and supporting detail",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-VIEW-01",
+      "specification": "02-functional-requirements.md#f10--data-views-and-queries",
+      "section": "F10 \u2014 Data views and queries",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-VIEW-02",
+      "specification": "02-functional-requirements.md#f10--data-views-and-queries",
+      "section": "F10 \u2014 Data views and queries",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-VIEW-03",
+      "specification": "02-functional-requirements.md#f10--data-views-and-queries",
+      "section": "F10 \u2014 Data views and queries",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-TRANSFER-01",
+      "specification": "02-functional-requirements.md#f11--import-export-and-staging",
+      "section": "F11 \u2014 Import, export and staging",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-TRANSFER-02",
+      "specification": "02-functional-requirements.md#f11--import-export-and-staging",
+      "section": "F11 \u2014 Import, export and staging",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-TRANSFER-03",
+      "specification": "02-functional-requirements.md#f11--import-export-and-staging",
+      "section": "F11 \u2014 Import, export and staging",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-EVIDENCE-01",
+      "specification": "02-functional-requirements.md#f12--source-evidence",
+      "section": "F12 \u2014 Source evidence",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-EVIDENCE-02",
+      "specification": "02-functional-requirements.md#f12--source-evidence",
+      "section": "F12 \u2014 Source evidence",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PYTHON-01",
+      "specification": "02-functional-requirements.md#f13--controlled-python",
+      "section": "F13 \u2014 Controlled Python",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PYTHON-02",
+      "specification": "02-functional-requirements.md#f13--controlled-python",
+      "section": "F13 \u2014 Controlled Python",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PYTHON-03",
+      "specification": "02-functional-requirements.md#f13--controlled-python",
+      "section": "F13 \u2014 Controlled Python",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-CALCULATION-01",
+      "specification": "02-functional-requirements.md#f14--calculations-and-rules",
+      "section": "F14 \u2014 Calculations and rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-CALCULATION-02",
+      "specification": "02-functional-requirements.md#f14--calculations-and-rules",
+      "section": "F14 \u2014 Calculations and rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-CALCULATION-03",
+      "specification": "02-functional-requirements.md#f14--calculations-and-rules",
+      "section": "F14 \u2014 Calculations and rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SCHEDULE-01",
+      "specification": "02-functional-requirements.md#f15--schedules-and-execution-delegation",
+      "section": "F15 \u2014 Schedules and execution delegation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-SCHEDULE-02",
+      "specification": "02-functional-requirements.md#f15--schedules-and-execution-delegation",
+      "section": "F15 \u2014 Schedules and execution delegation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORK-01",
+      "specification": "02-functional-requirements.md#f16--assignments-and-workflows",
+      "section": "F16 \u2014 Assignments and workflows",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORK-02",
+      "specification": "02-functional-requirements.md#f16--assignments-and-workflows",
+      "section": "F16 \u2014 Assignments and workflows",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORK-03",
+      "specification": "02-functional-requirements.md#f16--assignments-and-workflows",
+      "section": "F16 \u2014 Assignments and workflows",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-WORK-04",
+      "specification": "02-functional-requirements.md#f16--assignments-and-workflows",
+      "section": "F16 \u2014 Assignments and workflows",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PLANNING-01",
+      "specification": "02-functional-requirements.md#f17--input-policy-and-submission",
+      "section": "F17 \u2014 Input policy and submission",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-PLANNING-02",
+      "specification": "02-functional-requirements.md#f17--input-policy-and-submission",
+      "section": "F17 \u2014 Input policy and submission",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-DECISION-01",
+      "specification": "02-functional-requirements.md#f18--shared-application-decisions",
+      "section": "F18 \u2014 Shared application decisions",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-OPERATION-01",
+      "specification": "02-functional-requirements.md#f19--state-operations-and-activity",
+      "section": "F19 \u2014 State, operations and activity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "FR-OPERATION-02",
+      "specification": "02-functional-requirements.md#f19--state-operations-and-activity",
+      "section": "F19 \u2014 State, operations and activity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-01",
+      "specification": "03-information-and-data-model.md#31-scope-and-identity",
+      "section": "3.1 Scope and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-02",
+      "specification": "03-information-and-data-model.md#31-scope-and-identity",
+      "section": "3.1 Scope and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-03",
+      "specification": "03-information-and-data-model.md#32-dimensional-foundation-and-grain",
+      "section": "3.2 Dimensional foundation and grain",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-04",
+      "specification": "03-information-and-data-model.md#32-dimensional-foundation-and-grain",
+      "section": "3.2 Dimensional foundation and grain",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-05",
+      "specification": "03-information-and-data-model.md#33-members-hierarchies-and-relationships",
+      "section": "3.3 Members, hierarchies and relationships",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-06",
+      "specification": "03-information-and-data-model.md#34-typed-values-and-presence",
+      "section": "3.4 Typed values and presence",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-07",
+      "specification": "03-information-and-data-model.md#35-current-state-evidence-and-revisions",
+      "section": "3.5 Current state, evidence and revisions",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-08",
+      "specification": "03-information-and-data-model.md#35-current-state-evidence-and-revisions",
+      "section": "3.5 Current state, evidence and revisions",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "DM-09",
+      "specification": "03-information-and-data-model.md#36-dependency-and-deletion-rules",
+      "section": "3.6 Dependency and deletion rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-01",
+      "specification": "04-calculation-and-business-semantics.md#41-exact-arithmetic",
+      "section": "4.1 Exact arithmetic",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-02",
+      "specification": "04-calculation-and-business-semantics.md#41-exact-arithmetic",
+      "section": "4.1 Exact arithmetic",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-03",
+      "specification": "04-calculation-and-business-semantics.md#42-presence-and-arithmetic-kind",
+      "section": "4.2 Presence and arithmetic kind",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-04",
+      "specification": "04-calculation-and-business-semantics.md#42-presence-and-arithmetic-kind",
+      "section": "4.2 Presence and arithmetic kind",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-05",
+      "specification": "04-calculation-and-business-semantics.md#43-hierarchy-contribution-and-selection",
+      "section": "4.3 Hierarchy contribution and selection",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-06",
+      "specification": "04-calculation-and-business-semantics.md#44-time-units-and-conversion",
+      "section": "4.4 Time, units and conversion",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-07",
+      "specification": "04-calculation-and-business-semantics.md#44-time-units-and-conversion",
+      "section": "4.4 Time, units and conversion",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-08",
+      "specification": "04-calculation-and-business-semantics.md#45-rule-lifecycle-and-publication",
+      "section": "4.5 Rule lifecycle and publication",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-09",
+      "specification": "04-calculation-and-business-semantics.md#45-rule-lifecycle-and-publication",
+      "section": "4.5 Rule lifecycle and publication",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-10",
+      "specification": "04-calculation-and-business-semantics.md#45-rule-lifecycle-and-publication",
+      "section": "4.5 Rule lifecycle and publication",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "CALC-11",
+      "specification": "04-calculation-and-business-semantics.md#46-multi-unit-execution-and-recovery",
+      "section": "4.6 Multi-unit execution and recovery",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-01",
+      "specification": "05-interaction-and-navigation.md#51-organize-around-the-users-next-action",
+      "section": "5.1 Organize around the user's next action",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-02",
+      "specification": "05-interaction-and-navigation.md#51-organize-around-the-users-next-action",
+      "section": "5.1 Organize around the user's next action",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-03",
+      "specification": "05-interaction-and-navigation.md#52-load-useful-data-without-unnecessary-ceremony",
+      "section": "5.2 Load useful data without unnecessary ceremony",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-04",
+      "specification": "05-interaction-and-navigation.md#52-load-useful-data-without-unnecessary-ceremony",
+      "section": "5.2 Load useful data without unnecessary ceremony",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-05",
+      "specification": "05-interaction-and-navigation.md#53-use-screen-space-for-relationships-and-comparison",
+      "section": "5.3 Use screen space for relationships and comparison",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-06",
+      "specification": "05-interaction-and-navigation.md#53-use-screen-space-for-relationships-and-comparison",
+      "section": "5.3 Use screen space for relationships and comparison",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-07",
+      "specification": "05-interaction-and-navigation.md#54-long-text-grids-and-identity",
+      "section": "5.4 Long text, grids and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-08",
+      "specification": "05-interaction-and-navigation.md#54-long-text-grids-and-identity",
+      "section": "5.4 Long text, grids and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-09",
+      "specification": "05-interaction-and-navigation.md#54-long-text-grids-and-identity",
+      "section": "5.4 Long text, grids and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-10",
+      "specification": "05-interaction-and-navigation.md#54-long-text-grids-and-identity",
+      "section": "5.4 Long text, grids and identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-11",
+      "specification": "05-interaction-and-navigation.md#55-editing-batch-changes-and-recovery",
+      "section": "5.5 Editing, batch changes and recovery",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-12",
+      "specification": "05-interaction-and-navigation.md#55-editing-batch-changes-and-recovery",
+      "section": "5.5 Editing, batch changes and recovery",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-13",
+      "specification": "05-interaction-and-navigation.md#55-editing-batch-changes-and-recovery",
+      "section": "5.5 Editing, batch changes and recovery",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "UX-14",
+      "specification": "05-interaction-and-navigation.md#56-accessible-interaction",
+      "section": "5.6 Accessible interaction",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-01",
+      "specification": "06-architecture-and-components.md#61-responsibility-boundaries",
+      "section": "6.1 Responsibility boundaries",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-02",
+      "specification": "06-architecture-and-components.md#62-component-contract",
+      "section": "6.2 Component contract",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-03",
+      "specification": "06-architecture-and-components.md#63-dependency-direction-and-extensibility",
+      "section": "6.3 Dependency direction and extensibility",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-04",
+      "specification": "06-architecture-and-components.md#63-dependency-direction-and-extensibility",
+      "section": "6.3 Dependency direction and extensibility",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-05",
+      "specification": "06-architecture-and-components.md#64-transaction-and-state-ownership",
+      "section": "6.4 Transaction and state ownership",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-06",
+      "specification": "06-architecture-and-components.md#64-transaction-and-state-ownership",
+      "section": "6.4 Transaction and state ownership",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "ARCH-07",
+      "specification": "06-architecture-and-components.md#65-deployment-shape",
+      "section": "6.5 Deployment shape",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-01",
+      "specification": "07-api-and-program-contracts.md#71-discover-before-composing",
+      "section": "7.1 Discover before composing",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-02",
+      "specification": "07-api-and-program-contracts.md#71-discover-before-composing",
+      "section": "7.1 Discover before composing",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-03",
+      "specification": "07-api-and-program-contracts.md#72-typed-program-envelope",
+      "section": "7.2 Typed program envelope",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-04",
+      "specification": "07-api-and-program-contracts.md#73-admission-execution-and-result-identity",
+      "section": "7.3 Admission, execution and result identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-05",
+      "specification": "07-api-and-program-contracts.md#73-admission-execution-and-result-identity",
+      "section": "7.3 Admission, execution and result identity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-06",
+      "specification": "07-api-and-program-contracts.md#74-reads-pagination-and-context",
+      "section": "7.4 Reads, pagination and context",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-07",
+      "specification": "07-api-and-program-contracts.md#75-errors-and-compatibility",
+      "section": "7.5 Errors and compatibility",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "API-08",
+      "specification": "07-api-and-program-contracts.md#75-errors-and-compatibility",
+      "section": "7.5 Errors and compatibility",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-01",
+      "specification": "08-security-and-governance.md#81-identity-and-sessions",
+      "section": "8.1 Identity and sessions",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-02",
+      "specification": "08-security-and-governance.md#81-identity-and-sessions",
+      "section": "8.1 Identity and sessions",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-03",
+      "specification": "08-security-and-governance.md#82-layers-of-authority",
+      "section": "8.2 Layers of authority",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-04",
+      "specification": "08-security-and-governance.md#82-layers-of-authority",
+      "section": "8.2 Layers of authority",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-05",
+      "specification": "08-security-and-governance.md#83-read-confidentiality",
+      "section": "8.3 Read confidentiality",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-06",
+      "specification": "08-security-and-governance.md#83-read-confidentiality",
+      "section": "8.3 Read confidentiality",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-07",
+      "specification": "08-security-and-governance.md#84-effect-authorization",
+      "section": "8.4 Effect authorization",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-08",
+      "specification": "08-security-and-governance.md#84-effect-authorization",
+      "section": "8.4 Effect authorization",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-09",
+      "specification": "08-security-and-governance.md#85-isolation-and-secrets",
+      "section": "8.5 Isolation and secrets",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-10",
+      "specification": "08-security-and-governance.md#85-isolation-and-secrets",
+      "section": "8.5 Isolation and secrets",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-11",
+      "specification": "08-security-and-governance.md#86-audit-and-lifecycle",
+      "section": "8.6 Audit and lifecycle",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "SEC-12",
+      "specification": "08-security-and-governance.md#86-audit-and-lifecycle",
+      "section": "8.6 Audit and lifecycle",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-01",
+      "specification": "09-processing-and-recovery.md#91-classify-the-work-before-dispatch",
+      "section": "9.1 Classify the work before dispatch",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-02",
+      "specification": "09-processing-and-recovery.md#92-atomicity-and-concurrency",
+      "section": "9.2 Atomicity and concurrency",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-03",
+      "specification": "09-processing-and-recovery.md#92-atomicity-and-concurrency",
+      "section": "9.2 Atomicity and concurrency",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-04",
+      "specification": "09-processing-and-recovery.md#93-durable-acceptance-and-worker-fences",
+      "section": "9.3 Durable acceptance and worker fences",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-05",
+      "specification": "09-processing-and-recovery.md#93-durable-acceptance-and-worker-fences",
+      "section": "9.3 Durable acceptance and worker fences",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-06",
+      "specification": "09-processing-and-recovery.md#93-durable-acceptance-and-worker-fences",
+      "section": "9.3 Durable acceptance and worker fences",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-07",
+      "specification": "09-processing-and-recovery.md#94-idempotency-and-uncertain-outcomes",
+      "section": "9.4 Idempotency and uncertain outcomes",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-08",
+      "specification": "09-processing-and-recovery.md#94-idempotency-and-uncertain-outcomes",
+      "section": "9.4 Idempotency and uncertain outcomes",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-09",
+      "specification": "09-processing-and-recovery.md#96-budgets-and-backpressure",
+      "section": "9.6 Budgets and backpressure",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "PROC-10",
+      "specification": "09-processing-and-recovery.md#96-budgets-and-backpressure",
+      "section": "9.6 Budgets and backpressure",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-01",
+      "specification": "10-integrations-and-extensibility.md#101-external-clients",
+      "section": "10.1 External clients",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-02",
+      "specification": "10-integrations-and-extensibility.md#101-external-clients",
+      "section": "10.1 External clients",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-03",
+      "specification": "10-integrations-and-extensibility.md#102-controlled-python-environments",
+      "section": "10.2 Controlled Python environments",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-04",
+      "specification": "10-integrations-and-extensibility.md#102-controlled-python-environments",
+      "section": "10.2 Controlled Python environments",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-05",
+      "specification": "10-integrations-and-extensibility.md#103-data-exchange-and-artifacts",
+      "section": "10.3 Data exchange and artifacts",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-06",
+      "specification": "10-integrations-and-extensibility.md#103-data-exchange-and-artifacts",
+      "section": "10.3 Data exchange and artifacts",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-07",
+      "specification": "10-integrations-and-extensibility.md#104-extension-design-rules",
+      "section": "10.4 Extension design rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-08",
+      "specification": "10-integrations-and-extensibility.md#104-extension-design-rules",
+      "section": "10.4 Extension design rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "INT-09",
+      "specification": "10-integrations-and-extensibility.md#104-extension-design-rules",
+      "section": "10.4 Extension design rules",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-01",
+      "specification": "11-operations-and-deployment.md#111-reproducible-source-installation",
+      "section": "11.1 Reproducible source installation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-02",
+      "specification": "11-operations-and-deployment.md#111-reproducible-source-installation",
+      "section": "11.1 Reproducible source installation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-03",
+      "specification": "11-operations-and-deployment.md#112-configuration-and-service-health",
+      "section": "11.2 Configuration and service health",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-04",
+      "specification": "11-operations-and-deployment.md#112-configuration-and-service-health",
+      "section": "11.2 Configuration and service health",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-05",
+      "specification": "11-operations-and-deployment.md#112-configuration-and-service-health",
+      "section": "11.2 Configuration and service health",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-06",
+      "specification": "11-operations-and-deployment.md#113-migration-and-preserving-updates",
+      "section": "11.3 Migration and preserving updates",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-07",
+      "specification": "11-operations-and-deployment.md#113-migration-and-preserving-updates",
+      "section": "11.3 Migration and preserving updates",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-08",
+      "specification": "11-operations-and-deployment.md#114-backup-and-recovery-policy",
+      "section": "11.4 Backup and recovery policy",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-09",
+      "specification": "11-operations-and-deployment.md#115-cleanup-and-retention",
+      "section": "11.5 Cleanup and retention",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "OPS-10",
+      "specification": "11-operations-and-deployment.md#115-cleanup-and-retention",
+      "section": "11.5 Cleanup and retention",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-01",
+      "specification": "12-quality-and-acceptance.md#121-evidence-standard",
+      "section": "12.1 Evidence standard",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-EXACT",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Known-answer decimal/presence/ordering tests, boundary values, exact readback after restart"
+    },
+    {
+      "id": "QA-AUTH",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Equivalent channel refusals, cross-scope denial, late revocation, hidden-value non-disclosure"
+    },
+    {
+      "id": "QA-ATOMIC",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Inject failure around effect/revision/impact/receipt commit; observe all-or-none declared unit"
+    },
+    {
+      "id": "QA-REPLAY",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Interrupt acknowledgements; replay exact intent; prove one effect and changed-intent conflict"
+    },
+    {
+      "id": "QA-DURABLE",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Restart request/worker/database at declared boundaries; reconcile original accepted work"
+    },
+    {
+      "id": "QA-FENCE",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Competing stale writes, replaced worker leases and changed dependency publication refuse correctly"
+    },
+    {
+      "id": "QA-BOUND",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Worst supported encoded rows, request/response size, expression complexity, lock/time/capacity refusal"
+    },
+    {
+      "id": "QA-UX",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Complete populated role tasks with recorded errors, lost context, backtracking and readability"
+    },
+    {
+      "id": "QA-INSTALL",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Clean public source build, complete dependencies, real first use and retained data after restart"
+    },
+    {
+      "id": "QA-OPERATE",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "Health/diagnostics distinguish failure owners; lifecycle recovery and resource cleanup verified"
+    },
+    {
+      "id": "QA-MAINTAIN",
+      "specification": "12-quality-and-acceptance.md#122-required-quality-properties",
+      "section": "12.2 Required quality properties",
+      "status": "required",
+      "acceptance": "One semantic owner, generated-reference drift checks, bounded dependencies and retired-path removal"
+    },
+    {
+      "id": "QA-02",
+      "specification": "12-quality-and-acceptance.md#123-test-design",
+      "section": "12.3 Test design",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-03",
+      "specification": "12-quality-and-acceptance.md#123-test-design",
+      "section": "12.3 Test design",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-04",
+      "specification": "12-quality-and-acceptance.md#123-test-design",
+      "section": "12.3 Test design",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-05",
+      "specification": "12-quality-and-acceptance.md#123-test-design",
+      "section": "12.3 Test design",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-06",
+      "specification": "12-quality-and-acceptance.md#124-performance-and-data-intensity",
+      "section": "12.4 Performance and data intensity",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-07",
+      "specification": "12-quality-and-acceptance.md#125-usability-and-role-simulation",
+      "section": "12.5 Usability and role simulation",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-08",
+      "specification": "12-quality-and-acceptance.md#126-release-and-documentation-gates",
+      "section": "12.6 Release and documentation gates",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-09",
+      "specification": "12-quality-and-acceptance.md#126-release-and-documentation-gates",
+      "section": "12.6 Release and documentation gates",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    },
+    {
+      "id": "QA-10",
+      "specification": "12-quality-and-acceptance.md#126-release-and-documentation-gates",
+      "section": "12.6 Release and documentation gates",
+      "status": "required",
+      "acceptance": "See the linked section and chapters 12\u201314; requirements are not automatically marked implemented or verified."
+    }
+  ]
+}

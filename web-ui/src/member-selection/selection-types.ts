@@ -1,3 +1,4 @@
+import { validHierarchyIdentifier } from "../hierarchy-identity";
 export const CUBE_SELECTION_FORMAT = "openepm-cube-selection-v1" as const;
 export const INLINE_EXPRESSION_FORMAT =
   "openepm-member-list-expression-v1" as const;
@@ -277,6 +278,11 @@ function id(value: unknown, code: string): string {
   return value;
 }
 
+function hierarchyId(value: unknown, code: string): string {
+  if (!validHierarchyIdentifier(value)) throw new SelectionContractError(code);
+  return value;
+}
+
 function parameterValue(
   value: unknown,
   code = "CUBE_SELECTION_PARAMETER_VALUE_INVALID",
@@ -414,7 +420,7 @@ function parseMemberListExpression(
       hierarchyId:
         item.hierarchyId === null
           ? null
-          : id(item.hierarchyId, "MEMBER_LIST_HIERARCHY_ID_INVALID"),
+          : hierarchyId(item.hierarchyId, "MEMBER_LIST_HIERARCHY_ID_INVALID"),
       anchor: anchor
         ? {
             memberId: id(anchor.memberId, "MEMBER_LIST_MEMBER_ID_INVALID"),
@@ -445,7 +451,10 @@ function parseMemberListExpression(
       );
     return {
       kind: value.kind as HierarchyOperator,
-      hierarchyId: id(item.hierarchyId, "MEMBER_LIST_HIERARCHY_ID_INVALID"),
+      hierarchyId: hierarchyId(
+        item.hierarchyId,
+        "MEMBER_LIST_HIERARCHY_ID_INVALID",
+      ),
       memberId: id(item.memberId, "MEMBER_LIST_MEMBER_ID_INVALID"),
       includeSelf: item.includeSelf,
     };
@@ -601,7 +610,10 @@ export function canonicalCubeSelector(value: unknown): CubeSelector {
     return {
       kind: "hierarchy",
       operator: item.operator as HierarchyOperator,
-      hierarchyId: id(item.hierarchyId, "CUBE_SELECTION_HIERARCHY_INVALID"),
+      hierarchyId: hierarchyId(
+        item.hierarchyId,
+        "CUBE_SELECTION_HIERARCHY_INVALID",
+      ),
       memberId: id(item.memberId, "CUBE_SELECTION_HIERARCHY_INVALID"),
       includeSelf: item.includeSelf,
     };

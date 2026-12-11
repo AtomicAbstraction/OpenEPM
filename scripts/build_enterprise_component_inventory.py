@@ -237,7 +237,7 @@ def build() -> dict:
 
     return {
         "format": "openepm-enterprise-component-disposition-v1",
-        "asOf": "2026-11-25",
+        "asOf": "2026-11-17",
         "sourceScope": "Current tracked and nonignored working files; development inventory, not release-package cleanliness or acceptance.",
         "authority": "PROJECT_INPUTS.md, docs/laptop-core-architecture-and-business-semantics-plan-2026-11-11.md and docs/enterprise-readiness-acceptance-register.json",
         "baseInventory": BASE.relative_to(ROOT).as_posix(),

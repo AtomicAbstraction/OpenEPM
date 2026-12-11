@@ -1,6 +1,7 @@
 """Verified platform-operator provisioning of blank PostgreSQL workspaces."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import timezone
 from hashlib import sha256
 import json
@@ -17,6 +18,17 @@ from .postgres_access import AccessDenied, PostgresAccessChecker, VerifiedIdenti
 
 FUNCTION = 'platform.workspace.create'
 OPERATION_RECEIPT_READ = 'platform.operation.receipt.read'
+
+
+@dataclass(frozen=True)
+class _DirectorySessionFence:
+    """Request-local evidence of this operation's own session invalidation.
+
+    PostgreSQL xmin is used only during the in-flight request, never as a
+    durable version, public capability or authority for a subsequent call.
+    """
+    identity: VerifiedIdentity
+    row_version: str
 
 
 def platform_operation_actor_digest(identity: VerifiedIdentity) -> str:
@@ -122,10 +134,26 @@ class PostgresPlatformProvisioner:
             'workClass':'short', **platform_provisioning_contract(OPERATION_RECEIPT_READ)}}}
 
     @staticmethod
-    def _require_operator(db,identity: VerifiedIdentity) -> None:
+    def _require_operator(db,identity: VerifiedIdentity, *,
+                          own_session_fence: _DirectorySessionFence | None = None) -> None:
         level=db.execute('SHOW transaction_isolation').fetchone()
         if level['transaction_isolation'] != 'read committed':
             raise ValueError('Authorization recheck requires READ COMMITTED')
+        own_invalidation = False
+        if own_session_fence is not None:
+            if (not isinstance(own_session_fence, _DirectorySessionFence)
+                    or own_session_fence.identity != identity
+                    or identity.issued_at is None):
+                raise AccessDenied('IDENTITY_SESSION_REVOKED')
+            # Hold the exact actor row through projection and receipt commit.
+            # Any independent update (including revoke then regrant with the
+            # same second's cutoff) creates another row version and fails closed.
+            actor = db.execute('''SELECT xmin::text AS row_version
+                FROM epm.identity_user_directory_state
+                WHERE issuer=%s AND subject_id=%s FOR SHARE''',
+                (identity.issuer, identity.subject_id)).fetchone()
+            own_invalidation = bool(actor and
+                actor['row_version'] == own_session_fence.row_version)
         authority=db.execute('''SELECT
             epm.identity_subject_active(%s,%s) AS subject_active,
             CASE WHEN %s::bigint IS NULL THEN true ELSE
@@ -137,7 +165,7 @@ class PostgresPlatformProvisioner:
              identity.issuer,identity.subject_id)).fetchone()
         if not authority['subject_active']:
             raise AccessDenied('IDENTITY_INACTIVE')
-        if not authority['session_valid']:
+        if not authority['session_valid'] and not own_invalidation:
             raise AccessDenied('IDENTITY_SESSION_REVOKED')
         if not authority['granted']:
             raise AccessDenied('PLATFORM_OPERATOR_REQUIRED')

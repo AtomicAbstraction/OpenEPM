@@ -5,6 +5,8 @@ resolve a receipt generically or make a missing original into new work.
 """
 from copy import deepcopy
 
+from .postgres_metadata import METADATA_MUTATION_FUNCTIONS
+
 
 _PROFILES = {}
 
@@ -15,6 +17,14 @@ def _declare(functions, owner, native_owner, browser_path, mcp_tool=None):
             raise ValueError('EXPIRED_REPLAY_PROFILE_DUPLICATE')
         _PROFILES[function] = {'owner': owner, 'nativeOwner': native_owner,
             'browserPath': browser_path, 'mcpTool': mcp_tool}
+
+
+_declare(('security.application.authorization.apply',), 'authorization-configuration',
+    'postgres_authorization_config.run_configuration', '/api/security', 'set_v2_application_access')
+_PROFILES['security.application.authorization.apply']['missingOriginal'] = (
+    'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED; verified under the native writer fence: '
+    'the original change was not applied and cannot later apply. Read current configuration '
+    'and preview the proposed change before requesting a fresh admission.')
 
 
 _declare(('facts.numeric.batch', 'facts.text.batch'), 'batch',
@@ -69,6 +79,14 @@ _declare(('cube.write.scope.lock', 'cube.write.scope.submit', 'cube.write.scope.
 _declare(('application.decision.create', 'application.decision.replace', 'application.decision.withdraw'),
     'application-decision', 'PostgresApplicationDecisions.replay',
     '/api/application-decision', 'execute_v2_application_decision')
+_declare(METADATA_MUTATION_FUNCTIONS, 'metadata-mutation',
+    'PostgresLanguageV2.execute_metadata', '/api/metadata-action', 'execute_v2_metadata_program')
+# Dimension deletion is not exposed by the browser metadata-action allowlist.
+_PROFILES['metadata.dimension.delete']['browserPath'] = None
+_declare(('metadata.attribute-definition.create', 'metadata.attribute-definition.update',
+    'metadata.attribute-definition.status.set', 'metadata.attribute-value.set',
+    'metadata.attribute-values.replace', 'metadata.attribute-values.patch'), 'metadata-attribute',
+    'PostgresAttributeCatalog.execute', '/api/metadata-action', 'execute_v2_metadata_program')
 _declare(('metadata.calendar.period.set',), 'calendar-period',
     'PostgresCalendarPeriods.replay', '/api/metadata-action', 'execute_v2_calendar_program')
 _declare(('metadata.layout.populated.replace.request',), 'layout-replacement-request',
@@ -97,7 +115,8 @@ def expired_admission_recovery(function: str, permission: str) -> dict:
         'nativeOwner': profile['nativeOwner'],
         'currentNativePermission': permission,
         'originalBinding': 'Exact signed operation identity, scope, actor and unchanged program; original dependencies and sent preview stay unchanged.',
-        'missingOriginal': 'OPERATION_ADMISSION_EXPIRED; no new work, staging, build or publication',
+        'missingOriginal': profile.get('missingOriginal',
+            'OPERATION_ADMISSION_EXPIRED; no new work, staging, build or publication'),
         'renewAdmission': False,
         'transports': {'browserPath': profile['browserPath'], 'mcpTool': profile['mcpTool']},
         'transportBoundary': boundary}

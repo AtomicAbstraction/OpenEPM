@@ -13,6 +13,7 @@ import json
 import re
 
 from psycopg import sql
+from psycopg.errors import UniqueViolation
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -26,6 +27,8 @@ from .postgres_dimensional_scope import (
     metadata_relationship_read_sql, reject_mixed_metadata_reads,
     require_metadata_page_token, resolve_effective_dimensional_scope,
 )
+from .operation_admission_contract import (authenticate_operation_admission,
+    is_signed_operation_id, validate_operation_admission)
 from .postgres_jobs import _canonical_digest
 from .postgres_numeric_store import PostgresNumericFactStore
 from .postgres_processing_limits import configure_statement_timeout
@@ -38,11 +41,12 @@ DEFINITION_LIST = "metadata.attribute-definition.list"
 DEFINITION_USAGE = "metadata.attribute-definition.usage.read"
 VALUE_SET = "metadata.attribute-value.set"
 VALUES_REPLACE = "metadata.attribute-values.replace"
+VALUES_PATCH = "metadata.attribute-values.patch"
 VALUE_READ = "metadata.attribute-value.read"
 
 WRITE_FUNCTIONS = frozenset((
     DEFINITION_CREATE, DEFINITION_UPDATE, DEFINITION_STATUS, VALUE_SET,
-    VALUES_REPLACE))
+    VALUES_REPLACE, VALUES_PATCH))
 READ_FUNCTIONS = frozenset((DEFINITION_LIST, DEFINITION_USAGE, VALUE_READ))
 
 _SCOPES = frozenset(("Dimension", "Member", "Relationship"))
@@ -52,7 +56,24 @@ _KEY = re.compile(r"[A-Za-z0-9._-]{8,128}\Z")
 _MAX_DEFINITIONS_PER_CONTEXT = 200
 _MAX_REPLACE_OBJECTS = 1000
 _MAX_REPLACE_VALUES = 100000
-_MAX_REPLACE_BYTES = 16 * 1024 * 1024
+MAX_ATTRIBUTE_BATCH_BYTES = 16 * 1024 * 1024
+_REFERENCE_LOOKUP_BATCH_SIZE = 1000
+
+
+@contextmanager
+def _definition_name_refusal(function: str):
+    """Translate this catalogue constraint only after the write rolls back.
+
+    PostgreSQL remains the sole authority for scoped, case-insensitive name
+    uniqueness. Other constraint failures retain their database error class.
+    """
+    try:
+        yield
+    except UniqueViolation as error:
+        if (function in (DEFINITION_CREATE, DEFINITION_UPDATE)
+                and error.diag.constraint_name == 'attribute_definition_display_name'):
+            raise ValueError('ATTRIBUTE_DISPLAY_NAME_EXISTS') from None
+        raise
 
 
 def _exact_active_definition_inventory(rows: list[dict],
@@ -150,8 +171,47 @@ def _constraints(kind: str, value: object) -> dict:
     return result
 
 
+class _BatchMemberReferences:
+    """Resolve this batch under its existing application writer fence.
+
+    Load lazily so earlier typed validation errors retain their original order.
+    Invalid IDs are left to that validator, never rejected during collection.
+    Results belong only to this call and must not survive its transaction.
+    """
+
+    def __init__(self, db, application: ApplicationScope, rows: list[dict],
+                 definitions: dict[str, dict]):
+        self.db = db
+        self.application = application
+        self.rows = rows
+        self.definitions = definitions
+        self.active: set[tuple[str, str]] | None = None
+
+    def contains(self, dimension: str, member: str) -> bool:
+        if self.active is None:
+            requested = sorted({
+                (definition["validation_constraints"]["referenceDimensionId"], value)
+                for row in self.rows for attribute, value in row["values"].items()
+                if (definition := self.definitions[attribute])["value_type"] == "MemberReference"
+                and isinstance(value, str) and _ID.fullmatch(value)
+            })
+            active = set()
+            for offset in range(0, len(requested), _REFERENCE_LOOKUP_BATCH_SIZE):
+                batch = requested[offset:offset + _REFERENCE_LOOKUP_BATCH_SIZE]
+                records = self.db.execute("""SELECT m.dimension_id,m.member_id
+                    FROM unnest(%s::text[], %s::text[]) AS requested(dimension_id,member_id)
+                    JOIN epm.member m ON m.workspace_id=%s AND m.application_id=%s
+                      AND m.dimension_id=requested.dimension_id
+                      AND m.member_id=requested.member_id AND m.status='Active'""",
+                    ([pair[0] for pair in batch], [pair[1] for pair in batch],
+                     self.application.workspace_id, self.application.application_id)).fetchall()
+                active.update((row["dimension_id"], row["member_id"]) for row in records)
+            self.active = active
+        return (dimension, member) in self.active
+
+
 def _typed_value(db, application: ApplicationScope, definition: dict,
-                 supplied: object) -> object:
+                 supplied: object, *, references: _BatchMemberReferences | None = None) -> object:
     if supplied is None:
         return None
     kind = definition["value_type"]
@@ -184,12 +244,16 @@ def _typed_value(db, application: ApplicationScope, definition: dict,
         return format(number, ".8f")
     if kind == "MemberReference":
         member = _id(supplied)
-        found = db.execute("""SELECT 1 FROM epm.member
-            WHERE workspace_id=%s AND application_id=%s
-              AND dimension_id=%s AND member_id=%s AND status='Active'""",
-            (application.workspace_id, application.application_id,
-             constraints["referenceDimensionId"], member)).fetchone()
-        if found is None:
+        dimension = constraints["referenceDimensionId"]
+        if references is None:
+            available = db.execute("""SELECT 1 FROM epm.member
+                WHERE workspace_id=%s AND application_id=%s
+                  AND dimension_id=%s AND member_id=%s AND status='Active'""",
+                (application.workspace_id, application.application_id,
+                 dimension, member)).fetchone() is not None
+        else:
+            available = references.contains(dimension, member)
+        if not available:
             raise ValueError("ATTRIBUTE_REFERENCE_MEMBER_UNAVAILABLE")
         return member
     raise ValueError("ATTRIBUTE_VALUE_TYPE_INVALID")
@@ -383,13 +447,19 @@ class PostgresAttributeCatalog:
             raise ValueError("METADATA_ATTRIBUTE_READ_AUTHORIZATION_STALE")
 
     def execute(self, application: ApplicationScope, program: dict, *,
-                idempotency_key: str) -> dict:
+                idempotency_key: str, admission_secret: bytes | None = None,
+                replay_only: bool = False) -> dict | None:
         if not isinstance(application, ApplicationScope):
             raise ValueError("Application scope is required")
         if not isinstance(idempotency_key, str) or not _KEY.fullmatch(
                 idempotency_key):
             raise ValueError("ATTRIBUTE_IDEMPOTENCY_KEY_INVALID")
         function = program.get("function") if isinstance(program, dict) else None
+        signed = is_signed_operation_id(idempotency_key)
+        if signed:
+            authenticate_operation_admission(admission_secret, application, self.identity,
+                operation_id=idempotency_key, function=function,
+                intent_digest=_canonical_digest(program))
         if function == DEFINITION_CREATE:
             args = _program(program, function, {
                 "scope", "attributeId", "defaultName", "displayName",
@@ -418,51 +488,54 @@ class PostgresAttributeCatalog:
                        "attributeId": attribute,
                        "objectId": _id(args["objectId"]),
                        "value": args["value"]}
-        elif function == VALUES_REPLACE:
-            args = _program(program, function, {
-                "scope", "dimensionId", "attributeIds", "rows",
-                "expectedMetadataRevision"})
+        elif function in (VALUES_REPLACE, VALUES_PATCH):
+            patch = function == VALUES_PATCH
+            prefix = "ATTRIBUTE_PATCH_" if patch else "ATTRIBUTE_REPLACE_"
+            required = {"scope", "dimensionId", "rows", "expectedMetadataRevision"}
+            if not patch:
+                required.add("attributeIds")
+            args = _program(program, function, required)
             if args["scope"] != "Member":
-                raise ValueError("ATTRIBUTE_REPLACE_SCOPE_INVALID")
+                raise ValueError(prefix + "SCOPE_INVALID")
             dimension = _id(args["dimensionId"])
-            attribute_ids = args["attributeIds"]
             rows = args["rows"]
-            if (not isinstance(attribute_ids, list)
-                    or not 1 <= len(attribute_ids) <=
-                    _MAX_DEFINITIONS_PER_CONTEXT
-                    or len(set(attribute_ids)) != len(attribute_ids)):
-                raise ValueError("ATTRIBUTE_REPLACE_DEFINITIONS_INVALID")
-            attribute_ids = [_id(value) for value in attribute_ids]
             if (not isinstance(rows, list)
                     or not 1 <= len(rows) <= _MAX_REPLACE_OBJECTS):
-                raise ValueError("ATTRIBUTE_REPLACE_ROWS_INVALID")
+                raise ValueError(prefix + "ROWS_INVALID")
             normalized_rows = []
             seen = set()
+            supplied_attributes = set()
             value_count = 0
             for row in rows:
                 if (not isinstance(row, dict)
                         or set(row) != {"objectId", "values"}
-                        or not isinstance(row["values"], dict)):
-                    raise ValueError("ATTRIBUTE_REPLACE_ROW_INVALID")
+                        or not isinstance(row["values"], dict)
+                        or (patch and not row["values"])):
+                    raise ValueError(prefix + "ROW_INVALID")
                 object_id = _id(row["objectId"])
                 if object_id in seen:
-                    raise ValueError("ATTRIBUTE_REPLACE_OBJECT_DUPLICATE")
+                    raise ValueError(prefix + "OBJECT_DUPLICATE")
                 seen.add(object_id)
-                if set(row["values"]) - set(attribute_ids):
-                    raise ValueError("ATTRIBUTE_REPLACE_VALUE_UNDECLARED")
+                supplied_attributes.update(_id(value) for value in row["values"])
                 value_count += len(row["values"])
                 normalized_rows.append({"objectId": object_id,
                                         "values": dict(row["values"])})
+            attribute_ids = sorted(supplied_attributes) if patch else args["attributeIds"]
+            if (not isinstance(attribute_ids, list)
+                    or not 1 <= len(attribute_ids) <= _MAX_DEFINITIONS_PER_CONTEXT
+                    or len(set(attribute_ids)) != len(attribute_ids)):
+                raise ValueError(prefix + "DEFINITIONS_INVALID")
+            attribute_ids = [_id(value) for value in attribute_ids]
+            if supplied_attributes - set(attribute_ids):
+                raise ValueError(prefix + "VALUE_UNDECLARED")
             if value_count > _MAX_REPLACE_VALUES:
-                raise ValueError("ATTRIBUTE_REPLACE_VALUE_LIMIT")
+                raise ValueError(prefix + "VALUE_LIMIT")
             payload = {"scope": "Member", "dimensionId": dimension,
-                       "attributeIds": attribute_ids,
-                       "rows": normalized_rows}
+                       "attributeIds": attribute_ids, "rows": normalized_rows}
             if len(json.dumps(payload, ensure_ascii=False, sort_keys=True,
                               separators=(",", ":"), allow_nan=False
-                              ).encode("utf-8")) > \
-                    _MAX_REPLACE_BYTES:
-                raise ValueError("ATTRIBUTE_REPLACE_BYTES_LIMIT")
+                              ).encode("utf-8")) > MAX_ATTRIBUTE_BATCH_BYTES:
+                raise ValueError(prefix + "BYTES_LIMIT")
         else:
             raise ValueError("ATTRIBUTE_PROGRAM_INVALID")
         expected = args["expectedMetadataRevision"]
@@ -474,7 +547,7 @@ class PostgresAttributeCatalog:
                             application.application_id],
             "identity": [self.identity.issuer, self.identity.subject_id],
             "payload": payload, "expectedMetadataRevision": expected})
-        with connect_postgres(self.dsn, row_factory=dict_row) as db:
+        with _definition_name_refusal(function), connect_postgres(self.dsn, row_factory=dict_row) as db:
             with db.transaction():
                 configure_statement_timeout(db, 5000)
                 PostgresNumericFactStore._set_scope(db, application)
@@ -507,6 +580,13 @@ class PostgresAttributeCatalog:
                             "operationId": idempotency_key,
                             "committedRevision": prior["committed_revision"],
                             "duplicate": True}
+                if replay_only:
+                    return None
+                if signed:
+                    # Requests can wait at the application writer fence. Only
+                    # an existing receipt may be returned after admission expiry.
+                    validate_operation_admission(admission_secret, application, self.identity,
+                        operation_id=idempotency_key, function=function, intent_digest=digest)
                 if (state["status"] != "Active"
                         or state["processing_mode"] != "Active"):
                     raise ValueError("APPLICATION_NOT_WRITABLE")
@@ -514,7 +594,7 @@ class PostgresAttributeCatalog:
                     raise ValueError("STALE_METADATA_REVISION")
                 keys = (application.workspace_id,
                         application.application_id)
-                current = (None if function == VALUES_REPLACE else
+                current = (None if function in (VALUES_REPLACE, VALUES_PATCH) else
                            self._definition(db, application, payload,
                                             lock=True))
                 if function == DEFINITION_CREATE:
@@ -650,55 +730,67 @@ class PostgresAttributeCatalog:
                             "ACTIVE_ATTRIBUTE_DEFINITION_REQUIRED")
                     definitions_by_id = {
                         row["attribute_id"]: row for row in definitions}
+                    patch = function == VALUES_PATCH
+                    targets = [row["objectId"] for row in payload["rows"]] if patch else None
                     members = db.execute("""SELECT member_id,custom_values
                         FROM epm.member WHERE workspace_id=%s
                           AND application_id=%s AND dimension_id=%s
-                          AND status='Active' ORDER BY member_id FOR UPDATE""",
-                        (*keys,payload["dimensionId"])).fetchall()
+                          AND status='Active'
+                          AND (%s::text[] IS NULL OR member_id=ANY(%s::text[]))
+                        ORDER BY member_id FOR UPDATE""",
+                        (*keys,payload["dimensionId"],targets,targets)).fetchall()
                     members_by_id = {row["member_id"]: row for row in members}
                     if any(row["objectId"] not in members_by_id
                            for row in payload["rows"]):
                         raise ValueError("ACTIVE_ATTRIBUTE_OBJECT_REQUIRED")
                     declared = set(payload["attributeIds"])
-                    desired = {member: {} for member in members_by_id}
+                    actual = {member: {key: value for key,value in
+                        record["custom_values"].items() if key in declared}
+                        for member,record in members_by_id.items()}
+                    desired = {member: dict(values) if patch else {}
+                               for member,values in actual.items()}
+                    references = _BatchMemberReferences(
+                        db, application, payload["rows"], definitions_by_id)
                     typed_rows = []
                     for row in payload["rows"]:
                         values = {}
                         for attribute,value in row["values"].items():
-                            typed = _typed_value(
-                                db, application,
-                                definitions_by_id[attribute], value)
-                            if typed is not None:
+                            typed = _typed_value(db, application,
+                                definitions_by_id[attribute], value,
+                                references=references)
+                            if typed is None:
+                                desired[row["objectId"]].pop(attribute, None)
+                            else:
+                                desired[row["objectId"]][attribute] = typed
+                            if patch or typed is not None:
                                 values[attribute] = typed
-                        desired[row["objectId"]] = values
-                        typed_rows.append({"objectId": row["objectId"],
-                                           "values": values})
-                    actual = {member: {key: value for key,value in
-                        record["custom_values"].items() if key in declared}
-                        for member,record in members_by_id.items()}
+                        typed_rows.append({"objectId": row["objectId"], "values": values})
                     if actual == desired:
                         raise ValueError("ATTRIBUTE_VALUES_UNCHANGED")
-                    db.execute("""UPDATE epm.member
-                        SET custom_values=custom_values-%s::text[],
-                            updated_at=transaction_timestamp()
-                        WHERE workspace_id=%s AND application_id=%s
-                          AND dimension_id=%s AND status='Active'""",
-                        (payload["attributeIds"],*keys,
-                         payload["dimensionId"]))
+                    if not patch:
+                        db.execute("""UPDATE epm.member
+                            SET custom_values=custom_values-%s::text[],
+                                updated_at=transaction_timestamp()
+                            WHERE workspace_id=%s AND application_id=%s
+                              AND dimension_id=%s AND status='Active'""",
+                            (payload["attributeIds"],*keys,payload["dimensionId"]))
+                    # Patch removes only explicitly supplied keys before adding
+                    # non-null typed values; omitted cells never enter this write.
+                    expression = ("(m.custom_values - ARRAY(SELECT jsonb_object_keys(supplied.values)))"
+                                  " || jsonb_strip_nulls(supplied.values)" if patch else
+                                  "m.custom_values || supplied.values")
                     db.execute("""WITH supplied AS (
                           SELECT * FROM jsonb_to_recordset(%s::jsonb)
                             AS x(object_id text,values jsonb)
                         ) UPDATE epm.member m
-                        SET custom_values=m.custom_values||supplied.values,
+                        SET custom_values=""" + expression + """,
                             updated_at=transaction_timestamp()
                         FROM supplied WHERE m.workspace_id=%s
                           AND m.application_id=%s AND m.dimension_id=%s
                           AND m.member_id=supplied.object_id
                           AND m.status='Active'""",
-                        (Jsonb([{"object_id": row["objectId"],
-                                 "values": row["values"]}
-                                for row in typed_rows]),*keys,
-                         payload["dimensionId"]))
+                        (Jsonb([{"object_id": row["objectId"], "values": row["values"]}
+                                for row in typed_rows]),*keys,payload["dimensionId"]))
                     state_token = _canonical_digest({
                         "dimensionId": payload["dimensionId"],
                         "definitions": [{"attributeId": row["attribute_id"],
@@ -709,13 +801,13 @@ class PostgresAttributeCatalog:
                 commit = state["commit_revision"] + 1
                 from .calculation_impact_contract import (
                     compile_calculation_impact)
-                is_replace=function==VALUES_REPLACE
+                is_batch=function in (VALUES_REPLACE, VALUES_PATCH)
                 object_id=(f"{payload['dimensionId'] or '__application__'}:"
                     f"{payload.get('attributeId','__set__')}")
-                is_value=function in (VALUE_SET,VALUES_REPLACE)
-                if is_replace:
+                is_value=function in (VALUE_SET,VALUES_REPLACE,VALUES_PATCH)
+                if is_batch:
                     effects=[{
-                        'domain':'attribute','change':'replace',
+                        'domain':'attribute','change':'replace' if function==VALUES_REPLACE else 'update',
                         'objectType':'member-attribute-value-set',
                         'objectId':f"{payload['dimensionId']}:{attribute}",
                         'scope':[], 'reason':'membership_changed',
@@ -751,7 +843,7 @@ class PostgresAttributeCatalog:
                     (revision, commit, *keys))
                 result = {"function": function,
                           "metadataRevision": revision,
-                          ("contentDigest" if is_replace else "stateToken"):
+                          ("contentDigest" if is_batch else "stateToken"):
                               state_token,
                           "payloadDigest": payload_digest,
                           "impactDigest":impact.digest}
@@ -907,7 +999,8 @@ def write_program_contract(function):
         DEFINITION_UPDATE: 'Update the current unit definition',
         DEFINITION_STATUS: 'Deactivate an unused attribute definition',
         VALUE_SET: 'Record the unit for a measure',
-        VALUES_REPLACE: 'Replace the declared units on the selected members',
+        VALUES_REPLACE: 'Replace the declared units across the dimension',
+        VALUES_PATCH: 'Update only the supplied member attribute cells',
     }
     example = dict(common)
     binding = base_binding
@@ -951,7 +1044,7 @@ def write_program_contract(function):
         fields.update(objectId=identifier, value=value)
         example.update(objectId='ProductiveHours', value='hours')
         binding += ' Use an active object and the type and constraints from its current attribute definition.'
-    elif function == VALUES_REPLACE:
+    elif function in (VALUES_REPLACE, VALUES_PATCH):
         fields = {'scope': {'const': 'Member'}, 'dimensionId': identifier,
             'attributeIds': {'type': 'array', 'minItems': 1, 'maxItems': _MAX_DEFINITIONS_PER_CONTEXT,
                 'uniqueItems': True, 'items': identifier},
@@ -965,8 +1058,15 @@ def write_program_contract(function):
             'attributeIds': ['unit'], 'rows': [
                 {'objectId': 'ProductiveHours', 'values': {'unit': 'hours'}},
                 {'objectId': 'CompletedCases', 'values': {'unit': 'cases'}}]}
-        binding += ' Supply only declared attribute IDs. Omission or null clears a declared value for that row.'
-    required = [key for key in fields if key != 'dimensionId' or function == VALUES_REPLACE]
+        if function == VALUES_PATCH:
+            fields.pop('attributeIds')
+            fields['rows']['items']['properties']['values']['minProperties'] = 1
+            example.pop('attributeIds')
+            binding += ' Supply only changed cells. Null clears a supplied value; omitted members and attributes remain unchanged.'
+        else:
+            binding += (' Supply the complete values of the declared attributes for all active members in the dimension. '
+                        'An omitted member, omitted declared value, or null clears that declared value.')
+    required = [key for key in fields if key != 'dimensionId' or function in (VALUES_REPLACE, VALUES_PATCH)]
     arguments = obj(fields, required)
     if conditions:
         arguments['allOf'] = conditions
@@ -980,7 +1080,7 @@ def write_program_contract(function):
             name='Clear the unit for a measure', binding=binding))
     contract = read_contract(function, arguments, obj({
         'function': {'const': function}, 'metadataRevision': revision, 'committedRevision': revision,
-        'contentDigest' if function == VALUES_REPLACE else 'stateToken': token,
+        'contentDigest' if function in (VALUES_REPLACE, VALUES_PATCH) else 'stateToken': token,
         'payloadDigest': token, 'impactDigest': token, 'operationId': {
             'type': 'string', 'pattern': '^' + _KEY.pattern.removesuffix(r'\Z') + r'(?![\s\S])'},
         'duplicate': {'type': 'boolean'}}), owner='PostgresAttributeCatalog.execute', examples=examples,
@@ -988,7 +1088,8 @@ def write_program_contract(function):
             'Definitions own value types and constraints. A blank Text value is present. Use null to clear a value. '
             'Send exact Decimal strings, genuine Booleans, and stable member IDs for MemberReference values.',
             'Replacement validates unique member identities, the complete declared attribute set, all values and the '
-            'native request byte and value limits before it publishes one change. Unlisted members and attributes remain unchanged.',
+            'native request byte and value limits before it publishes one change. Replacement clears declared attributes on omitted active members; undeclared attributes and inactive members remain unchanged.',
+            'Patch changes only supplied member/attribute pairs. Null clears that cell; omitted members and attributes remain unchanged.',
             'The fixed core checks current application authority, the metadata revision, definition state, existing usage '
             'and the identity and payload bound to the operation admission. Replay returns the original revision and digests.',
         ])

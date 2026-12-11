@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, readProgram, type AdmittedEffectPacket } from "./api";
 import { useGovernedEffectRecovery } from "./governed-effect-recovery";
 import { useStableMutationIntentKey } from "./mutation-intent";
@@ -191,10 +191,6 @@ export function WorkedCalendarPeriod({
     result: "loading" | "failed" | CalendarPeriod;
   } | null>(null);
   const [draft, setDraft] = useState<CalendarDraft | null>(null);
-  const [review, setReview] = useState<{
-    source: CalendarPeriod;
-    intent: CalendarIntent;
-  } | null>(null);
   const request = useRef<AbortController | null>(null);
   const readButton = useRef<HTMLButtonElement>(null);
   const ordinalField = useRef<HTMLInputElement>(null);
@@ -219,18 +215,16 @@ export function WorkedCalendarPeriod({
       functions: [calendarSet],
       subject: "calendar change",
       closePrompt:
-        "Close this unconfirmed request? Read the current period before reviewing another change.",
+        "Close this unconfirmed request? Read the current period before saving another change.",
       initialRefusal(reason) {
         if (!(reason instanceof ApiError)) return false;
         if (conflicts.has(reason.code) || reason.kind === "authorization") {
           setReading(null);
-          setReview(null);
           onReadFailure(reason);
           return true;
         }
         const rejected =
           [400, 409, 422].includes(reason.status) && refusals.has(reason.code);
-        if (rejected) setReview(null);
         return rejected;
       },
       result: calendarReply,
@@ -238,7 +232,6 @@ export function WorkedCalendarPeriod({
     },
     () => {
       setDraft(null);
-      setReview(null);
       setReading(null);
       onRecorded();
     },
@@ -258,7 +251,6 @@ export function WorkedCalendarPeriod({
   const key = JSON.stringify([context, yearId, periodId, canRead, canEdit]);
   const state = reading?.key === key ? reading.result : "idle";
   const period = typeof state === "object" ? state : null;
-  const reviewed = period && review?.source === period ? review : null;
   const ordinal = Number(draft?.ordinal);
   const valid =
     draft &&
@@ -274,8 +266,19 @@ export function WorkedCalendarPeriod({
       ordinal !== period.ordinal ||
       draft.startsOn !== period.startsOn ||
       draft.endsBefore !== period.endsBefore);
-  const canReview = canEdit && period && draft && valid && changed;
-  useLayoutEffect(() => () => request.current?.abort(), [key]);
+  const canSave =
+    canEdit && period && draft && valid && changed && !recovery.busy;
+  useLayoutEffect(
+    () => () => {
+      request.current?.abort();
+      request.current = null;
+    },
+    [key],
+  );
+  useEffect(() => {
+    if (!draft && !recovery.pending && !recovery.busy && state === "idle")
+      void inspect();
+  }, [key, Boolean(draft), recovery.pending, recovery.busy]);
   useLayoutEffect(() => {
     const control =
       focusAfterRender.current === "ordinal"
@@ -302,7 +305,6 @@ export function WorkedCalendarPeriod({
       return;
     const controller = new AbortController();
     request.current = controller;
-    setReview(null);
     setReading({ key, result: "loading" });
     try {
       const result = await readProgram<unknown>(
@@ -343,33 +345,25 @@ export function WorkedCalendarPeriod({
   }
 
   function update(field: "ordinal" | "startsOn" | "endsBefore", value: string) {
-    setReview(null);
     setDraft((current) => (current ? { ...current, [field]: value } : null));
   }
 
-  function reviewChange() {
-    if (!canReview) return;
-    setReview({
-      source: period,
-      intent: {
-        yearId: draft.yearId,
-        periodId: draft.periodId,
-        ordinal,
-        startsOn: draft.startsOn,
-        endsBefore: draft.endsBefore,
-        expectedMetadataRevision: metadataRevision,
-        expectedChangeId: period.changeId,
-      },
-    });
-  }
-
   function save() {
-    if (!canReview || !reviewed || recovery.pending || !actorId) return;
+    if (!canSave || recovery.pending || !actorId) return;
+    const intent: CalendarIntent = {
+      yearId: draft.yearId,
+      periodId: draft.periodId,
+      ordinal,
+      startsOn: draft.startsOn,
+      endsBefore: draft.endsBefore,
+      expectedMetadataRevision: metadataRevision,
+      expectedChangeId: period.changeId,
+    };
     focusAfterRender.current = "recovery";
     const program = {
       languageVersion: 2,
       function: calendarSet,
-      arguments: reviewed.intent,
+      arguments: intent,
     };
     void recovery.submit(
       {
@@ -381,7 +375,7 @@ export function WorkedCalendarPeriod({
       },
       {
         actorId,
-        intent: reviewed.intent,
+        intent,
         previousCommitRevision: period.commitRevision,
       },
     );
@@ -442,7 +436,6 @@ export function WorkedCalendarPeriod({
                 focusAfterRender.current = "read";
                 const { yearId, periodId, ordinal, startsOn, endsBefore } =
                   original.intent;
-                setReview(null);
                 setReading(null);
                 setDraft({
                   yearId,
@@ -463,14 +456,20 @@ export function WorkedCalendarPeriod({
   if (!canRead || !target) return null;
 
   return (
-    <section aria-label="Declared calendar period">
+    <section className="model-calendar" aria-label="Declared calendar period">
+      <h3>
+        Calendar period{" "}
+        <span>
+          {yearId} / {periodId}
+        </span>
+      </h3>
       <button
         type="button"
         ref={readButton}
         aria-disabled={state === "loading" || recovery.busy || undefined}
         onClick={() => void inspect()}
       >
-        Read declared calendar period
+        Refresh calendar period
       </button>
       {state === "loading" && <p role="status">Reading the declared period…</p>}
       {state === "failed" && (
@@ -535,44 +534,37 @@ export function WorkedCalendarPeriod({
             Choose an ordinal from 1 to 366. The first excluded date must be
             after the first included date.
           </p>
-          {!period && (
-            <p>Read the current period before reviewing this draft.</p>
-          )}
+          {!period && <p>Read the current period before saving this draft.</p>}
           {period && valid && !changed && (
             <p>The draft matches the current period.</p>
           )}
+          {valid && (
+            <p role="status" aria-label="Calendar date range">
+              Period {ordinal}, from {draft.startsOn} through the day before{" "}
+              {draft.endsBefore}.
+            </p>
+          )}
           {recovery.message && <p role="alert">{recovery.message}</p>}
           <div className="button-row">
-            <button type="button" disabled={!canReview} onClick={reviewChange}>
-              Review calendar change
+            <button
+              className="primary"
+              type="button"
+              disabled={!canSave}
+              onClick={save}
+            >
+              Save calendar period
             </button>
             <button
               type="button"
               onClick={() => {
                 focusAfterRender.current = "read";
                 setDraft(null);
-                setReview(null);
               }}
             >
               Discard calendar draft
             </button>
           </div>
-          {reviewed && (
-            <section aria-label="Reviewed calendar change">
-              <p>
-                Year {reviewed.intent.yearId}, period {reviewed.intent.periodId}
-                . Ordinal {reviewed.intent.ordinal}, from{" "}
-                {reviewed.intent.startsOn} through the day before{" "}
-                {reviewed.intent.endsBefore}.
-              </p>
-              <button type="button" onClick={save}>
-                Save reviewed calendar change
-              </button>
-            </section>
-          )}
-          {recovery.busy && (
-            <p role="status">Submitting the reviewed calendar change…</p>
-          )}
+          {recovery.busy && <p role="status">Saving the calendar period…</p>}
         </fieldset>
       )}
     </section>

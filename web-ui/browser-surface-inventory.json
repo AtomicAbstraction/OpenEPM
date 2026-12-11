@@ -23,10 +23,9 @@
     "credentials": "same-origin",
     "cache": "no-store",
     "endpointPatterns": [
-      "/api/aggregate",
       "/api/application-purge",
-      "/api/applications?view=managedWorkspaces",
       "/api/applications${query}",
+      "/api/applications?view=managedWorkspaces",
       "/api/cancel",
       "/api/capacity-metrics",
       "/api/catalog",

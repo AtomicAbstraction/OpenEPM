@@ -249,6 +249,7 @@ class PostgresApplicationScheduleWorker:
                 raise ValueError("APPLICATION_SCHEDULE_WORKFLOW_STATUS_INVALID")
             return self._update(scope,claim,status=mapped,
                 workflow_id=workflow["workflowId"],result=workflow,
+                error_code=workflow.get("errorCode"),
                 next_poll=mapped in ("submitted","cancel_requested"))
         except AccessDenied:
             if claim["status"]=="cancel_requested":

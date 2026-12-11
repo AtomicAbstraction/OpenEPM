@@ -4,11 +4,15 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi, onTestFinished } from "vitest";
 import { useState } from "react";
 import { discardUnsavedWork, unsavedWorkSnapshot } from "./unsaved-work";
-import { operationAdmissionResponse } from "./test-setup";
+import {
+  metadataMutationResponse,
+  operationAdmissionResponse,
+} from "./test-setup";
 import type { ApplicationCatalog } from "./types";
 import {
   collectMetadataRelationships,
@@ -64,17 +68,27 @@ const recoveryCatalog: ApplicationCatalog = {
   },
 };
 const recoveryMembers = [
-  { member_id: "Total", name: "Total", status: "Active" },
+  {
+    member_id: "Total",
+    name: "Total",
+    status: "Active",
+  },
   { member_id: "Sales", name: "Sales", status: "Active" },
 ];
 
+function openProperties() {
+  if (!screen.queryByRole("button", { name: "Rename relationship" }))
+    fireEvent.click(
+      screen.getByRole("button", { name: "Placement properties" }),
+    );
+}
+
 function reviewRelationshipRename(name: string) {
+  openProperties();
   fireEvent.change(screen.getByLabelText("Relationship display name"), {
     target: { value: name },
   });
-  fireEvent.click(
-    screen.getByLabelText(/I reviewed this exact relationship name/),
-  );
+
   fireEvent.click(screen.getByRole("button", { name: "Rename relationship" }));
 }
 
@@ -153,9 +167,14 @@ it("recovers a committed relationship rename and preserves unsent fields across 
   const original = render(<Editor />);
   await screen.findByText(/1 current relationships/);
   expect(
-    screen.getByLabelText("Relationship semantic description"),
+    screen.getByLabelText("Relationship detailed description"),
   ).toHaveValue("Current semantic detail");
-  expect(screen.getByText("Historical owner note")).toBeVisible();
+  openProperties();
+  expect(
+    within(
+      screen.getByRole("region", { name: "Placement properties and access" }),
+    ).getByText("Historical owner note", { selector: "dd" }),
+  ).toBeVisible();
   fireEvent.change(screen.getByLabelText("Relationship short description"), {
     target: { value: "Unsent description" },
   });
@@ -205,6 +224,7 @@ it("recovers a committed relationship rename and preserves unsent fields across 
     "The original relationship change was recorded.",
   );
   await waitFor(() => expect(recorded).toHaveFocus());
+  openProperties();
   expect(change).toHaveBeenCalledTimes(1);
   await waitFor(() =>
     expect(screen.getByLabelText("Relationship display name")).toHaveValue(
@@ -218,7 +238,7 @@ it("recovers a committed relationship rename and preserves unsent fields across 
     screen.getByRole("button", { name: "Save relationship descriptions" }),
   ).toBeDisabled();
   expect(
-    screen.getByRole("button", { name: "Review against current metadata" }),
+    screen.getByRole("button", { name: "Update draft to current model" }),
   ).toBeVisible();
   expect(
     calls.filter(({ path }) => path === "/api/operation-admission"),
@@ -351,7 +371,7 @@ it("replays the exact relationship packet after a missing receipt while current 
       name: "Retry original relationship change",
     }),
   );
-  await screen.findByText("The reviewed relationship change was applied.");
+  await screen.findByText("The relationship change was applied.");
   expect(admissions).toBe(1);
   expect(sent).toHaveLength(2);
   expect(sent[1]).toEqual(sent[0]);
@@ -408,12 +428,10 @@ it("keeps text and clears review after a definite stale relationship refusal", a
   expect(screen.getByLabelText("Relationship display name")).toHaveValue(
     "Keep this draft",
   );
-  expect(
-    screen.getByLabelText(/I reviewed this exact relationship name/),
-  ).not.toBeChecked();
+
   expect(
     screen.getByRole("button", { name: "Rename relationship" }),
-  ).toBeDisabled();
+  ).toBeEnabled();
   expect(change).not.toHaveBeenCalled();
   expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
     "/api/read",
@@ -753,7 +771,11 @@ it("uses one signed atomic placement changeset without exposing its backend ID",
       catalog={governedCatalog}
       dimensionId="Account"
       members={[
-        { member_id: "Total", name: "Total", status: "Active" },
+        {
+          member_id: "Total",
+          name: "Total",
+          status: "Active",
+        },
         { member_id: "Sales", name: "Sales", status: "Active" },
       ]}
       metadataRevision={46}
@@ -763,22 +785,25 @@ it("uses one signed atomic placement changeset without exposing its backend ID",
   await screen.findByText(/0 current relationships/);
   expect(screen.queryByLabelText("Stable ID")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
-  const child = screen.getByRole("button", {
+  const child = screen.getByRole("treeitem", {
     name: "Select Sales in hierarchy",
   });
-  const parent = screen.getByRole("button", {
+  const parent = screen.getByRole("treeitem", {
     name: "Select Total in hierarchy",
   });
-  fireEvent.dragStart(child);
-  fireEvent.dragOver(parent);
-  fireEvent.drop(parent);
+  fireEvent.dragStart(child.querySelector(".hierarchy-tree-node")!);
+  fireEvent.dragOver(parent.querySelector(".hierarchy-tree-node")!);
+  fireEvent.drop(parent.querySelector(".hierarchy-tree-node")!);
   expect(
-    screen.getByText("Draft: Create Sales under Total"),
-  ).toBeInTheDocument();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  );
-  await screen.findByText("Exact server preview");
+    screen.getByRole("heading", { name: "Create placement" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: /Child member: Sales/ }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: /Parent member: Total/ }),
+  ).toBeVisible();
+  await screen.findByText("Change preview");
   const preview = calls.find(
     (call) =>
       call.body.program?.function ===
@@ -797,9 +822,7 @@ it("uses one signed atomic placement changeset without exposing its backend ID",
       },
     ],
   });
-  fireEvent.click(
-    screen.getByRole("button", { name: "Apply reviewed changeset" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Create placement" }));
   await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
   const apply = calls.find(
     (call) =>
@@ -854,8 +877,16 @@ it("synchronizes member and exact placement selection across List and Tree views
           catalog={catalog}
           dimensionId="Account"
           members={[
-            { member_id: "Total", name: "Total", status: "Active" },
-            { member_id: "Reporting", name: "Reporting", status: "Active" },
+            {
+              member_id: "Total",
+              name: "Total",
+              status: "Active",
+            },
+            {
+              member_id: "Reporting",
+              name: "Reporting",
+              status: "Active",
+            },
             {
               member_id: "Sales",
               name: "Sales",
@@ -895,35 +926,41 @@ it("synchronizes member and exact placement selection across List and Tree views
   expect(
     await screen.findByText(/2 current relationships/),
   ).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Reporting" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /^Select placement of .* — Reporting sales placement$/,
+    }),
+  );
   expect(selected).toHaveBeenLastCalledWith("Sales", "reporting-sales");
   const pane = screen.getByLabelText("Selected metadata properties");
-  expect(pane).toHaveTextContent("Customer revenue");
+  expect(pane).toHaveTextContent("Sales under Reporting");
   await waitFor(() => {
     expect(pane).toHaveTextContent("Sales under Reporting");
     expect(pane).toHaveTextContent("Reporting");
     expect(pane).toHaveTextContent("Reporting sales placement");
   });
 
+  openProperties();
   const relationshipName = screen.getByLabelText("Relationship display name");
   fireEvent.change(relationshipName, {
     target: { value: "Management reporting sales" },
   });
-  const renameReview = screen.getByLabelText(
-    "I reviewed this exact relationship name against the current model.",
-  );
-  fireEvent.click(renameReview);
-  expect(renameReview).toBeChecked();
+  const renameReview = screen.getByRole("button", {
+    name: "Rename relationship",
+  });
+
   expect(
     screen.getByRole("button", { name: "Rename relationship" }),
   ).toBeEnabled();
   fireEvent.change(relationshipName, {
     target: { value: "Management reporting revenue" },
   });
-  expect(renameReview).not.toBeChecked();
 
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to relationships" }),
+  );
   fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
-  const salesPlacements = screen.getAllByRole("button", {
+  const salesPlacements = screen.getAllByRole("treeitem", {
     name: /Select Sales in hierarchy under/,
   });
   expect(salesPlacements).toHaveLength(2);
@@ -943,6 +980,450 @@ it("synchronizes member and exact placement selection across List and Tree views
   expect(pane).toHaveTextContent("Sales under Total");
   expect(pane).toHaveTextContent("Total");
   expect(relationshipName).toHaveValue("Total sales placement");
+});
+
+it.each(["tree", "relationships"] as const)(
+  "opens and returns from placement properties without losing its draft in %s",
+  async (mode) => {
+    const fetch = vi.fn(async () =>
+      Response.json({
+        result: {
+          rows: [relationship("Sales")],
+          metadataRevision: 46,
+          nextCursor: null,
+        },
+      }),
+    );
+    vi.stubGlobal("fetch", fetch);
+    render(
+      <MetadataRelationships
+        app={app}
+        catalog={recoveryCatalog}
+        dimensionId="Account"
+        members={recoveryMembers}
+        metadataRevision={46}
+        selectedMemberId="Sales"
+        onChanged={async () => {}}
+        mode={mode}
+      />,
+    );
+    const open = await screen.findByRole("button", {
+      name: "Placement properties",
+    });
+    fireEvent.click(open);
+    expect(
+      screen.getByRole("heading", { name: "Sales under Total", level: 3 }),
+    ).toHaveFocus();
+    fireEvent.change(screen.getByLabelText("Relationship display name"), {
+      target: { value: "Retained placement name" },
+    });
+    fireEvent.change(
+      screen.getByLabelText("Relationship detailed description"),
+      { target: { value: "First paragraph.\n\nSecond paragraph." } },
+    );
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: mode === "tree" ? "Back to hierarchy" : "Back to relationships",
+      }),
+    );
+    expect(open).toHaveFocus();
+    expect(
+      screen.queryByRole("region", { name: "Placement properties and access" }),
+    ).toBeNull();
+    fireEvent.click(open);
+    expect(screen.getByLabelText("Relationship display name")).toHaveValue(
+      "Retained placement name",
+    );
+    expect(
+      screen.getByRole("textbox", {
+        name: "Relationship detailed description",
+      }),
+    ).toHaveValue("First paragraph.\n\nSecond paragraph.");
+    expect(
+      fetch.mock.calls.every((call: unknown[]) => call[0] === "/api/read"),
+    ).toBe(true);
+  },
+);
+
+it.each(["tree", "relationships"] as const)(
+  "loads placement access only on demand and retains its draft in %s",
+  async (mode) => {
+    const packets: Array<{ path: string; function: string; arguments: any }> =
+      [];
+    const readAccess = "security.application.relationship-tags.read";
+    const readTags = "metadata.security-tag.list";
+    const accessCatalog: ApplicationCatalog = {
+      ...recoveryCatalog,
+      functions: {
+        ...recoveryCatalog.functions,
+        [readAccess]: {},
+        [readTags]: {},
+        "metadata.relationship.security-string.set": {},
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input);
+        const body = JSON.parse(String(init?.body));
+        packets.push({
+          path,
+          function: body.program.function,
+          arguments: body.program.arguments,
+        });
+        if (body.program.function === readAccess)
+          return Response.json({
+            result: {
+              dimensionId: "Account",
+              relationshipId: "Sales",
+              status: "Active",
+              readTags: ["North"],
+              writeTags: [],
+              securityString: "read=North;write=",
+              metadataRevision: 46,
+              securityRevision: 1,
+            },
+          });
+        if (body.program.function === readTags)
+          return Response.json({
+            result: {
+              rows: [
+                {
+                  dimension_id: "Account",
+                  tag_id: "North",
+                  display_name: "North",
+                  short_description: "",
+                  semantic_description: "",
+                  status: "Active",
+                },
+              ],
+              metadataRevision: 46,
+              nextAfterTagId: null,
+            },
+          });
+        if (body.program.function !== "metadata.relationship.list")
+          throw new Error(
+            "Unexpected request in read-only placement inspection",
+          );
+        return Response.json({
+          result: {
+            rows: [relationship("Sales")],
+            metadataRevision: 46,
+            nextCursor: null,
+          },
+        });
+      }),
+    );
+    const props = {
+      app,
+      catalog: accessCatalog,
+      dimensionId: "Account",
+      members: recoveryMembers,
+      metadataRevision: 46,
+      selectedMemberId: "Sales",
+      onChanged: async () => {},
+      mode,
+    };
+    const view = render(<MetadataRelationships {...props} />);
+    const open = await screen.findByRole("button", {
+      name: "Placement properties",
+    });
+    await act(async () => {});
+    expect(
+      packets.filter((packet) =>
+        [readAccess, readTags].includes(packet.function),
+      ),
+    ).toEqual([]);
+    fireEvent.click(open);
+    const writeTag = await screen.findByRole("checkbox", {
+      name: "Write tag North",
+    });
+    await waitFor(() => expect(writeTag).toBeEnabled());
+    expect(packets.filter((packet) => packet.function === readAccess)).toEqual([
+      {
+        path: "/api/security",
+        function: readAccess,
+        arguments: { relationshipId: "Sales" },
+      },
+    ]);
+    expect(packets.filter((packet) => packet.function === readTags)).toEqual([
+      {
+        path: "/api/read",
+        function: readTags,
+        arguments: { dimension: "Account", limit: 100 },
+      },
+    ]);
+    fireEvent.click(writeTag);
+    fireEvent.change(screen.getByLabelText("Relationship display name"), {
+      target: { value: "Retained placement name" },
+    });
+    const close = () =>
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: mode === "tree" ? "Back to hierarchy" : "Back to relationships",
+        }),
+      );
+    close();
+    expect(open).toHaveFocus();
+    expect(
+      screen.queryByRole("region", { name: "Placement properties and access" }),
+    ).toBeNull();
+    const closedCount = packets.length;
+    await act(async () => {});
+    expect(packets).toHaveLength(closedCount);
+    fireEvent.click(open);
+    expect(
+      await screen.findByRole("checkbox", { name: "Write tag North" }),
+    ).toBeChecked();
+    expect(screen.getByLabelText("Relationship display name")).toHaveValue(
+      "Retained placement name",
+    );
+    expect(
+      packets.filter((packet) => packet.function === readAccess),
+    ).toHaveLength(1);
+    close();
+    const { [readAccess]: removed, ...withoutRead } = accessCatalog.functions;
+    expect(removed).toBeDefined();
+    view.rerender(
+      <MetadataRelationships
+        {...props}
+        catalog={{ ...accessCatalog, functions: withoutRead }}
+      />,
+    );
+    fireEvent.click(open);
+    expect(
+      screen.queryByRole("checkbox", { name: "Write tag North" }),
+    ).toBeNull();
+    expect(
+      packets.filter((packet) => packet.function === readAccess),
+    ).toHaveLength(1);
+    expect(
+      packets.every(
+        (packet) =>
+          packet.path === "/api/read" || packet.path === "/api/security",
+      ),
+    ).toBe(true);
+  },
+);
+
+it("shows read-only placement values and closes inspection on application change", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        result: {
+          rows: [
+            {
+              ...relationship("Sales"),
+              name: "Sales placement",
+              detailed_description: "Detailed placement meaning",
+              semantic_description: "Distinct legacy meaning",
+              aggregation_operator_override: "NeverAggregate",
+            },
+          ],
+          metadataRevision: 46,
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  const props = {
+    app,
+    catalog: {
+      ...recoveryCatalog,
+      functions: { "metadata.relationship.list": {} },
+    },
+    dimensionId: "Account",
+    members: recoveryMembers,
+    metadataRevision: 46,
+    selectedMemberId: "Sales",
+    onChanged: async () => {},
+    mode: "tree" as const,
+  };
+  const view = render(<MetadataRelationships {...props} />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Placement properties" }),
+  );
+  const detail = screen.getByRole("region", {
+    name: "Placement properties and access",
+  });
+  expect(detail).toHaveTextContent("Detailed placement meaning");
+  expect(detail).toHaveTextContent("Distinct legacy meaning");
+  expect(detail).toHaveTextContent("NeverAggregate");
+  expect(
+    screen.queryByRole("button", { name: "Rename relationship" }),
+  ).toBeNull();
+  view.rerender(
+    <MetadataRelationships
+      {...props}
+      app={{ ...app, applicationId: "other" }}
+    />,
+  );
+  expect(
+    screen.queryByRole("region", { name: "Placement properties and access" }),
+  ).toBeNull();
+});
+
+it("keeps the placement selector reachable without hierarchy-catalogue reads or a selected edge", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        result: {
+          rows: [relationship("Sales")],
+          metadataRevision: 46,
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={recoveryCatalog}
+      dimensionId="Account"
+      members={recoveryMembers}
+      metadataRevision={46}
+      onChanged={async () => {}}
+      mode="tree"
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Placement properties" }),
+  );
+  fireEvent.change(screen.getByLabelText("Relationship"), {
+    target: { value: "Sales" },
+  });
+  expect(
+    screen.getByRole("heading", { name: "Sales under Total", level: 3 }),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Rename relationship" }),
+  ).toBeInTheDocument();
+});
+
+it("disables member creation when the parent model becomes unavailable and keeps the draft", async () => {
+  const fetch = vi.fn(async () =>
+    Response.json({
+      result: { rows: [], metadataRevision: 46, nextCursor: null },
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const props = {
+    app,
+    catalog: {
+      ...recoveryCatalog,
+      functions: { ...recoveryCatalog.functions, "metadata.member.create": {} },
+    },
+    dimensionId: "Account",
+    members: recoveryMembers,
+    metadataRevision: 46,
+    onChanged: async () => undefined,
+    mode: "members" as const,
+  };
+  const view = render(<MetadataRelationships {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "+ New member" }));
+  fireEvent.change(screen.getByLabelText("New member stable ID"), {
+    target: { value: "Margin" },
+  });
+  fireEvent.change(screen.getByLabelText("New member name"), {
+    target: { value: "Margin" },
+  });
+  expect(screen.getByRole("button", { name: "Create member" })).toBeEnabled();
+  view.rerender(<MetadataRelationships {...props} creationDisabled />);
+  expect(screen.getByRole("button", { name: "Create member" })).toBeDisabled();
+  expect(screen.getByLabelText("New member name")).toHaveValue("Margin");
+  expect(
+    fetch.mock.calls.every((call: unknown[]) => call[0] === "/api/read"),
+  ).toBe(true);
+});
+
+it("keeps the current member draft when an earlier hierarchy read becomes stale across member creation", async () => {
+  const reads: number[] = [];
+  let finishOldRead!: (response: Response) => void;
+  let writes = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input, init) => {
+      const path = String(input);
+      if (path === "/api/operation-admission")
+        return operationAdmissionResponse("member-read-overlap");
+      const body = JSON.parse(String(init?.body));
+      if (path === "/api/metadata-action") {
+        expect(body.program.function).toBe("metadata.member.create");
+        expect(body.program.arguments.expectedMetadataRevision).toBe(46);
+        writes += 1;
+        return metadataMutationResponse(body);
+      }
+      const revision = body.program.arguments.expectedMetadataRevision;
+      if (body.program.function === "metadata.hierarchy.list") {
+        reads.push(revision);
+        if (revision === 46)
+          return new Promise<Response>((resolve) => {
+            finishOldRead = resolve;
+          });
+      }
+      return Response.json({
+        result: {
+          rows: [],
+          dimensionId: "Account",
+          metadataRevision: revision,
+          hasMore: false,
+          nextAfterId: null,
+          nextCursor: null,
+        },
+      });
+    }),
+  );
+  function CurrentModel() {
+    const [revision, setRevision] = useState(46);
+    return (
+      <MetadataRelationships
+        app={app}
+        catalog={{
+          ...recoveryCatalog,
+          revisions: { ...recoveryCatalog.revisions, metadata: revision },
+          functions: {
+            ...recoveryCatalog.functions,
+            "metadata.member.create": {},
+            "metadata.hierarchy.list": {},
+            "metadata.hierarchy.members.list": {},
+          },
+        }}
+        dimensionId="Account"
+        members={recoveryMembers}
+        metadataRevision={revision}
+        mode="members"
+        onChanged={async () => setRevision(47)}
+      />
+    );
+  }
+  render(<CurrentModel />);
+  await waitFor(() => expect(reads).toEqual([46]));
+  fireEvent.click(screen.getByRole("button", { name: "+ New member" }));
+  fireEvent.change(screen.getByLabelText("New member stable ID"), {
+    target: { value: "Margin" },
+  });
+  fireEvent.change(screen.getByLabelText("New member name"), {
+    target: { value: "Margin" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Create member" }));
+  await waitFor(() => expect(reads).toEqual([46, 47]));
+  fireEvent.click(screen.getByRole("button", { name: "+ New member" }));
+  fireEvent.change(screen.getByLabelText("New member name"), {
+    target: { value: "Next planning member" },
+  });
+  await act(async () => {
+    finishOldRead(
+      Response.json({ code: "STALE_METADATA_REVISION" }, { status: 400 }),
+    );
+  });
+  expect(screen.getByLabelText("New member name")).toHaveValue(
+    "Next planning member",
+  );
+  expect(screen.queryByText("STALE_METADATA_REVISION")).toBeNull();
+  expect(reads).toEqual([46, 47]);
+  expect(writes).toBe(1);
 });
 
 it("separates member and placement workspaces without duplicating editors", async () => {
@@ -966,7 +1447,11 @@ it("separates member and placement workspaces without duplicating editors", asyn
     catalog,
     dimensionId: "Account",
     members: [
-      { member_id: "Total", name: "Total", status: "Active" },
+      {
+        member_id: "Total",
+        name: "Total",
+        status: "Active",
+      },
       { member_id: "Sales", name: "Sales", status: "Active" },
     ],
     metadataRevision: 46,
@@ -1000,6 +1485,291 @@ it("separates member and placement workspaces without duplicating editors", asyn
   expect(screen.queryByText("MEMBER PROPERTIES")).toBeNull();
 });
 
+it("retries failed relationship references only after a fresh member snapshot", async () => {
+  let fail = true;
+  const referenceReads = vi.fn(async () =>
+    Response.json({
+      result: {
+        rows: [
+          { member_id: "EntityA", name: "Current entity", status: "Active" },
+        ],
+        metadataRevision: fail ? 45 : 46,
+        nextAfterMemberId: null,
+      },
+    }),
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "metadata.member.list")
+        return referenceReads();
+      if (body.program.function === "metadata.attribute-definition.list")
+        return Response.json({
+          result: {
+            rows:
+              body.program.arguments.scope === "Relationship"
+                ? [
+                    {
+                      attribute_id: "OwningEntity",
+                      display_name: "Owning Entity",
+                      value_type: "MemberReference",
+                      status: "Active",
+                      state_token: "r".repeat(64),
+                      validation_constraints: {
+                        referenceDimensionId: "Entity",
+                      },
+                    },
+                  ]
+                : [],
+            metadataRevision: 46,
+            hasMore: false,
+            nextAfterAttributeId: null,
+          },
+        });
+      expect(body.program.function).toBe("metadata.relationship.list");
+      return Response.json({
+        result: {
+          rows: [
+            {
+              ...relationship("Sales"),
+              custom_values: { OwningEntity: "EntityA" },
+            },
+          ],
+          metadataRevision: 46,
+          nextCursor: null,
+        },
+      });
+    }),
+  );
+  const props = {
+    app,
+    catalog: {
+      ...catalog,
+      functions: {
+        ...catalog.functions,
+        "metadata.attribute-definition.list": {},
+        "metadata.member.list": {},
+      },
+    },
+    dimensionId: "Account",
+    members: recoveryMembers,
+    metadataRevision: 46,
+    onChanged: async () => undefined,
+    mode: "relationships" as const,
+  };
+  const view = render(<MetadataRelationships {...props} />);
+  await screen.findByRole("alert", { name: "Referenced member lookup" });
+  expect(referenceReads).toHaveBeenCalledOnce();
+  // A parent render with identical source rows is not a completed refresh.
+  view.rerender(<MetadataRelationships {...props} creationDisabled />);
+  await act(async () => undefined);
+  expect(referenceReads).toHaveBeenCalledOnce();
+  fail = false;
+  view.rerender(
+    <MetadataRelationships {...props} members={[...recoveryMembers]} />,
+  );
+  expect(await screen.findByText("Current entity")).toBeVisible();
+  expect(
+    screen.queryByRole("alert", { name: "Referenced member lookup" }),
+  ).toBeNull();
+  expect(referenceReads).toHaveBeenCalledTimes(2);
+});
+
+it("resolves same-dimension references outside an explicit hierarchy without adding tree members", async () => {
+  const calls: Array<{ path: string; body: any }> = [];
+  const changed = vi.fn(async () => undefined);
+  const functions = {
+    ...catalog.functions,
+    "metadata.hierarchy.list": {},
+    "metadata.hierarchy.members.list": {},
+    "metadata.attribute-definition.list": {},
+    "metadata.attribute-value.set": {},
+    "metadata.member.list": {},
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      calls.push({ path: String(url), body });
+      if (String(url) === "/api/operation-admission")
+        return operationAdmissionResponse("d");
+      const fn = body.program.function;
+      let result;
+      if (fn === "metadata.hierarchy.list")
+        result = {
+          rows: [
+            {
+              hierarchyId: "H",
+              name: "Reporting",
+              status: "Active",
+              membershipMode: "explicit",
+              isDefault: true,
+              stateToken: null,
+              builtMetadataRevision: null,
+              current: false,
+            },
+          ],
+          dimensionId: "Account",
+          metadataRevision: 46,
+          hasMore: false,
+          nextAfterId: null,
+        };
+      else if (fn === "metadata.hierarchy.members.list")
+        result = {
+          rows: ["Total", "Sales"].map((memberId) => ({
+            memberId,
+            status: "Active",
+          })),
+          dimensionId: "Account",
+          hierarchyId: "H",
+          metadataRevision: 46,
+          hasMore: false,
+          nextAfterId: null,
+        };
+      else if (fn === "metadata.relationship.list")
+        result = {
+          rows: [
+            {
+              ...relationship("Sales"),
+              hierarchy_id: "H",
+              custom_values: { Comparator: "Outside" },
+            },
+          ],
+          hierarchyId: "H",
+          metadataRevision: 46,
+          nextCursor: null,
+        };
+      else if (fn === "metadata.attribute-definition.list")
+        result = {
+          rows:
+            body.program.arguments.scope === "Relationship"
+              ? [
+                  {
+                    attribute_id: "Comparator",
+                    display_name: "Comparator",
+                    value_type: "MemberReference",
+                    status: "Active",
+                    state_token: "r".repeat(64),
+                    validation_constraints: { referenceDimensionId: "Account" },
+                  },
+                ]
+              : [],
+          metadataRevision: 46,
+          hasMore: false,
+          nextAfterAttributeId: null,
+        };
+      else if (fn === "metadata.attribute-value.set")
+        result = {
+          function: fn,
+          metadataRevision: 47,
+          operationId: body.idempotencyKey,
+          committedRevision: 47,
+          duplicate: false,
+          stateToken: "d".repeat(64),
+          payloadDigest: "b".repeat(64),
+          impactDigest: "c".repeat(64),
+        };
+      else throw new Error(`Unexpected function: ${fn}`);
+      return Response.json({ languageVersion: 2, function: fn, result });
+    }),
+  );
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={{ ...catalog, functions }}
+      dimensionId="Account"
+      hierarchyId="H"
+      members={[
+        ...recoveryMembers,
+        { member_id: "Outside", name: "External comparator", status: "Active" },
+        {
+          member_id: "Other",
+          name: "Alternative comparator",
+          status: "Active",
+        },
+        {
+          member_id: "Retired",
+          name: "Retired comparator",
+          status: "Inactive",
+        },
+      ]}
+      metadataRevision={46}
+      onChanged={changed}
+    />,
+  );
+  const grid = await screen.findByRole("table", {
+    name: "Relationship placement attribute grid",
+  });
+  await waitFor(() =>
+    expect(
+      grid.querySelector(
+        '[data-attribute-object-id="Sales"][data-attribute-id="Comparator"]',
+      ),
+    ).not.toBeNull(),
+  );
+  const cell = grid.querySelector<HTMLElement>(
+    '[data-attribute-object-id="Sales"][data-attribute-id="Comparator"]',
+  )!;
+  await waitFor(() => expect(cell).toHaveTextContent("External comparator"));
+  fireEvent.click(cell);
+  fireEvent.click(
+    within(cell).getByRole("button", { name: "Choose referenced member" }),
+  );
+  const dialog = screen.getByRole("dialog", {
+    name: "Choose one Account member",
+  });
+  const choices = await within(dialog).findByRole("region", {
+    name: "Available Account members",
+  });
+  expect(
+    within(choices).getByRole("button", { name: /External comparator/ }),
+  ).toBeVisible();
+  expect(
+    within(choices).queryByRole("button", { name: /Retired comparator/ }),
+  ).toBeNull();
+  fireEvent.click(
+    within(choices).getByRole("button", { name: /Alternative comparator/ }),
+  );
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("button", { name: "Apply selection" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Apply selection" }),
+  );
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(screen.getByRole("button", { name: "Save value" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: "Save value" }));
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  const mutations = calls.filter(
+    (call) => call.path === "/api/metadata-action",
+  );
+  expect(mutations).toHaveLength(1);
+  expect(mutations[0].body.program).toEqual({
+    languageVersion: 2,
+    function: "metadata.attribute-value.set",
+    arguments: {
+      scope: "Relationship",
+      dimensionId: "Account",
+      objectId: "Sales",
+      attributeId: "Comparator",
+      value: "Other",
+      expectedMetadataRevision: 46,
+    },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
+  const tree = screen.getByRole("group", { name: "Metadata Tree View" });
+  expect(
+    within(tree).getByRole("treeitem", {
+      name: /Select Sales in hierarchy under Total/,
+    }),
+  ).toBeVisible();
+  expect(within(tree).queryByText("External comparator")).toBeNull();
+  expect(within(tree).queryByText("Alternative comparator")).toBeNull();
+});
+
 it("keeps a restored placement rename when fresh relationship data arrives", async () => {
   let revision = 46;
   vi.stubGlobal(
@@ -1027,7 +1797,11 @@ it("keeps a restored placement rename when fresh relationship data arrives", asy
     catalog,
     dimensionId: "Account",
     members: [
-      { member_id: "Total", name: "Total", status: "Active" },
+      {
+        member_id: "Total",
+        name: "Total",
+        status: "Active",
+      },
       { member_id: "Sales", name: "Sales", status: "Active" },
     ],
     selectedMemberId: "Sales",
@@ -1037,6 +1811,9 @@ it("keeps a restored placement rename when fresh relationship data arrives", asy
   const first = render(
     <MetadataRelationships {...props} metadataRevision={46} />,
   );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Placement properties" }),
+  );
   await waitFor(() =>
     expect(screen.getByLabelText("Relationship display name")).toHaveValue(
       "Old placement",
@@ -1045,25 +1822,20 @@ it("keeps a restored placement rename when fresh relationship data arrives", asy
   fireEvent.change(screen.getByLabelText("Relationship display name"), {
     target: { value: "Retained placement name" },
   });
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact relationship name against the current model.",
-    ),
-  );
+
   first.unmount();
   revision = 47;
   render(<MetadataRelationships {...props} metadataRevision={47} />);
   await screen.findByText(/1 current relationships/);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Placement properties" }),
+  );
   await waitFor(() =>
     expect(screen.getByLabelText("Relationship display name")).toHaveValue(
       "Retained placement name",
     ),
   );
-  expect(
-    screen.getByLabelText(
-      "I reviewed this exact relationship name against the current model.",
-    ),
-  ).not.toBeChecked();
+
   expect(
     screen.getByRole("button", { name: "Rename relationship" }),
   ).toBeDisabled();
@@ -1092,7 +1864,11 @@ it("does not navigate from initial reads, refreshes, or inspector closure", asyn
     catalog,
     dimensionId: "Account",
     members: [
-      { member_id: "Total", name: "Total", status: "Active" },
+      {
+        member_id: "Total",
+        name: "Total",
+        status: "Active",
+      },
       { member_id: "Sales", name: "Sales", status: "Active" },
     ],
     selectedMemberId: "",
@@ -1108,13 +1884,17 @@ it("does not navigate from initial reads, refreshes, or inspector closure", asyn
   revision = 47;
   view.rerender(<MetadataRelationships {...props} metadataRevision={47} />);
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Total" })).toBeInTheDocument(),
+    expect(
+      screen.getByRole("button", {
+        name: "Open placement of Sales under Total in Default hierarchy",
+      }),
+    ).toBeInTheDocument(),
   );
   expect(navigate).not.toHaveBeenCalled();
   fireEvent.click(
     screen.getByRole("button", { name: "Select member Sales (Sales)" }),
   );
-  expect(navigate).toHaveBeenLastCalledWith("Sales", "Sales");
+  expect(navigate).toHaveBeenLastCalledWith("Sales", undefined);
   navigate.mockClear();
   view.rerender(
     <MetadataRelationships
@@ -1170,8 +1950,16 @@ it("preserves the exact placement chosen while a relationship refresh is pending
     );
   vi.stubGlobal("fetch", fetcher);
   const members = [
-    { member_id: "Total", name: "Total", status: "Active" },
-    { member_id: "Reporting", name: "Reporting", status: "Active" },
+    {
+      member_id: "Total",
+      name: "Total",
+      status: "Active",
+    },
+    {
+      member_id: "Reporting",
+      name: "Reporting",
+      status: "Active",
+    },
     { member_id: "Sales", name: "Sales", status: "Active" },
   ];
   const props = {
@@ -1185,13 +1973,21 @@ it("preserves the exact placement chosen while a relationship refresh is pending
     <MetadataRelationships {...props} metadataRevision={46} />,
   );
   await screen.findByText(/2 current relationships/);
-  fireEvent.click(screen.getByRole("button", { name: "Total" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /^Select placement of .* — Total sales placement$/,
+    }),
+  );
   expect(
     screen.getByLabelText("Selected metadata properties"),
   ).toHaveTextContent("Sales under Total");
   view.rerender(<MetadataRelationships {...props} metadataRevision={47} />);
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
-  fireEvent.click(screen.getByRole("button", { name: "Reporting" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /^Select placement of .* — Reporting sales placement$/,
+    }),
+  );
   expect(
     screen.getByLabelText("Selected metadata properties"),
   ).toHaveTextContent("Sales under Reporting");
@@ -1245,8 +2041,16 @@ it("falls back when the exact selected placement disappears from a refreshed sna
     );
   vi.stubGlobal("fetch", fetcher);
   const members = [
-    { member_id: "Total", name: "Total", status: "Active" },
-    { member_id: "Reporting", name: "Reporting", status: "Active" },
+    {
+      member_id: "Total",
+      name: "Total",
+      status: "Active",
+    },
+    {
+      member_id: "Reporting",
+      name: "Reporting",
+      status: "Active",
+    },
     { member_id: "Sales", name: "Sales", status: "Active" },
   ];
   const props = {
@@ -1260,7 +2064,11 @@ it("falls back when the exact selected placement disappears from a refreshed sna
     <MetadataRelationships {...props} metadataRevision={46} />,
   );
   await screen.findByText(/2 current relationships/);
-  fireEvent.click(screen.getByRole("button", { name: "Reporting" }));
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /^Select placement of .* — Reporting sales placement$/,
+    }),
+  );
   await waitFor(() =>
     expect(
       screen.getByLabelText("Selected metadata properties"),
@@ -1298,8 +2106,16 @@ it.each([false, true])(
       },
     ];
     const members = [
-      { member_id: "Total", name: "Total", status: "Active" },
-      { member_id: "Reporting", name: "Reporting", status: "Active" },
+      {
+        member_id: "Total",
+        name: "Total",
+        status: "Active",
+      },
+      {
+        member_id: "Reporting",
+        name: "Reporting",
+        status: "Active",
+      },
       { member_id: "Sales", name: "Sales", status: "Active" },
     ];
     const fetcher = vi.fn(
@@ -1337,7 +2153,7 @@ it.each([false, true])(
     const observer = new MutationObserver(() => {
       if (clicked || !screen.queryByText(/2 current relationships/)) return;
       const placement = screen.queryByRole("button", {
-        name: "Reporting",
+        name: /^Select placement of .* — Reporting sales placement$/,
       });
       if (!placement) return;
       clicked = true;
@@ -1364,15 +2180,15 @@ it.each([false, true])(
     expect(fetcher).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
     expect(
-      screen.getByRole("button", {
+      screen.getByRole("treeitem", {
         name: "Select Sales in hierarchy under Reporting",
       }),
-    ).toHaveClass("selected");
+    ).toHaveAttribute("aria-selected", "true");
     expect(
-      screen.getByRole("button", {
+      screen.getByRole("treeitem", {
         name: "Select Sales in hierarchy under Total",
       }),
-    ).not.toHaveClass("selected");
+    ).not.toHaveAttribute("aria-selected", "true");
   },
 );
 
@@ -1387,8 +2203,16 @@ it.each([
   "refuses an explicit %s placement without silently selecting a different edge",
   async (fault) => {
     const members = [
-      { member_id: "Total", name: "Total", status: "Active" },
-      { member_id: "Reporting", name: "Reporting", status: "Active" },
+      {
+        member_id: "Total",
+        name: "Total",
+        status: "Active",
+      },
+      {
+        member_id: "Reporting",
+        name: "Reporting",
+        status: "Active",
+      },
       { member_id: "Sales", name: "Sales", status: "Active" },
     ];
     const row = {
@@ -1478,10 +2302,10 @@ it.each([
     expect(screen.queryByLabelText("Relationship display name")).toBeNull();
     expect(
       screen.getByLabelText("Selected metadata properties"),
-    ).toHaveTextContent("This member has no selected parent-child placement.");
+    ).toHaveTextContent("The selected placement is unavailable.");
     expect(
       document.querySelectorAll(
-        '.hierarchy-tree-node.selected[aria-label*=" under "]',
+        '[role="treeitem"][aria-selected="true"][aria-label*=" under "]',
       ),
     ).toHaveLength(0);
     const select = screen.queryByLabelText("Relationship", { exact: true });
@@ -1491,8 +2315,16 @@ it.each([
 
 it("retains a routed placement on current refresh and refuses a late prior-scope response", async () => {
   const members = [
-    { member_id: "Total", name: "Total", status: "Active" },
-    { member_id: "Reporting", name: "Reporting", status: "Active" },
+    {
+      member_id: "Total",
+      name: "Total",
+      status: "Active",
+    },
+    {
+      member_id: "Reporting",
+      name: "Reporting",
+      status: "Active",
+    },
     { member_id: "Sales", name: "Sales", status: "Active" },
   ];
   const rows = [

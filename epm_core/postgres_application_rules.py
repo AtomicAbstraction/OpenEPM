@@ -18,6 +18,7 @@ from typing import Mapping
 from psycopg.rows import dict_row
 
 from .persistence_contract import ApplicationScope
+from .rule_input_diagnostics import attribute_input
 from .postgres_access import PostgresAccessChecker
 from .postgres_connection import connect_postgres
 from .postgres_expression_rules import PostgresExpressionRules, READ_AUTHORIZATION_STALE
@@ -36,6 +37,7 @@ READ = "application.rule.read"
 LIST = "application.rule.list"
 RUN = "application.rule.run"
 RUN_READ = "application.rule.run.read"
+RUN_LIST = "application.rule.run.list"
 RUN_CANCEL = "application.rule.run.cancel"
 RUN_RECONCILE = "application.rule.run.reconcile"
 STORED_FUNCTION = "application.rule.plan"
@@ -142,9 +144,14 @@ def _bind_validated(value: dict, bindings: object | None, *,
             item["sample"] if samples else supplied[item["name"]]) is not (
                 list if samples else dict) for item in parameters):
         raise ValueError("APPLICATION_RULE_PARAMETER_BINDING_INVALID")
-    values={item["name"]:_typed_parameter(
-        item["sample"] if samples else supplied[item["name"]],item)
-        for item in parameters}
+    values={}
+    for item in parameters:
+        try:
+            values[item["name"]]=_typed_parameter(
+                item["sample"] if samples else supplied[item["name"]],item)
+        except ValueError as error:
+            if samples:raise
+            raise attribute_input(error,item["name"],supplied) from None
     definitions={item["name"]:item for item in parameters}
     replacements=dict(values)
     if not samples:
@@ -450,19 +457,22 @@ class PostgresApplicationRules(PostgresExpressionRules):
         resolved={};pins=[]
         for specification in parameters:
             if specification["type"]!="MemberList":continue
-            source=_typed_parameter(requested.get(specification["name"]),
-                                    specification)
-            if type(source) is not dict:
-                raise ValueError("APPLICATION_RULE_PARAMETER_BINDING_INVALID")
-            result=member_lists.read(scope,{"languageVersion":2,
-                "function":MEMBER_LIST_EVALUATE,"arguments":{
-                    "listId":source["listId"],
-                    "parameters":source["parameters"],
-                    "expectedMetadataRevision":metadata_revision}})
-            if result.get("status")!="Published":
-                raise ValueError("APPLICATION_RULE_MEMBER_LIST_NOT_PUBLISHED")
-            if result.get("dimensionId")!=specification["dimensionId"]:
-                raise ValueError("APPLICATION_RULE_MEMBER_LIST_DIMENSION_MISMATCH")
+            try:
+                source=_typed_parameter(requested.get(specification["name"]),
+                                        specification)
+                if type(source) is not dict:
+                    raise ValueError("APPLICATION_RULE_PARAMETER_BINDING_INVALID")
+                result=member_lists.read(scope,{"languageVersion":2,
+                    "function":MEMBER_LIST_EVALUATE,"arguments":{
+                        "listId":source["listId"],
+                        "parameters":source["parameters"],
+                        "expectedMetadataRevision":metadata_revision}})
+                if result.get("status")!="Published":
+                    raise ValueError("APPLICATION_RULE_MEMBER_LIST_NOT_PUBLISHED")
+                if result.get("dimensionId")!=specification["dimensionId"]:
+                    raise ValueError("APPLICATION_RULE_MEMBER_LIST_DIMENSION_MISMATCH")
+            except ValueError as error:
+                raise attribute_input(error,specification["name"],requested) from None
             members=result.get("memberIds")
             resolved[specification["name"]]=members
             pins.append({"parameter":specification["name"],
@@ -605,7 +615,7 @@ def read_program_contract(function: str) -> dict:
 
 def catalog() -> dict:
     from .postgres_application_rule_workflow import (
-        lineage_program_contract, workflow_effect_program_contract)
+        lineage_program_contract, run_list_program_contract, workflow_effect_program_contract)
     from .postgres_numeric_catalog import SOURCE_OWNED_REPLACEMENT
     from .python_execution_contract import WORKFLOW_COUNT_GUIDANCE
     common = {"workClass": "short", "previewRequired": False}
@@ -660,6 +670,13 @@ def catalog() -> dict:
                   "expectedProgramDigest": "exact inspected compiled digest"},
               "result": "durable rule workflow with binding digest and checkpoint receipts. " + WORKFLOW_COUNT_GUIDANCE,
               **workflow_effect_program_contract(RUN)},
+        RUN_LIST: {**common, "mode": "read", "permission": "read",
+                   "idempotencyRequired": False, "arguments": {},
+                   "optionalArguments": {"beforeSequence": "immutable admission cursor; 0 starts newest",
+                       "limit": "1-100", "query": "case-insensitive rule ID fragment",
+                       "status": "exact native workflow status"},
+                   "result": "bounded original-caller calculation runs under current effective scope",
+                   **run_list_program_contract()},
         RUN_READ: {**common, "mode": "read", "permission": "read",
                    "idempotencyRequired": False,
                    "arguments": {},

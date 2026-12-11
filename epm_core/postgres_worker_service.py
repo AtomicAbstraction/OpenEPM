@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -70,6 +71,34 @@ def _settle_workflow_failure(dispatch, claim, code, stale_code):
     if status not in ('failed', 'partially_published', 'cancel_requested', 'needs_inspection'):
         raise ValueError(stale_code)
     return {'workflowId': claim['workflow_id'], 'status': status, 'errorCode': code}
+
+
+_WORK_ID = re.compile(r"[0-9a-f]{32}")
+_DIAGNOSTIC_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,127}")
+_WORK_ID_FIELDS = {
+    'business': ('jobId',), 'aggregate': ('queryId',),
+    'python_build': ('buildId',), 'python_workflow': ('workflowId',),
+    'application_rule': ('workflowId',),
+    'python_schedule': ('occurrenceId',), 'application_schedule': ('occurrenceId',),
+    'import_execution': ('requestId',), 'export_producer': ('requestId',),
+    'populated_layout': ('activationId', 'requestId'),
+    'expression_rule_sequence': ('sequenceId',), 'full_aggregate_sequence': ('sequenceId',),
+}
+
+
+def _work_diagnostic_id(family, result):
+    # Local logs may correlate durable technical work. User-authored schedule
+    # IDs, application/member names and arbitrary result text never qualify.
+    for key in _WORK_ID_FIELDS.get(family, ()):
+        value = result.get(key)
+        if isinstance(value, str) and _WORK_ID.fullmatch(value):
+            return value
+    return None
+
+
+def _work_diagnostic_code(result):
+    value = result.get('errorCode')
+    return value if isinstance(value, str) and _DIAGNOSTIC_CODE.fullmatch(value) else ''
 
 
 class PostgresWorkerService:
@@ -143,7 +172,14 @@ class PostgresWorkerService:
     def assert_roles(self, *, stop=None) -> None:
         assert_worker_startup(self.worker_dsn,self.runtime_dsn,stop=stop)
 
-    def tick(self) -> dict | None:
+    def tick(self, *, observation: dict | None = None) -> dict | None:
+        # Observation follows dispatch ownership; it never changes the native
+        # result or infers a family from shared workflow/request ID fields.
+        def stage(family, operation, **options):
+            if observation is not None: observation['family'] = family
+            return self._defer_lock_contention(operation, **options)
+
+        if observation is not None: observation['family'] = 'recovery'
         now=time.monotonic()
         if now>=self.next_recovery:
             recovered=self._defer_lock_contention(self.worker.recover_expired)
@@ -166,24 +202,30 @@ class PostgresWorkerService:
                 self._defer_lock_contention(self.populated_layout_worker.recover)
             if recovered is not None:
                 self.next_recovery=now+self.recovery_interval
-        sequence_result=self._defer_lock_contention(self.sequence.advance_once,scope=self.scope)
-        full_sequence_result=self._defer_lock_contention(self.full_sequence.advance_once,scope=self.scope)
+        sequence_result=stage('expression_rule_sequence', self.sequence.advance_once, scope=self.scope)
+        full_sequence_result=stage('full_aggregate_sequence', self.full_sequence.advance_once, scope=self.scope)
         family_result=None
-        families=(self._run_business_job_once,self._run_aggregate_once,
-                  self._run_python_build_once,self._run_python_workflow_once,
-                  self._run_application_rule_once,
-                  self._run_application_schedule_once,
-                  self._run_import_execution_once,
-                  self._run_transfer_export_once,
-                  self._run_python_schedule_once,
-                  self._run_populated_layout_once,
-                  self._run_calculation_impact_once)
+        families=(('business',self._run_business_job_once),
+                  ('aggregate',self._run_aggregate_once),
+                  ('python_build',self._run_python_build_once),
+                  ('python_workflow',self._run_python_workflow_once),
+                  ('application_rule',self._run_application_rule_once),
+                  ('application_schedule',self._run_application_schedule_once),
+                  ('import_execution',self._run_import_execution_once),
+                  ('export_producer',self._run_transfer_export_once),
+                  ('python_schedule',self._run_python_schedule_once),
+                  ('populated_layout',self._run_populated_layout_once),
+                  ('calculation_impact',self._run_calculation_impact_once))
         for offset in range(len(families)):
             index=(self.family_cursor+offset)%len(families)
-            family_result=self._defer_lock_contention(families[index])
+            family_result=stage(*families[index])
             if family_result is not None:
                 self.family_cursor=(index+1)%len(families)
                 break
+        if observation is not None:
+            observation['family']=(families[index][0] if family_result else
+                'expression_rule_sequence' if sequence_result else
+                'full_aggregate_sequence' if full_sequence_result else 'none')
         return family_result or sequence_result or full_sequence_result
 
     def _run_calculation_impact_once(self):
@@ -631,34 +673,22 @@ class PostgresWorkerService:
             if self.heartbeat is not None:self.heartbeat()
             try:
                 with observe_worker_tick(logger=LOG) as observation:
-                    result=self.tick()
+                    result=self.tick(observation=observation)
                     if result is not None:
-                        observation['status']=str(result.get('status','completed'))
-                        observation['family']=(
-                            'calculation_impact' if result.get('impactEpoch') is not None else
-                            'populated_layout' if result.get('layoutPhase') else
-                            'aggregate' if result.get('queryId') else
-                            'python_build' if result.get('buildId') else
-                            'python_workflow' if result.get('workflowId') else
-                            'python_schedule' if result.get('occurrenceId') else
-                            'sequence' if result.get('sequenceId') else
-                            'business')
+                        observation['status']=result.get('status','error')
                 if result is not None:
-                    error_code = result.get('errorCode') or ''
+                    # The context normalizes the same status/family for spans,
+                    # metrics, structured events and this local correlation log.
+                    error_code = _work_diagnostic_code(result)
                     if error_code.endswith('RETRY_SCHEDULED'):
                         record_operational_signal('retry',family=observation['family'])
                     if 'STALE_WORKER' in error_code:
                         record_operational_signal('lease_loss',family=observation['family'])
-                    if result.get('checkpoint') is True:
-                        LOG.debug('Checkpointed work %s: %s',result.get('jobId'),
-                                  result.get('result',{}).get('phase'))
-                    else:
-                        LOG.info('Processed work %s: %s%s',
-                                 result.get('jobId') or result.get('sequenceId')
-                                 or result.get('activationId') or result.get('requestId'),
-                                 result['status'],
-                                 (f" ({result['errorCode']})"
-                                  if result.get('errorCode') else ''))
+                    work_id = _work_diagnostic_id(observation['family'], result)
+                    LOG.log(logging.DEBUG if result.get('checkpoint') is True else logging.INFO,
+                            'Worker %s outcome%s: %s%s', observation['family'],
+                            ' for '+work_id if work_id else '', observation['status'],
+                            ' ('+error_code+')' if error_code else '')
                     continue
             except psycopg.Error as error:
                 # PostgreSQL diagnostics can echo SQL values. Keep the

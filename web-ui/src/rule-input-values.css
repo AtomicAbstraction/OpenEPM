@@ -1,0 +1,115 @@
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs {
+  container-type: inline-size;
+  margin-block: 12px;
+  padding-block: 10px;
+  border-block: 1px solid var(--line);
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs > header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs h4 {
+  margin: 0;
+  font-size: 13px;
+}
+:is(.monitor-page, .calculation-rules-workspace)
+  .task-run-inputs
+  > header
+  > span,
+:is(.monitor-page, .calculation-rules-workspace) .run-input-members {
+  color: var(--muted);
+  font-size: 12px;
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs > p {
+  margin: 4px 0 0;
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs dl {
+  margin: 0;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-rows > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: 10px;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--line);
+}
+:is(.monitor-page, .calculation-rules-workspace)
+  .run-input-rows
+  > div:nth-child(odd) {
+  background: var(--surface-soft);
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs dt {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-value,
+:is(.monitor-page, .calculation-rules-workspace) .run-input-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-members {
+  margin: 3px 0;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-list-values > div {
+  display: grid;
+  grid-template-columns: minmax(70px, 1fr) minmax(0, 3fr);
+  gap: 8px;
+  margin-top: 4px;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px;
+}
+:is(.monitor-page, .calculation-rules-workspace)
+  .task-run-inputs
+  .run-input-search
+  > input[type="search"] {
+  width: 220px;
+  max-width: 70%;
+  min-width: 0;
+}
+:is(.monitor-page, .calculation-rules-workspace) .task-run-inputs > button {
+  margin-top: 8px;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-preview {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-more summary,
+:is(.monitor-page, .calculation-rules-workspace) .run-input-long summary {
+  cursor: pointer;
+}
+:is(.monitor-page, .calculation-rules-workspace) .run-input-expand {
+  display: block;
+  color: var(--accent);
+  text-decoration: underline;
+}
+:is(.monitor-page, .calculation-rules-workspace)
+  .run-input-long[open]
+  .run-input-preview {
+  display: none;
+}
+@container (max-width: 400px) {
+  :is(.monitor-page, .calculation-rules-workspace)
+    .run-input-rows
+    > .run-input-list {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
+.calculation-rules-workspace .task-run-inputs dd {
+  font-variant-numeric: tabular-nums;
+}

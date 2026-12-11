@@ -1,0 +1,42 @@
+#main-content > .workflow-origin > .workflow-feedback {
+  flex: 1 0 100%;
+  min-width: 0;
+  border-left: 3px solid #b8780b;
+  background: #fff7e4;
+  padding: 7px 12px;
+}
+.workflow-feedback > summary {
+  cursor: pointer;
+  line-height: 1.5;
+}
+.workflow-feedback > summary strong {
+  margin-right: 12px;
+}
+.workflow-feedback-preview {
+  display: inline-block;
+  max-width: min(70ch, 100%);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  color: var(--muted);
+}
+.workflow-feedback[open] .workflow-feedback-preview {
+  display: none;
+}
+.workflow-feedback [role="region"] {
+  max-height: 11rem;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  margin-top: 5px;
+}
+.workflow-feedback [role="region"] p {
+  margin: 0;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.workflow-feedback-status {
+  flex: 1 0 100%;
+  margin: 0;
+}

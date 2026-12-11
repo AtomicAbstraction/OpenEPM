@@ -12,12 +12,63 @@
 }
 .parameter-field {
   display: grid;
+  align-content: start;
+  min-width: 0;
   gap: 6px;
-  margin-bottom: 12px;
+  margin: 0;
+}
+.parameter-fields-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+  align-items: start;
+  gap: 12px 16px;
+}
+.parameter-fields-list > fieldset {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+.parameter-fields-list:empty {
+  display: none;
+}
+.parameter-fields .parameter-text {
+  min-height: 36px;
+  max-height: 12rem;
+  field-sizing: content;
+  line-height: 1.5;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.parameter-field-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-height: 28px;
+}
+.parameter-field-heading label {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.parameter-field-heading small {
+  font-weight: 400;
+  color: var(--muted);
+}
+.parameter-remove {
+  margin-left: auto;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.8125rem;
+  text-decoration: underline;
 }
 .parameter-field small,
 .parameter-fields > p {
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .parameter-fields :is(input, select, textarea) {
   min-width: 0;
@@ -26,6 +77,112 @@
 .parameter-fields summary {
   cursor: pointer;
 }
+.member-parameter-control {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.member-parameter-control > input {
+  flex: 1 1 120px;
+  min-width: 0;
+  width: auto;
+}
+.member-parameter-control > button {
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-height: 34px;
+}
+.parameter-field > .member-parameter-name {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  line-height: 1.45;
+}
 .parameter-fields details[open] summary {
   margin-bottom: 8px;
+}
+
+/* An unstructured object is one input, not a box containing another box. */
+.parameter-fields.parameter-fields--object {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+.parameter-fields--object legend {
+  padding: 0;
+  margin-bottom: 6px;
+}
+.parameter-fields--object legend small {
+  color: var(--muted);
+  font-weight: 400;
+}
+.parameter-fields--object textarea {
+  display: block;
+  min-height: 36px;
+  resize: vertical;
+}
+
+/* A declared empty parameter set needs a short statement, not an input box. */
+.parameter-fields.parameter-fields--empty {
+  display: block;
+  padding: 0;
+  margin: 6px 0 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  min-width: 0;
+  font-size: 13px;
+}
+.parameter-fields.parameter-fields--empty legend {
+  float: left;
+  padding: 0;
+  margin-right: 6px;
+  font-size: 13px;
+}
+.parameter-fields.parameter-fields--empty legend::after {
+  content: ":";
+}
+.parameter-fields.parameter-fields--empty > p {
+  margin: 0;
+  display: inline;
+  font-size: 13px;
+}
+
+.member-list-parameter {
+  min-width: 0;
+}
+.member-list-parameter-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.member-list-parameter-choice > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.member-list-parameter > details {
+  margin-top: 10px;
+}
+
+.parameter-input-summary {
+  border-inline-start: 3px solid var(--danger, #b42318);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--danger-soft, #fff5f4);
+}
+.parameter-input-summary p {
+  margin: 0 0 8px;
+}
+.parameter-input-message {
+  color: var(--danger, #b42318);
+  margin: 6px 0;
+}
+.parameter-field-invalid {
+  border-color: var(--danger, #b42318);
+}
+.parameter-field.parameter-field-invalid {
+  border-inline-start: 3px solid var(--danger, #b42318);
+  padding-inline-start: 10px;
 }

@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import hashlib
 import importlib
+import inspect
 import json
 from html import escape
 from pathlib import Path
@@ -89,9 +90,11 @@ async def discover(inventory):
         if sorted(str(resource.uri) for resource in resources) != endpoint["registeredResourceUris"]:
             raise ValueError(f"MCP resource identities changed for {endpoint['id']}")
         for tool in tools:
-            variants[endpoint["id"], tool.name] = (tool.description, tool.input_schema)
+            # SDK versions differ in whether they dedent Python docstrings.
+            # Compare their meaning with Python's canonical docstring cleanup.
+            variants[endpoint["id"], tool.name] = (inspect.cleandoc(tool.description or ""), tool.input_schema)
     recorded = {
-        (variant["endpoint"], tool["name"]): (variant["description"], variant["inputSchema"])
+        (variant["endpoint"], tool["name"]): (inspect.cleandoc(variant["description"]), variant["inputSchema"])
         for tool in inventory["tools"] for variant in tool["variants"]
     }
     if variants != recorded:
@@ -376,7 +379,7 @@ def catalog_page(scopes, operations, dispatch, security):
         provenance([Path(__file__).resolve(), ROOT / 'epm_core/mcp_function_routing.py', CONTENT, INVENTORY, *origins]),
         '<p>Application-language functions are selected by <code>program.function</code> '
         'inside a callable MCP tool. The tables below show contracts extracted from '
-        'the current local code.</p>',
+        'the source snapshot used to generate this documentation.</p>',
         '<p>Use authenticated discovery for the actual deployment, role and scope. '
         'Application discovery is filtered by current grants and capabilities. '
         'Security functions additionally require the configured security service. '

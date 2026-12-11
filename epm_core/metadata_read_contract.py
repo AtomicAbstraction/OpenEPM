@@ -4,6 +4,8 @@ These describe shape, not metadata resolution, currentness or authorization.
 PostgresMetadataStore remains authoritative for trimmed references, active IDs,
 ambiguity, current grants and transaction revision fences.
 """
+from copy import deepcopy
+
 from .postgres_numeric_catalog import obj, program_schema
 
 
@@ -55,6 +57,9 @@ def metadata_read_program_contract(function: str) -> dict | None:
             'expectedMetadataRevision': {'anyOf': [revision, {'type': 'null'}]}}
         if not is_dimension:
             fields = {'dimension': reference, **fields}
+            fields['memberIds'] = {'type': 'array', 'minItems': 1, 'maxItems': 500,
+                                   'uniqueItems': True, 'items': identifier}
+            fields['view'] = {'enum': ['full', 'basic'], 'default': 'full'}
         arguments = obj(fields, [] if is_dimension else ['dimension'])
         arguments['allOf'] = [{'if': {'required': [anchor], 'properties': {anchor: {'type': 'string'}}},
             'then': {'required': ['expectedMetadataRevision'],
@@ -69,11 +74,25 @@ def metadata_read_program_contract(function: str) -> dict | None:
             next_anchor: {'anyOf': [identifier, {'type': 'null'}]}}
         if not is_dimension:
             result_fields = {'dimensionId': identifier, **result_fields}
-        result = obj({**result_fields, 'nextPageToken': {'anyOf': [page_token, {'type': 'null'}]}},
+        result = obj({**result_fields,
+                     'readContext': {'type': 'string', 'pattern': r'^[0-9a-f]{64}$'},
+                     'nextPageToken': {'anyOf': [page_token, {'type': 'null'}]}},
                      list(result_fields))
+        if not is_dimension:
+            basic = deepcopy(result)
+            basic['properties']['view'] = {'const': 'basic'}
+            basic['required'].append('view')
+            basic['properties']['rows']['items'] = obj({key: value
+                for key, value in member_page['properties'].items() if key != 'custom_values'})
+            result = {'oneOf': [result, basic]}
         first = {'limit': 100} if is_dimension else {'dimension': 'custom-axis', 'limit': 100}
         examples.append({'name': 'Read the first bounded metadata page',
             'program': {'languageVersion': 2, 'function': function, 'arguments': first}})
+        if not is_dimension:
+            examples.append({'name': 'Read member names and base fields without custom values',
+                'program': {'languageVersion': 2, 'function': function,
+                            'arguments': {**first, 'view': 'basic'}},
+                'binding': 'Use the current authorized dimension ID. Keep view basic on each continuation; use the default full view when reading custom values.'})
         examples.append({'name': 'Continue at the exact prior metadata revision',
             'program': {'languageVersion': 2, 'function': function, 'arguments': {
                 **first, anchor: 'custom-axis' if is_dimension else 'member-a', 'expectedMetadataRevision': 1}},
@@ -88,10 +107,14 @@ def metadata_read_program_contract(function: str) -> dict | None:
             'owner': 'PostgresMetadataStore',
             'semanticRules': [
                 'Structural schema does not prove an ID exists, a name is unique, a revision is current or a grant is valid. Native read validation remains authoritative.',
+                'When present, readContext binds the current application, actor, schema epoch, metadata revision and effective read authority. Equal readContext and catalogue metadataReadContext identify matching reads; neither value grants permission or replaces a current read.',
                 'List reads include authorized Active and Inactive rows; resolve selects authorized Active rows. Stable IDs take precedence over case-insensitive names within the visible set.',
                 'Reference whitespace is trimmed by the resolver. The native trimmed 1–200 character bound remains enforced; the schema does not impose an incompatible raw-string maximum.',
                 'The active dimensional policy filters pages before the row limit or refuses the complete selection under reject_all. MemberReference attribute values pointing to restricted metadata are omitted.',
+                'For metadata.member.list, optional memberIds restricts the population to exact stable IDs before authorization and paging. It does not resolve names or trim IDs. Unknown IDs are absent; restricted rows remain absent or reject the filtered population under reject_all. Keep the same memberIds set on continuation; reordering that set is equivalent. Omission preserves complete-directory behavior.',
+                'For metadata.member.list, view full is the unchanged default. View basic returns the same complete authorized base member fields, omits custom_values entirely, and identifies view basic in the result. Omitted values are not empty values. Basic still applies the same population visibility and final currentness checks. Keep the initial view on continuation; protected page tokens bind it.',
                 'A continuation under an active dimensional policy requires the prior opaque nextPageToken. Retain the original limit and scope for that continuation.',
+                'The limit is a maximum row count. A page may contain fewer complete rows to fit the response-byte budget; continue from its returned anchor even when the row count is below limit. Records and their authorized attributes are not truncated. An individual record that cannot fit is refused with METADATA_DIRECTORY_ROW_RESPONSE_LIMIT.',
                 'A non-null page anchor requires the exact previous metadataRevision. The core rechecks current application access before returning a result or a reference-resolution error.'],
             'recovery': 'On a stale revision, missing or stale continuation token, or METADATA_DIRECTORY_READ_AUTHORIZATION_STALE, start from the first page under current access. On unknown/ambiguous reference, select an explicit stable ID from authorized discovery.'}}
 
@@ -99,7 +122,6 @@ def metadata_read_program_contract(function: str) -> dict | None:
 def read_contract(function, arguments, result, *, owner, examples, semantic_rules=(),
                   definitions=None, result_scope='envelope'):
     """Project an owner's exact read wire shape; never execute or authorize it."""
-    from copy import deepcopy
     program = program_schema(function, deepcopy(arguments))
     if definitions:
         program['$defs'] = deepcopy(definitions)
@@ -186,6 +208,7 @@ def additional_metadata_read_program_contract(function):
                 'nextCursor': {'type': 'null'}, 'nextAfterRelationshipId': {'type': 'null'}}}}]
         semantic_rules.extend([
             'Relationship rows describe current edge records. Read the hierarchy state for build currentness. Continue with the returned signed cursor alone.',
+            'The requested limit is a maximum row count. A response-byte bound may end a page earlier; follow nextCursor until null. Each returned relationship retains its complete authorized fields. An individual record that cannot fit is refused with METADATA_DIRECTORY_ROW_RESPONSE_LIMIT.',
             'Current dimensional READ applies to the relationship and both endpoints before paging. Protected cursors expire and are bound to the effective scope.',
             'A relationship page for a dimension without a default hierarchy has a null hierarchyId, no rows, and no continuation.',
         ])

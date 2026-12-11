@@ -105,8 +105,8 @@ async function installApi(page, audit) {
     if (url.pathname === "/api/session-identity") {
       await route.fulfill(
         json({
-          subject: "rules-fixture-tester",
-          identityBinding: "f".repeat(64),
+          subject: "rules-tester",
+          identityBinding: "a".repeat(64),
           displayIdentity: "Rules tester",
           applicationMcpEndpoint: null,
         }),
@@ -194,11 +194,17 @@ async function openRule(page) {
   await page.getByText("This program does not require parameters.").waitFor();
   const detail = page.getByLabel("Python program detail", { exact: true });
   await detail.waitFor();
-  await page.waitForFunction(
-    () =>
-      document.activeElement?.getAttribute("aria-label") ===
-      "Python program detail",
-  );
+  await page
+    .waitForFunction(
+      () =>
+        document.activeElement?.getAttribute("aria-label") ===
+        "Python program detail",
+    )
+    .catch(async (error) => {
+      throw new Error(
+        `${error.message}; focus=${await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 500))}`,
+      );
+    });
 }
 
 async function renderedEditorSource(textbox) {
@@ -213,23 +219,29 @@ async function renderedEditorSource(textbox) {
 }
 
 async function waitForRenderedEditorSource(page, textbox, expected) {
-  await page.waitForFunction(
-    ({ label, sourceText }) => {
-      const element = Array.from(document.querySelectorAll("textarea")).find(
-        (candidate) => candidate.getAttribute("aria-label") === label,
+  await page
+    .waitForFunction(
+      ({ label, sourceText }) => {
+        const element = Array.from(document.querySelectorAll("textarea")).find(
+          (candidate) => candidate.getAttribute("aria-label") === label,
+        );
+        if (!element) return false;
+        const editor = element.closest(".monaco-editor");
+        const actual = editor
+          ? Array.from(editor.querySelectorAll(".view-line"))
+              .map((line) => line.textContent || "")
+              .join("\n")
+              .replaceAll("\u00a0", " ")
+          : element.value;
+        return actual === sourceText;
+      },
+      { label: await textbox.getAttribute("aria-label"), sourceText: expected },
+    )
+    .catch(async (error) => {
+      throw new Error(
+        `${error.message}; rendered=${JSON.stringify(await renderedEditorSource(textbox))}; expected=${JSON.stringify(expected)}`,
       );
-      if (!element) return false;
-      const editor = element.closest(".monaco-editor");
-      const actual = editor
-        ? Array.from(editor.querySelectorAll(".view-line"))
-            .map((line) => line.textContent || "")
-            .join("\n")
-            .replaceAll("\u00a0", " ")
-        : element.value;
-      return actual === sourceText;
-    },
-    { label: await textbox.getAttribute("aria-label"), sourceText: expected },
-  );
+    });
 }
 
 async function qualifyNormal(browser) {
@@ -284,6 +296,33 @@ async function qualifyNormal(browser) {
   await editor.waitFor();
   await waitForRenderedEditorSource(page, editor, source);
   assert.equal(await renderedEditorSource(editor), source);
+  assert.equal(
+    await editor.evaluate((element) =>
+      Boolean(element.closest(".monaco-editor")),
+    ),
+    true,
+  );
+  await editor.press(
+    await page.evaluate(() =>
+      /Mac/.test(navigator.platform) ? "Meta+ArrowDown" : "Control+End",
+    ),
+  );
+  await page.keyboard.insertText(" # Keyboard editing qualification");
+  await waitForRenderedEditorSource(
+    page,
+    editor,
+    source + " # Keyboard editing qualification",
+  );
+  assert.equal(
+    await renderedEditorSource(editor),
+    source + " # Keyboard editing qualification",
+  );
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Save and validate", exact: true })
+      .isEnabled(),
+    true,
+  );
   assert.deepEqual(audit.unhandledApi, []);
   assert.deepEqual(audit.externalRequests, []);
   assert.deepEqual(errors, []);
@@ -293,6 +332,8 @@ async function qualifyNormal(browser) {
     apiRequests: audit.apiRequests.length,
     sourceVisible: true,
     editPopulated: true,
+    realMonacoKeyboardEdit: true,
+    editedSourceNotSubmitted: true,
   };
 }
 

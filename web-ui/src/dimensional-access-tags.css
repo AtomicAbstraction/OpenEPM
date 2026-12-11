@@ -1,0 +1,212 @@
+.dimensional-access-tags {
+  min-width: 0;
+  container-type: inline-size;
+}
+.dimensional-access-role {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 13px;
+}
+.dimensional-tag-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px 16px;
+}
+.dimensional-tag-tools[hidden] {
+  display: none;
+}
+.dimensional-tag-tools > label {
+  display: grid;
+  gap: 5px;
+  flex: 1 1 200px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+.dimensional-tag-tools :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.dimensional-tag-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin: 10px 0;
+}
+.dimensional-tag-filters button {
+  min-height: 32px;
+  padding: 5px 10px;
+}
+.dimensional-tag-filters button[aria-pressed="true"] {
+  background: #e8effb;
+  border-color: #496ba3;
+  color: #173c79;
+}
+.dimensional-tag-filters > span {
+  margin-left: auto;
+  color: #804100;
+  font-size: 13px;
+}
+.dimensional-tag-scroll {
+  max-height: min(360px, 55vh);
+  overflow: auto;
+  border: 1px solid #ccd7e6;
+  border-radius: 4px;
+}
+.dimensional-tag-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.dimensional-tag-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 8px 10px;
+  background: #edf2f9;
+  border-bottom: 1px solid #bccbe0;
+  text-align: left;
+  color: #344762;
+}
+.dimensional-tag-table thead th:nth-last-child(-n + 2) {
+  width: 90px;
+  text-align: center;
+}
+.dimensional-tag-table .dimensional-tag-dimension {
+  width: 28%;
+  text-align: left;
+  overflow-wrap: anywhere;
+  color: #54647c;
+}
+.dimensional-tag-table .dimensional-tag-mobile-dimension {
+  display: none;
+}
+.dimensional-tag-table tbody :is(th, td) {
+  padding: 7px 10px;
+  border-bottom: 1px solid #dce3ed;
+  vertical-align: middle;
+  background: #fff;
+}
+.dimensional-tag-table tbody tr:last-child :is(th, td) {
+  border-bottom: 0;
+}
+.dimensional-tag-table tbody th {
+  text-align: left;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.dimensional-tag-table tbody th > span {
+  display: block;
+  color: #54647c;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.dimensional-tag-table tbody th strong {
+  display: block;
+  margin-top: 2px;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+.dimensional-tag-table tbody td {
+  text-align: center;
+}
+.dimensional-tag-table tbody td label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  min-height: 28px;
+}
+.dimensional-tag-table input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+.dimensional-tag-table tbody td[data-change] {
+  background: #fff4e6;
+}
+.dimensional-tag-table tbody td small {
+  display: block;
+  font-size: 12px;
+  color: #804100;
+}
+.dimensional-tag-unavailable {
+  color: #54647c;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.dimensional-tag-empty {
+  padding: 10px;
+  margin: 0;
+}
+.dimensional-tag-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+.dimensional-tag-pages > span {
+  margin-right: auto;
+}
+.dimensional-tag-exact {
+  margin: 12px 0 0;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.dimensional-tag-exact > summary {
+  cursor: pointer;
+}
+.dimensional-tag-exact fieldset {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 10px 0;
+  border: 1px solid var(--line);
+}
+.dimensional-tag-exact label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+.dimensional-tag-exact textarea {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  resize: vertical;
+}
+@container (max-width: 500px) {
+  .dimensional-tag-scroll {
+    max-height: none;
+    overflow: visible;
+  }
+  .dimensional-tag-table thead th {
+    position: static;
+  }
+  .dimensional-tag-table .dimensional-tag-dimension {
+    display: none;
+  }
+  .dimensional-tag-table .dimensional-tag-mobile-dimension {
+    display: block;
+  }
+  .dimensional-tag-table thead .dimensional-tag-mobile-dimension {
+    display: inline;
+  }
+  .dimensional-tag-table thead th:nth-last-child(-n + 2) {
+    width: 58px;
+  }
+  .dimensional-tag-table :is(th, td) {
+    padding-inline: 6px;
+  }
+}

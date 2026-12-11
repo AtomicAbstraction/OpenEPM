@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MetadataReceiptRecovery } from "./MetadataReceiptRecovery";
 import {
   namedHierarchyFunction,
@@ -13,6 +13,9 @@ import type {
 } from "./metadata-hierarchies";
 import { usePreservedDraft } from "./unsaved-work";
 import { useStableMutationIntentKey } from "./mutation-intent";
+import { useViewMemory } from "./view-memory";
+import { metadataViewOwner } from "./metadata-view-memory";
+import { useRefreshFocusTarget } from "./refresh-focus";
 
 type Member = { member_id: string; name: string; status: string };
 
@@ -25,6 +28,7 @@ export function MetadataHierarchyEditor({
   hierarchies,
   members,
   memberships,
+  membershipState = "ready",
   current,
   onChanged,
 }: {
@@ -36,16 +40,25 @@ export function MetadataHierarchyEditor({
   hierarchies: MetadataHierarchy[];
   members: Member[];
   memberships: HierarchyMember[];
+  membershipState?: "ready" | "loading" | "unavailable";
   current: boolean;
   onChanged: () => Promise<void>;
 }) {
+  const [view, setView] = useViewMemory<{ open: boolean }>(
+    metadataViewOwner(app, catalog, dimensionId, hierarchy?.hierarchyId),
+    "hierarchy-properties",
+    { open: false },
+  );
   const [newId, setNewId] = useState("");
   const [newName, setNewName] = useState("");
   const [membershipMode, setMembershipMode] = useState<
     "explicit" | "all_active"
   >("explicit");
   const [creationRevision, setCreationRevision] = useState(metadataRevision);
-  const [name, setName] = useState(hierarchy?.name || "");
+  // Retain only an intentional edit. Copying the saved name into state turns
+  // a later authoritative rename into a phantom local draft.
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const name = nameDraft ?? hierarchy?.name ?? "";
   const [changes, setChanges] = useState<Record<string, boolean>>({});
   const [draftRevision, setDraftRevision] = useState(metadataRevision);
   const [search, setSearch] = useState("");
@@ -139,6 +152,11 @@ export function MetadataHierarchyEditor({
     !(
       acceptedCut?.owner === owner && acceptedCut.revision === metadataRevision
     );
+  const nameInput = useRefreshFocusTarget<HTMLInputElement>(
+    metadataViewOwner(app, catalog, dimensionId, hierarchy?.hierarchyId),
+    JSON.stringify(["hierarchy-name", dimensionId, hierarchy?.hierarchyId]),
+    sourceCurrent && !busy && view.open,
+  );
   const creationCurrent =
     sourceCurrent && creationRevision === metadataRevision;
   const revisionCurrent = sourceCurrent && draftRevision === metadataRevision;
@@ -149,10 +167,14 @@ export function MetadataHierarchyEditor({
         value.length <= 200 &&
         !/[\u0000-\u001f\u007f]/.test(value),
     );
-  const nativeMembership = new Set(
-    memberships
-      .filter((row) => row.status === "Active")
-      .map((row) => row.memberId),
+  const nativeMembership = useMemo(
+    () =>
+      new Set(
+        memberships
+          .filter((row) => row.status === "Active")
+          .map((row) => row.memberId),
+      ),
+    [memberships],
   );
   const filtered = members.filter((member) =>
     `${member.name} ${member.member_id}`
@@ -185,13 +207,34 @@ export function MetadataHierarchyEditor({
     `metadata-hierarchy:${dimensionId}:${hierarchy?.hierarchyId || "none"}`,
     "Unsaved named hierarchy changes",
     changed,
-    { name, changes, draftRevision },
+    { nameDraft, changes, draftRevision },
     (draft) => {
-      setName(draft.name);
+      setNameDraft(draft.nameDraft);
       setChanges(draft.changes);
       setDraftRevision(draft.draftRevision);
     },
   );
+
+  useEffect(() => {
+    // A confirmed current read can settle this edit without leaving a frozen
+    // copy that would hide subsequent changes. Membership stays independent.
+    if (current && nameDraft !== null && nameDraft === hierarchy?.name)
+      setNameDraft(null);
+  }, [current, nameDraft, hierarchy?.name]);
+
+  useEffect(() => {
+    // A complete current read can satisfy an unsubmitted edit. It cannot
+    // establish the outcome of an admitted request; recovery keeps its packet.
+    if (!sourceCurrent || busy || membershipState !== "ready") return;
+    setChanges((existing) => {
+      const pending = Object.entries(existing).filter(
+        ([memberId, included]) => included !== nativeMembership.has(memberId),
+      );
+      return pending.length === Object.keys(existing).length
+        ? existing
+        : Object.fromEntries(pending);
+    });
+  }, [sourceCurrent, busy, membershipState, nativeMembership, changes]);
 
   useEffect(() => {
     if (!changed) setDraftRevision(metadataRevision);
@@ -271,14 +314,17 @@ export function MetadataHierarchyEditor({
             disabled={busy}
             onClick={() => setDraftRevision(metadataRevision)}
           >
-            Review hierarchy draft against current metadata
+            Update hierarchy draft
           </button>
         </p>
       )}
       {can("create") && (
         <details>
           <summary>Create hierarchy</summary>
-          <fieldset disabled={busy}>
+          <fieldset
+            className="metadata-hierarchy-create-fields"
+            disabled={busy}
+          >
             {creationChanged && creationRevision !== metadataRevision && (
               <div role="status">
                 <p>Metadata changed since this hierarchy draft began.</p>
@@ -286,7 +332,7 @@ export function MetadataHierarchyEditor({
                   type="button"
                   onClick={() => setCreationRevision(metadataRevision)}
                 >
-                  Review new hierarchy against current metadata
+                  Update new hierarchy draft
                 </button>
               </div>
             )}
@@ -355,20 +401,31 @@ export function MetadataHierarchyEditor({
         </details>
       )}
       {hierarchy && (
-        <details>
+        <details
+          open={view.open}
+          onToggle={(event) => setView({ open: event.currentTarget.open })}
+        >
           <summary>Hierarchy properties and membership</summary>
           <p>
             Stable ID: <code>{hierarchy.hierarchyId}</code> · {hierarchy.status}
             {hierarchy.isDefault ? " · Default" : ""}
           </p>
           {can("rename") && (
-            <fieldset disabled={busy}>
+            <fieldset
+              className="metadata-hierarchy-name-fields"
+              disabled={busy}
+            >
               <label>
                 Hierarchy name
                 <input
+                  ref={nameInput}
                   value={name}
                   maxLength={200}
-                  onChange={(e) => setName(e.target.value)}
+                  onChange={(e) =>
+                    setNameDraft(
+                      e.target.value === hierarchy.name ? null : e.target.value,
+                    )
+                  }
                 />
               </label>
               <button
@@ -411,16 +468,11 @@ export function MetadataHierarchyEditor({
               type="button"
               disabled={busy || !revisionCurrent}
               onClick={() => {
-                if (
-                  hierarchy.status === "Inactive" ||
-                  window.confirm(`Deactivate hierarchy ${hierarchy.name}?`)
-                )
-                  void execute({
-                    action: "status.set",
-                    hierarchyId: hierarchy.hierarchyId,
-                    status:
-                      hierarchy.status === "Active" ? "Inactive" : "Active",
-                  });
+                void execute({
+                  action: "status.set",
+                  hierarchyId: hierarchy.hierarchyId,
+                  status: hierarchy.status === "Active" ? "Inactive" : "Active",
+                });
               }}
             >
               {hierarchy.status === "Active"
@@ -428,7 +480,13 @@ export function MetadataHierarchyEditor({
                 : "Activate hierarchy"}
             </button>
           )}
-          {hierarchy.membershipMode === "explicit" ? (
+          {membershipState !== "ready" ? (
+            <p role="status">
+              {membershipState === "loading"
+                ? "Loading hierarchy membership…"
+                : "Current hierarchy membership is unavailable."}
+            </p>
+          ) : hierarchy.membershipMode === "explicit" ? (
             <>
               <p>
                 Declared members can stand alone as roots. Removing a member

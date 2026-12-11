@@ -352,10 +352,11 @@ def _replay_request(language, scope, normalized, function, resource, key, depend
             PostgresAccessChecker.lock_directory_membership_for_assignment(db)
             PostgresAccessChecker.lock_workspace(db, scope.workspace_id)
             from .postgres_job_origin import ApplicationRuleAdmission
-            rule_sequence = function == FUNCTION and isinstance(execution_authority, ApplicationRuleAdmission)
+            from .postgres_group_rule_source import NUMERIC_RULE_OPERATIONS
+            rule_child = function in NUMERIC_RULE_OPERATIONS and isinstance(execution_authority, ApplicationRuleAdmission)
             access=PostgresAccessChecker.check_in_transaction(db,language.identity,scope,'write',
-                function='application.rule.run' if rule_sequence else function)
-            if rule_sequence:
+                function='application.rule.run' if rule_child else function)
+            if rule_child:
                 PostgresAccessChecker.require_capability_in_transaction(db,scope,function)
             prior = db.execute('''SELECT * FROM epm.job WHERE workspace_id=%s
                 AND application_id=%s AND issuer=%s AND subject_id=%s AND idempotency_key=%s''',
@@ -549,10 +550,11 @@ class PostgresNumericSequencePublisher:
             if state is None:raise ValueError('APPLICATION_UNAVAILABLE')
             job=db.execute('''SELECT * FROM epm.job WHERE workspace_id=%s
               AND application_id=%s AND job_id=%s''',(*keys,claim['job_id'])).fetchone()
-            rule_sequence = bool(job and function == FUNCTION and job['admission_origin_kind']=='application_rule')
-            gate = 'application.rule.run' if rule_sequence else function
+            from .postgres_group_rule_source import NUMERIC_RULE_OPERATIONS
+            rule_child = bool(job and function in NUMERIC_RULE_OPERATIONS and job['admission_origin_kind']=='application_rule')
+            gate = 'application.rule.run' if rule_child else function
             access=PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'write',function=gate)
-            if rule_sequence:
+            if rule_child:
                 PostgresAccessChecker.require_capability_in_transaction(db,scope,function)
                 _require_python_job_authority(db,scope,job,replay_only=True)
             if function=='rules.numeric_sequence.run':
@@ -624,7 +626,7 @@ class PostgresNumericSequencePublisher:
             _require_python_job_authority(db,scope,final_job)
             final_access=PostgresAccessChecker.check_in_transaction(
                 db,self.identity,scope,'write',function=gate)
-            if rule_sequence:
+            if rule_child:
                 PostgresAccessChecker.require_capability_in_transaction(db,scope,function)
             if function=='rules.numeric_sequence.run':
                 PostgresAccessChecker.check_in_transaction(
@@ -695,20 +697,18 @@ def publish_trace(db,scope,job,job_id,normalized,trace,*,identity,
     unique_rows=[{**row,'ordinal':index}
                  for index,row in enumerate(unique.values(),1)]
     ensure_coordinates(db,scope,unique_rows)
-    from .postgres_fact_batch import numeric_inputs
-    before={row['series_key']:row for row in
-            numeric_inputs(db,scope,unique_rows)}
-    from .calculation_impact_contract import (
-        compile_calculation_impact,fact_effect)
+    from .calculation_impact_contract import compile_calculation_impact
+    # The immutable events below are the exact impact set. Refer to them as
+    # the source importer does, rather than duplicate up to 10,000 coordinates
+    # in a descriptor whose contract allows only 500 effects. The matcher
+    # resolves this reference after the same atomic transaction commits.
     impact=compile_calculation_impact({
         'format':'openepm-calculation-impact-v1',
         'sourceKind':'numeric_transform','sourceId':job_id,
         'causalRevision':revision,
-        'effects':[fact_effect(domain='numeric_fact',change=row['op'],
-            object_id=series,members=row['members'],
-            old_present=before[series]['present'],
-            new_present=row['op']!='clear')
-            for series,row in sorted(unique.items())]})
+        'effects':[{'domain':'numeric_fact','change':'replace',
+            'objectType':'numeric-job','objectId':job_id,'scope':[],
+            'reason':'data_changed','oldPresence':'unknown','newPresence':'unknown'}]})
     result = {'changedCount': len(unique), 'statementCount': len(rows),
         'committedRevision': revision,'planningPolicy':policy_evidence,
         'impactDigest':impact.digest}

@@ -5,6 +5,8 @@ mutations provide current authority, revision lock, exact replay and receipt.
 """
 from __future__ import annotations
 
+from openepm._hierarchy_identity import hierarchy_identifier as identifier, hierarchy_identifier_schema as identifier_schema
+
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
@@ -24,13 +26,6 @@ MUTATIONS = {
     PREFIX + "status.set": {"dimensionId", "hierarchyId", "status"},
 }
 READS = frozenset((PREFIX + "list", PREFIX + "read", PREFIX + "members.list"))
-
-
-def identifier(value):
-    if (not isinstance(value, str) or not 1 <= len(value) <= 200
-            or value != value.strip() or any(ord(c) < 32 for c in value)):
-        raise ValueError("HIERARCHY_ID_INVALID")
-    return value
 
 
 def catalog():
@@ -327,33 +322,33 @@ def read_program_contract(function):
     if function not in READS:
         return None
     from .metadata_read_contract import read_contract, read_example, obj, METADATA_PAGE_TOKEN_SCHEMA
-    identifier_schema = {'type': 'string', 'minLength': 1, 'maxLength': 200}
+    identity = identifier_schema()
     revision = {'type': 'integer', 'minimum': 0}
-    fields = {'dimensionId': identifier_schema}
+    fields = {'dimensionId': identity}
     if function != PREFIX + 'list':
-        fields['hierarchyId'] = identifier_schema
+        fields['hierarchyId'] = identity
     required = list(fields)
-    row = obj({'hierarchyId': identifier_schema, 'name': identifier_schema,
+    row = obj({'hierarchyId': identity, 'name': identity,
         'status': {'enum': ['Active', 'Inactive']},
         'membershipMode': {'enum': ['explicit', 'all_active']},
         'isDefault': {'type': 'boolean'}, 'stateToken': {'type': ['string', 'null']},
         'builtMetadataRevision': {'anyOf': [revision, {'type': 'null'}]},
         'current': {'type': 'boolean'}})
-    base = {'dimensionId': identifier_schema, 'metadataRevision': revision}
+    base = {'dimensionId': identity, 'metadataRevision': revision}
     if function == PREFIX + 'read':
         result = obj({**row['properties'], **base})
     else:
         fields.update({'limit': {'type': 'integer', 'minimum': 1, 'maximum': 500},
-            'afterId': {'anyOf': [identifier_schema, {'type': 'null'}]},
+            'afterId': {'anyOf': [identity, {'type': 'null'}]},
             'expectedPageToken': METADATA_PAGE_TOKEN_SCHEMA,
             'expectedMetadataRevision': {'anyOf': [revision, {'type': 'null'}]}})
         if function == PREFIX + 'members.list':
-            row = obj({'memberId': identifier_schema,
+            row = obj({'memberId': identity,
                 'status': {'enum': ['Active', 'Inactive']}})
-            base['hierarchyId'] = identifier_schema
+            base['hierarchyId'] = identity
         result_fields = {**base, 'rows': {'type': 'array', 'maxItems': 500, 'items': row},
             'hasMore': {'type': 'boolean'},
-            'nextAfterId': {'anyOf': [identifier_schema, {'type': 'null'}]}}
+            'nextAfterId': {'anyOf': [identity, {'type': 'null'}]}}
         result = obj({**result_fields, 'nextPageToken': {'anyOf': [METADATA_PAGE_TOKEN_SCHEMA,
                      {'type': 'null'}]}}, list(result_fields))
     arguments = obj(fields, required)
@@ -386,15 +381,14 @@ def write_program_contract(function):
         return None
     from .metadata_read_contract import metadata_mutation_receipt_schema, obj, read_contract, read_example
 
-    identifier_schema = {'type': 'string', 'minLength': 1, 'maxLength': 200,
-        'description': 'Use a nonempty value without leading or trailing whitespace or control characters.'}
+    identity = identifier_schema()
     status = {'enum': ['Active', 'Inactive']}
     revision = {'type': 'integer', 'minimum': 0}
-    properties = {'dimensionId': identifier_schema, 'hierarchyId': identifier_schema,
-        'name': identifier_schema, 'membershipMode': {'enum': ['explicit', 'all_active']},
+    properties = {'dimensionId': identity, 'hierarchyId': identity,
+        'name': identity, 'membershipMode': {'enum': ['explicit', 'all_active']},
         'isDefault': {'type': 'boolean'}, 'status': status,
         'members': {'type': 'array', 'minItems': 1, 'maxItems': 500, 'uniqueItems': True,
-            'items': obj({'memberId': identifier_schema, 'status': status})}}
+            'items': obj({'memberId': identity, 'status': status})}}
     suffix = function.removeprefix(PREFIX)
     caption, values, rule = {
         'create': ('Create a named hierarchy',

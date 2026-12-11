@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   ApplicationDecisions,
@@ -36,6 +42,20 @@ const functions = Object.fromEntries(
 );
 const catalog: ApplicationCatalog = {
   functions,
+  operationContracts: Object.fromEntries(
+    ["create", "replace", "withdraw"].map((action) => [
+      `application.decision.${action}`,
+      {
+        replay: {
+          expiredAdmission: {
+            supported: true,
+            strategy: "lookup_original_accepted_intent_only",
+            transports: { browserPath: "/api/application-decision" },
+          },
+        },
+      },
+    ]),
+  ),
   applicationAccess: {
     role: "Administrator",
     workspaceAdministrator: false,
@@ -134,6 +154,35 @@ it("renders provenance and server attribution with source text inert", async () 
   expect(screen.getByText("javascript:alert('xss')")).toBeVisible();
   expect(screen.queryByRole("link")).toBeNull();
 });
+it("returns to the same filtered decision and keeps reading separate from editing", async () => {
+  display();
+  const origin = await screen.findByRole("button", {
+    name: "Original decision",
+  });
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Search loaded decisions" }),
+    { target: { value: "Original Agent" } },
+  );
+  fireEvent.click(origin);
+  expect(await screen.findByText("Original text")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Edit decision" }));
+  expect(
+    screen.getByRole("heading", { name: "Edit current decision" }),
+  ).toHaveFocus();
+  expect(screen.getByRole("textbox", { name: /^Decision$/ })).toHaveValue(
+    "Original text",
+  );
+  expect(
+    screen.queryByText("Original text", { selector: "p" }),
+  ).not.toBeInTheDocument();
+  expect(origin).not.toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "← All decisions" }));
+  expect(
+    screen.getByRole("searchbox", { name: "Search loaded decisions" }),
+  ).toHaveValue("Original Agent");
+  expect(origin).toHaveFocus();
+  expect(replayAdmittedEffect).not.toHaveBeenCalled();
+});
 it("retains the signed request across remount and retries only after checking its receipt", async () => {
   vi.mocked(replayAdmittedEffect).mockRejectedValueOnce(
     new Error("Connection lost"),
@@ -178,9 +227,9 @@ it("retains the signed request across remount and retries only after checking it
   await waitFor(() => expect(replayAdmittedEffect).toHaveBeenCalledTimes(2));
   expect(vi.mocked(replayAdmittedEffect).mock.calls[1][0]).toEqual(first);
   expect(prepareAdmittedProgramEffect).toHaveBeenCalledTimes(1);
-  expect(await screen.findByRole("status")).toHaveTextContent(
-    "Original decision save recorded.",
-  );
+  expect(
+    await screen.findByText("Original decision save recorded."),
+  ).toBeVisible();
 });
 it("keeps unsaved text on stale state and explicitly compares the current base", async () => {
   vi.mocked(replayAdmittedEffect).mockRejectedValueOnce(
@@ -223,11 +272,23 @@ it("keeps unsaved text on stale state and explicitly compares the current base",
   });
 });
 it("pins next-page reads and withdraws the exact displayed state", async () => {
-  vi.mocked(readProgram).mockResolvedValueOnce({
-    items: [saved],
-    collectionToken: "b".repeat(64),
-    nextAfterDecisionId: "one",
-  });
+  vi.mocked(readProgram)
+    .mockReset()
+    .mockImplementation(async (_scope, name, args) => {
+      if (name === "application.decision.list")
+        return {
+          items: args.afterDecisionId
+            ? [{ ...saved, decisionId: "two", title: "Later decision" }]
+            : [saved],
+          collectionToken: "b".repeat(64),
+          nextAfterDecisionId: args.afterDecisionId ? null : "one",
+        };
+      if (name === "security.identity.current.read")
+        return { issuer: "issuer", subjectId: "current-owner" };
+      if (name === receiptFunction)
+        throw new ApiError(404, "OPERATION_RECEIPT_NOT_FOUND");
+      return saved;
+    });
   display();
   fireEvent.click(
     await screen.findByRole("button", { name: "Next decisions" }),
@@ -241,9 +302,14 @@ it("pins next-page reads and withdraws the exact displayed state", async () => {
         afterDecisionId: "one",
         expectedCollectionToken: "b".repeat(64),
       },
+      expect.any(AbortSignal),
     ),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Original decision" }));
+  await screen.findByRole("button", { name: "Later decision" });
+  fireEvent.click(screen.getByRole("button", { name: "Previous decisions" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Original decision" }),
+  );
   fireEvent.click(
     await screen.findByRole("button", { name: "Withdraw decision" }),
   );
@@ -311,60 +377,121 @@ it("requires the exact committed withdrawal receipt before resolving a lost repl
   fireEvent.click(
     screen.getByRole("button", { name: "Check original decision receipt" }),
   );
-  expect(await screen.findByRole("status")).toHaveTextContent(
-    "Original decision withdrawal recorded.",
-  );
+  expect(
+    await screen.findByText("Original decision withdrawal recorded."),
+  ).toBeVisible();
   expect(replayAdmittedEffect).toHaveBeenCalledTimes(1);
   expect(prepareAdmittedProgramEffect).toHaveBeenCalledTimes(1);
 });
 
-it("requires a fresh receipt check after expiry and preserves the draft when closing", async () => {
-  vi.mocked(replayAdmittedEffect)
-    .mockRejectedValueOnce(new Error("Connection lost"))
-    .mockRejectedValueOnce(new ApiError(400, "OPERATION_ADMISSION_EXPIRED"));
-  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-  try {
-    display();
-    fireEvent.click(screen.getByRole("button", { name: "Add decision" }));
-    fireEvent.change(screen.getByLabelText("Title"), {
-      target: { value: "A delayed decision" },
-    });
-    fireEvent.change(screen.getByLabelText("Decision"), {
-      target: { value: "Retain this proposal" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
-    const check = await screen.findByRole("button", {
-      name: "Check original decision receipt",
-    });
-    fireEvent.click(check);
+it.each([true, false])(
+  "requires native expiry support plus a fresh receipt check before closing: %s",
+  async (supported) => {
+    vi.mocked(replayAdmittedEffect)
+      .mockRejectedValueOnce(new Error("Connection lost"))
+      .mockRejectedValueOnce(new ApiError(400, "OPERATION_ADMISSION_EXPIRED"));
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    try {
+      display(supported ? {} : { operationContracts: undefined });
+      fireEvent.click(screen.getByRole("button", { name: "Add decision" }));
+      fireEvent.change(screen.getByLabelText("Title"), {
+        target: { value: "A delayed decision" },
+      });
+      fireEvent.change(screen.getByLabelText("Decision"), {
+        target: { value: "Retain this proposal" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Save decision" }));
+      const check = await screen.findByRole("button", {
+        name: "Check original decision receipt",
+      });
+      fireEvent.click(check);
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Retry original decision request",
+        }),
+      );
+      await screen.findByText(
+        "The original admission expired. Check its receipt again.",
+      );
+      expect(
+        screen.queryByRole("button", {
+          name: "Close unconfirmed decision request",
+        }),
+      ).toBeNull();
+      fireEvent.click(check);
+      if (!supported) {
+        await screen.findByText(
+          "No receipt is visible yet. The original decision change remains unconfirmed.",
+        );
+        expect(
+          screen.queryByRole("button", {
+            name: "Close unconfirmed decision request",
+          }),
+        ).toBeNull();
+        expect(confirm).not.toHaveBeenCalled();
+        expect(replayAdmittedEffect).toHaveBeenCalledTimes(2);
+        expect(prepareAdmittedProgramEffect).toHaveBeenCalledTimes(1);
+        return;
+      }
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Close unconfirmed decision request",
+        }),
+      );
+      expect(screen.getByLabelText("Decision")).toHaveValue(
+        "Retain this proposal",
+      );
+      expect(
+        screen.queryByRole("heading", { name: "Unconfirmed decision request" }),
+      ).toBeNull();
+      expect(replayAdmittedEffect).toHaveBeenCalledTimes(2);
+      expect(prepareAdmittedProgramEffect).toHaveBeenCalledTimes(1);
+    } finally {
+      confirm.mockRestore();
+    }
+  },
+);
+
+it.each(["success", "failure"])(
+  "does not expose a late decision read %s after the read authority changes",
+  async (outcome) => {
+    let resolve!: (value: unknown) => void;
+    let reject!: (reason: unknown) => void;
+    const original = vi.mocked(readProgram).getMockImplementation()!;
+    vi.mocked(readProgram).mockImplementation((scope, name, args, signal) =>
+      name === "application.decision.read"
+        ? new Promise((accept, refuse) => {
+            resolve = accept;
+            reject = refuse;
+          })
+        : original(scope, name, args, signal),
+    );
+    const view = display();
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Retry original decision request",
-      }),
+      await screen.findByRole("button", { name: "Original decision" }),
     );
-    await screen.findByText(
-      "The original admission expired. Check its receipt again.",
+    await waitFor(() => expect(resolve).toBeDefined());
+    view.rerender(
+      <ApplicationDecisions
+        scope={scope}
+        catalog={{ ...catalog, accessContext: "changed-authority" }}
+        onRequestTransition={(action) => action()}
+      />,
     );
+    await act(async () => {
+      if (outcome === "success")
+        resolve({ ...saved, text: "Previous-authority text" });
+      else reject(new Error("Previous-authority error"));
+    });
     expect(
-      screen.queryByRole("button", {
-        name: "Close unconfirmed decision request",
-      }),
-    ).toBeNull();
-    fireEvent.click(check);
-    fireEvent.click(
-      await screen.findByRole("button", {
-        name: "Close unconfirmed decision request",
-      }),
-    );
-    expect(screen.getByLabelText("Decision")).toHaveValue(
-      "Retain this proposal",
-    );
+      screen.queryByText("Previous-authority text"),
+    ).not.toBeInTheDocument();
     expect(
-      screen.queryByRole("heading", { name: "Unconfirmed decision request" }),
-    ).toBeNull();
-    expect(replayAdmittedEffect).toHaveBeenCalledTimes(2);
-    expect(prepareAdmittedProgramEffect).toHaveBeenCalledTimes(1);
-  } finally {
-    confirm.mockRestore();
-  }
-});
+      screen.queryByText("Previous-authority error"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Edit decision" }),
+    ).not.toBeInTheDocument();
+    expect(replayAdmittedEffect).not.toHaveBeenCalled();
+  },
+);

@@ -80,7 +80,7 @@ def require_automatic_rule_validation(db, scope, identity, source, build_id):
     return row["rule_id"]
 
 
-NUMERIC_RULE_OPERATIONS = frozenset(("facts.numeric.sequence", "facts.numeric.batch"))
+NUMERIC_RULE_OPERATIONS = frozenset(("facts.numeric.sequence", "facts.numeric.batch", "facts.numeric.transform"))
 
 
 def require_numeric_rule_declaration(rule_id, function, arguments, *, impact=False):
@@ -108,13 +108,16 @@ def require_numeric_rule_declaration(rule_id, function, arguments, *, impact=Fal
 
 
 def designer_validation_statuses(db, scope, sources, identity, authority_digest):
-    """Expose only progress of the caller's exact automatic validation, under current authority."""
+    """Expose the caller's exact validation and fixed source diagnostics under current authority."""
     from psycopg.types.json import Jsonb
+    from .postgres_python_definitions import SOURCE_DECLARATION_COLUMNS
 
     if not sources:
         return {}
     rows = db.execute(
-        """SELECT d.program_id,d.source_token,b.build_id,b.status,
+        """SELECT d.program_id,d.source_token,d.source_digest,b.build_id,b.status,
+          b.error_code,b.diagnostics,d.declared_output->>'definitionId' AS declared_definition_id,
+        """ + SOURCE_DECLARATION_COLUMNS + """,
           (b.expected_metadata_revision=s.metadata_revision AND b.expected_policy_revision=s.policy_revision
            AND b.expected_schema_epoch=s.schema_epoch AND (b.status<>'sealed' OR COALESCE(
                a.sealed_at>clock_timestamp()-interval '24 hours',false))) AS current
@@ -149,13 +152,48 @@ def designer_validation_statuses(db, scope, sources, identity, authority_digest)
             "status": r["status"],
             "current": r["current"],
             "ownedByCaller": True,
+            **_current_source_diagnostics(r),
+            **_current_source_declaration(r),
         }
         for r in rows
     }
 
 
-def _normalized_rule_operation(program):
+def _current_source_declaration(row):
+    """Current author's sealed input declarations, never samples or execution authority."""
+    from .postgres_python_definitions import source_declaration
+
+    if not row['current'] or row['status'] != 'sealed':
+        return {}
+    result = source_declaration(row)
+    definition = result.get('definition', {})
+    if (definition.get('kind') != 'ApplicationRule'
+            or definition.get('definitionId') != row['declared_definition_id']):
+        return {}
+    return result
+
+
+def _current_source_diagnostics(row):
+    """Fixed-validator feedback only; never build logs or stale/foreign source output."""
+    from openepm.diagnostics import validate_diagnostic_payload
+
+    if not row['current']:
+        return {}
+    result = {'errorCode': row['error_code']} if row['error_code'] else {}
+    if row['diagnostics'] is not None:
+        payload = validate_diagnostic_payload(row['diagnostics'])
+        if payload['sourceDigest'] != row['source_digest']:
+            raise ValueError('PYTHON_SOURCE_DIAGNOSTIC_BINDING_INVALID')
+        result['diagnostics'] = payload
+    return result
+
+
+def _normalized_rule_operation(program, *, db, scope):
     from .postgres_numeric_sequence import compile_program
+    if program['function'] == 'facts.numeric.transform':
+        from .postgres_numeric_transform import compile_program as compile_transform, resolve_targets
+        _, _, _, rows = resolve_targets(db, scope, compile_transform(program))
+        return {'function': program['function'], 'statements': rows}
     if program['function'] == 'facts.numeric.sequence':
         return compile_program(program)
     if program['function'] == 'facts.numeric.batch':
@@ -169,14 +207,14 @@ def _normalized_rule_operation(program):
 def authorize_rule_points(db, identity, scope, program, *, check_planning=False):
     """Use the underlying numeric compiler and current dimensional decision for each target."""
     from .postgres_numeric_sequence import enforce_sequence_dimensional_security
-    normalized = _normalized_rule_operation(program)
+    normalized = _normalized_rule_operation(program, db=db, scope=scope)
     enforce_sequence_dimensional_security(db, identity, scope, normalized)
     if check_planning:
         from .postgres_numeric_sequence import enforce_sequence_target_policy
         enforce_sequence_target_policy(db, scope, normalized, "Assigned", identity=identity)
 
 
-def _sample_points(row):
+def _sample_points(row, *, db, scope):
     from .postgres_application_rules import bind_definition
     from .python_plan_runner import SealedPlanRunner
     definition = row['program']['arguments']
@@ -184,7 +222,7 @@ def _sample_points(row):
         {'ruleId':row['rule_id'], 'definition':definition}, impact=True)
     bound, _ = bind_definition(definition, None, samples=True)
     for unit in bound['units']:
-        operation = _normalized_rule_operation(SealedPlanRunner._atomic_operation(unit))
+        operation = _normalized_rule_operation(SealedPlanRunner._atomic_operation(unit), db=db, scope=scope)
         for statement in operation['statements']:
             yield tuple(sorted(statement['members'].items()))
 
@@ -240,7 +278,7 @@ def runnable_rules(db, identity, scope, rows):
         if rule_id in denied:
             continue
         try:
-            for point in _sample_points(row):
+            for point in _sample_points(row, db=db, scope=scope):
                 users.setdefault(point,set()).add(rule_id)
                 if len(users)==1000:
                     check_points()

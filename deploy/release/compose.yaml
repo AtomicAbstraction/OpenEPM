@@ -225,7 +225,7 @@ services:
     read_only: true
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
     secrets: [epm_access_dsn, epm_runtime_dsn, epm_security_dsn, epm_preview_secret, oidc_client_secret,
-      epm_python_builder_profiles]
+      epm_python_builder_profiles, python_authoring_catalog]
     environment:
       <<: [*oidc-environment, *telemetry-environment]
       EPM_TELEMETRY_SERVICE_NAME: openepm-router
@@ -239,6 +239,7 @@ services:
       EPM_PG_SECURITY_DSN_FILE: /run/secrets/epm_security_dsn
       EPM_PG_PREVIEW_SECRET_FILE: /run/secrets/epm_preview_secret
       EPM_PYTHON_BUILDER_PROFILES_FILE: /run/secrets/epm_python_builder_profiles
+      EPM_PYTHON_AUTHORING_CATALOG_FILE: /run/secrets/python_authoring_catalog
     networks: [application, database, sandbox]
     depends_on:
       db: {condition: service_healthy}
@@ -251,7 +252,8 @@ services:
     read_only: true
     tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=32m"]
     secrets: [epm_access_dsn, epm_runtime_dsn, epm_lifecycle_dsn,
-      epm_security_dsn, epm_preview_secret, oidc_client_secret]
+      epm_security_dsn, epm_preview_secret, oidc_client_secret,
+      epm_python_builder_profiles, python_authoring_catalog]
     environment:
       <<: [*oidc-environment, *telemetry-environment]
       EPM_TELEMETRY_SERVICE_NAME: openepm-web
@@ -266,6 +268,8 @@ services:
       EPM_PG_LIFECYCLE_DSN_FILE: /run/secrets/epm_lifecycle_dsn
       EPM_PG_SECURITY_DSN_FILE: /run/secrets/epm_security_dsn
       EPM_PG_PREVIEW_SECRET_FILE: /run/secrets/epm_preview_secret
+      EPM_PYTHON_BUILDER_PROFILES_FILE: /run/secrets/epm_python_builder_profiles
+      EPM_PYTHON_AUTHORING_CATALOG_FILE: /run/secrets/python_authoring_catalog
     networks: [application, database]
     depends_on:
       db: {condition: service_healthy}
@@ -282,7 +286,7 @@ services:
     # neither is mounted into a builder sandbox.
     secrets: [epm_worker_dsn, epm_runtime_dsn, epm_preview_secret,
       epm_python_coordinator_dsn, epm_python_build_capability_key,
-      epm_python_builder_profiles, epm_sandbox_control_key]
+      epm_python_builder_profiles, epm_sandbox_control_key, python_authoring_catalog]
     environment:
       <<: *telemetry-environment
       EPM_TELEMETRY_SERVICE_NAME: openepm-worker
@@ -292,6 +296,7 @@ services:
       EPM_PYTHON_COORDINATOR_DSN_FILE: /run/secrets/epm_python_coordinator_dsn
       EPM_PYTHON_BUILD_CAPABILITY_KEY_FILE: /run/secrets/epm_python_build_capability_key
       EPM_PYTHON_BUILDER_PROFILES_FILE: /run/secrets/epm_python_builder_profiles
+      EPM_PYTHON_AUTHORING_CATALOG_FILE: /run/secrets/python_authoring_catalog
       EPM_SANDBOX_CONTROL_KEY_FILE: /run/secrets/epm_sandbox_control_key
       EPM_SANDBOX_CONTROL_SOCKET: /run/openepm-sandbox/sandbox-launcher.sock
       EPM_WORKER_HEARTBEAT_FILE: /tmp/openepm-worker-heartbeat
@@ -406,6 +411,7 @@ secrets:
   epm_python_coordinator_password: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/epm_python_coordinator_password"}
   epm_python_build_capability_key: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/epm_python_build_capability_key"}
   epm_python_builder_profiles: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/epm_python_builder_profiles.json"}
+  python_authoring_catalog: {file: "${EPM_PYTHON_AUTHORING_CATALOG_SOURCE_FILE:-${EPM_RELEASE_ASSETS_DIR:?set the release assets directory}/python-authoring-catalog.empty.json}"}
   epm_sandbox_control_key: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/epm_sandbox_control_key"}
   epm_admin_dsn: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/epm_admin_dsn"}
   control_admin_dsn: {file: "${EPM_SECRETS_DIR:?set the secrets directory}/control_admin_dsn"}

@@ -94,23 +94,34 @@ export function exactWorkflowOutcome<T extends WorkflowOutcome>(
 /** Projection wording for native receipt-confirmed checkpoints, never a count
  * of physical effects inferred from child jobs or client history. */
 export const workflowCountBasis =
-  "The committed count includes only receipt-confirmed checkpoints; remaining units include unstarted, cancelled or unresolved work, including any child whose effect may already have committed. These counts do not claim rollback.";
+  "Completed steps remain applied. A step without a recorded result may still have changed data. Check its outcome before starting another run.";
 
 export function workflowUnitCounts(
   value: Pick<WorkflowOutcome, "committedUnits" | "remainingUnits">,
 ) {
-  return `${value.committedUnits} receipt-confirmed committed units · ${value.remainingUnits} remaining units without a confirmed receipt`;
+  const total = value.committedUnits + value.remainingUnits;
+  return `${value.committedUnits} of ${total} ${total === 1 ? "step" : "steps"} completed`;
 }
 
 export function workflowStatusLabel(status: string) {
+  if (status === "published") return "completed";
+  if (status === "partially_published") return "partly completed";
   return status === "cancel_requested"
     ? "cancellation requested"
     : status.replaceAll("_", " ");
 }
 
-export function workflowCountGuidance(status: string) {
-  if (status === "published") return "Every unit has a confirmed receipt.";
-  return status === "cancel_requested"
-    ? `Cancellation reconciliation is still pending. ${workflowCountBasis}`
-    : workflowCountBasis;
+export function workflowCountGuidance(
+  value: Pick<WorkflowOutcome, "status" | "remainingUnits">,
+) {
+  if (["published", "accepted", "running"].includes(value.status)) return "";
+  const cancellation =
+    value.status === "cancel_requested"
+      ? "Cancellation is still being processed."
+      : "";
+  // All recorded steps with a stopped final outcome have their own explanation
+  // in the step-results component. Do not suggest that nonexistent steps are pending.
+  return [cancellation, value.remainingUnits > 0 ? workflowCountBasis : ""]
+    .filter(Boolean)
+    .join(" ");
 }

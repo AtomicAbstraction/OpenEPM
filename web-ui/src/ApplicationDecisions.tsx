@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useDecisionCatalogue } from "./decision-catalogue";
+import { canReadApplicationDecisions } from "./application-navigation";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import "./decision-workspace.css";
 import {
   ApiError,
   readProgram,
@@ -28,15 +31,6 @@ export type ApplicationDecision = {
   updatedAt: string;
   operationId: string;
   contentDigest: string;
-};
-type Summary = Omit<
-  ApplicationDecision,
-  "text" | "rationale" | "sourceReference"
->;
-type DecisionPage = {
-  items: Summary[];
-  collectionToken: string;
-  nextAfterDecisionId: string | null;
 };
 type Draft = {
   decisionId: string;
@@ -154,13 +148,15 @@ function content(record: ApplicationDecision): Draft {
 function DecisionText({
   decision,
   actorName,
+  showTitle = true,
 }: {
   decision: ApplicationDecision;
   actorName: string;
+  showTitle?: boolean;
 }) {
   return (
     <article>
-      <h3>{decision.title}</h3>
+      {showTitle && <h3>{decision.title}</h3>}
       <p>
         {decision.status} ·{" "}
         {decision.provenance === "UserDecision"
@@ -193,16 +189,26 @@ export function ApplicationDecisions({
   scope,
   catalog,
   onRequestTransition,
+  showHeading = true,
 }: {
   scope: Scope;
   catalog: ApplicationCatalog;
   onRequestTransition: (action: () => void) => void;
+  showHeading?: boolean;
 }) {
   const allowed = (action: string) =>
     Object.hasOwn(catalog.functions, `application.decision.${action}`);
-  const canRead = allowed("list") && allowed("read");
-  const [page, setPage] = useState<DecisionPage | null>(null);
-  const [selected, setSelected] = useState<ApplicationDecision | null>(null);
+  const canRead = canReadApplicationDecisions(catalog.functions);
+  const catalogue = useDecisionCatalogue(scope, catalog);
+  const page = catalogue.page;
+  const readOwner = useRef(catalogue.owner);
+  readOwner.current = catalogue.owner;
+  const [selectedRead, setSelectedRead] = useState<{
+    owner: string;
+    value: ApplicationDecision;
+  } | null>(null);
+  const selected =
+    selectedRead?.owner === catalogue.owner ? selectedRead.value : null;
   const [draft, setDraft] = useState<Draft | null>(null);
   const [comparison, setComparison] = useState<ApplicationDecision | null>(
     null,
@@ -212,6 +218,16 @@ export function ApplicationDecisions({
   const [notice, setNotice] = useState("");
   const [subjects, setSubjects] = useState<SecuritySubject[]>([]);
   const [directoryIssuer, setDirectoryIssuer] = useState("");
+  const [query, setQuery] = useState("");
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [readerId, setReaderId] = useState("");
+  const root = useRef<HTMLElement>(null);
+  const readerHeading = useRef<HTMLHeadingElement>(null);
+  const draftHeading = useRef<HTMLHeadingElement>(null);
+  const comparisonHeading = useRef<HTMLHeadingElement>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const pageStatus = useRef<HTMLParagraphElement>(null);
+  const lastSurface = useRef("");
   const alive = useRef(true);
   const readSequence = useRef(0);
   useEffect(() => {
@@ -258,34 +274,43 @@ export function ApplicationDecisions({
   const editingBlocked = busy || recovery.busy || recovery.pending;
   const { issuer, subjectId: actorId } = catalog.applicationAccess;
   const canAuthor = Boolean(issuer && actorId);
-  async function loadPage(after?: string, pin?: string) {
-    const result = await readProgram<DecisionPage>(
-      scope,
-      "application.decision.list",
-      {
-        limit: 25,
-        ...(after
-          ? { afterDecisionId: after, expectedCollectionToken: pin }
-          : {}),
-      },
-    );
-    if (alive.current) setPage(result);
+  const surface = shownDraft
+    ? `draft:${shownDraft.decisionId}`
+    : detailOpen
+      ? `read:${readerId}`
+      : "list";
+  useLayoutEffect(() => {
+    const previous = lastSurface.current;
+    lastSurface.current = surface;
+    if (!previous || previous === surface) return;
+    if (shownDraft) draftHeading.current?.focus();
+    else if (detailOpen) readerHeading.current?.focus();
+    else {
+      const origin = Array.from(
+        root.current?.querySelectorAll<HTMLButtonElement>(
+          "[data-decision-id]",
+        ) ?? [],
+      ).find((button) => button.dataset.decisionId === readerId);
+      (origin ?? searchInput.current)?.focus();
+    }
+  }, [surface]);
+  useLayoutEffect(() => {
+    if (comparison) comparisonHeading.current?.focus();
+  }, [comparison]);
+  async function loadPage() {
+    await catalogue.refresh();
+  }
+  function changePage(action: () => unknown) {
+    pageStatus.current?.focus();
+    void action();
   }
   useEffect(() => {
-    if (!canRead) return;
-    const controller = new AbortController();
-    readProgram<DecisionPage>(
-      scope,
-      "application.decision.list",
-      { limit: 25 },
-      controller.signal,
-    )
-      .then(setPage)
-      .catch((reason: Error) => {
-        if (!controller.signal.aborted) setError(reason.message);
-      });
-    return () => controller.abort();
-  }, [scope.workspaceId, scope.applicationId, canRead]);
+    readSequence.current += 1;
+    setSelectedRead(null);
+    setDetailOpen(false);
+    setReaderId("");
+    setQuery("");
+  }, [catalogue.owner]);
   useEffect(() => {
     if (
       !Object.hasOwn(catalog.functions, "security.application.subject.list") ||
@@ -356,13 +381,31 @@ export function ApplicationDecisions({
   }
   async function show(decisionId: string) {
     const sequence = ++readSequence.current;
-    const result = await readProgram<ApplicationDecision>(
-      scope,
-      "application.decision.read",
-      { decisionId },
-    );
-    if (alive.current && sequence === readSequence.current) {
-      setSelected(result);
+    setReaderId(decisionId);
+    setDetailOpen(true);
+    setSelectedRead(null);
+    let result: ApplicationDecision;
+    try {
+      result = await readProgram<ApplicationDecision>(
+        scope,
+        "application.decision.read",
+        { decisionId },
+      );
+    } catch (reason) {
+      if (
+        !alive.current ||
+        readOwner.current !== catalogue.owner ||
+        sequence !== readSequence.current
+      )
+        return;
+      throw reason;
+    }
+    if (
+      alive.current &&
+      readOwner.current === catalogue.owner &&
+      sequence === readSequence.current
+    ) {
+      setSelectedRead({ owner: catalogue.owner, value: result });
       setComparison(null);
     }
   }
@@ -409,15 +452,34 @@ export function ApplicationDecisions({
   function change(field: keyof Draft, value: string) {
     setDraft((current) => (current ? { ...current, [field]: value } : null));
   }
+  function returnToCatalogue() {
+    onRequestTransition(() => {
+      setDraft(null);
+      setComparison(null);
+      setDetailOpen(false);
+    });
+  }
+  const queryWords = query
+    .trim()
+    .toLocaleLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  const visibleRows = (page?.items ?? []).filter((row) => {
+    const text =
+      `${row.title} ${row.decisionId} ${row.status} ${row.provenance === "UserDecision" ? "User decision" : "Agent interpretation"}`.toLocaleLowerCase();
+    return queryWords.every((word) => text.includes(word));
+  });
   if (!canRead) return null;
   return (
-    <section className="panel" aria-label="Application decisions">
+    <section
+      ref={root}
+      className={`panel decisions-panel ${shownDraft ? "is-editing" : detailOpen ? "is-reading" : "is-catalogue"}`}
+      aria-label="Application decisions"
+    >
       <div className="section-title">
         <div>
-          <h2>Application decisions</h2>
-          <p>
-            Shared context for application administrators and their MCP clients.
-          </p>
+          {showHeading && <h2>Application decisions</h2>}
+          <p>Decisions, their rationale and source references.</p>
         </div>
         {canAuthor && allowed("create") && (
           <button
@@ -502,210 +564,308 @@ export function ApplicationDecisions({
         </section>
       )}
       {notice && <p role="status">{notice}</p>}
-      {!page ? (
-        <p>Loading decisions…</p>
-      ) : page.items.length === 0 ? (
-        <p>No decisions recorded.</p>
-      ) : (
-        <ul>
-          {page.items.map((row) => (
-            <li key={row.decisionId}>
-              <button
-                disabled={editingBlocked}
-                onClick={() =>
-                  onRequestTransition(() => {
-                    setDraft(null);
-                    void run(() => show(row.decisionId));
-                  })
-                }
-              >
-                {row.title}
-              </button>{" "}
-              {row.status} ·{" "}
-              {row.provenance === "UserDecision"
-                ? "User decision"
-                : "Agent interpretation"}
-            </li>
-          ))}
-        </ul>
-      )}
-      <div className="button-row">
-        <button disabled={busy} onClick={() => void run(() => loadPage())}>
-          Refresh decisions
-        </button>
-        {page?.nextAfterDecisionId && (
+      {(detailOpen || shownDraft) && (
+        <div className="decision-return">
           <button
-            disabled={busy}
-            onClick={() =>
-              void run(() =>
-                loadPage(page.nextAfterDecisionId!, page.collectionToken),
-              )
-            }
+            type="button"
+            disabled={editingBlocked}
+            onClick={returnToCatalogue}
           >
-            Next decisions
+            ← All decisions
           </button>
-        )}
-      </div>
-      {selected && (
-        <div>
-          <DecisionText decision={selected} actorName={actorName(selected)} />
-          <div className="button-row">
-            {canAuthor && allowed("replace") && (
-              <button
-                disabled={editingBlocked}
-                onClick={() =>
-                  onRequestTransition(() => {
-                    setDraft(content(selected));
-                    setComparison(null);
-                  })
-                }
-              >
-                Edit decision
-              </button>
-            )}
-            {canAuthor &&
-              allowed("withdraw") &&
-              selected.status === "Active" && (
-                <button
-                  disabled={editingBlocked || draft !== null}
-                  onClick={() =>
-                    void submitDecision("application.decision.withdraw", {
-                      decisionId: selected.decisionId,
-                      expectedStateToken: selected.stateToken,
-                    })
-                  }
-                >
-                  Withdraw decision
-                </button>
-              )}
-          </div>
         </div>
       )}
-      {shownDraft && (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            save();
-          }}
+      <div className="decision-workspace">
+        <div
+          className="decision-catalog"
+          hidden={Boolean(shownDraft)}
+          aria-busy={catalogue.loading}
         >
-          <h3>
-            {shownDraft.expectedStateToken === undefined
-              ? "New decision"
-              : "Edit current decision"}
-          </h3>
-          <fieldset disabled={editingBlocked || !canAuthor}>
-            <label>
-              Title
-              <input
-                value={shownDraft.title}
-                maxLength={200}
-                required
-                onChange={(event) => change("title", event.target.value)}
-              />
-            </label>
-            <label>
-              Provenance
-              <select
-                value={shownDraft.provenance}
-                onChange={(event) => change("provenance", event.target.value)}
-              >
-                <option value="UserDecision">User decision</option>
-                <option value="AgentInterpretation">
-                  Agent interpretation
-                </option>
-              </select>
-            </label>
-            <label>
-              Decision
-              <textarea
-                value={shownDraft.text}
-                maxLength={8000}
-                required
-                rows={6}
-                onChange={(event) => change("text", event.target.value)}
-              />
-            </label>
-            <label>
-              Rationale (optional)
-              <textarea
-                value={shownDraft.rationale}
-                maxLength={2000}
-                rows={3}
-                onChange={(event) => change("rationale", event.target.value)}
-              />
-            </label>
-            <label>
-              Source reference (optional)
-              <input
-                value={shownDraft.sourceReference}
-                maxLength={1000}
-                onChange={(event) =>
-                  change("sourceReference", event.target.value)
-                }
-              />
-            </label>
-            <p>
-              Saving records context and the current actor. It does not change
-              cube data or activate rules.
+          <label className="decision-search">
+            Search loaded decisions
+            <input
+              ref={searchInput}
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <p
+            className="decision-page-status data-scope-note"
+            ref={pageStatus}
+            tabIndex={-1}
+            role="status"
+          >
+            Page {catalogue.pageNumber}
+            {page &&
+              ` · ${visibleRows.length} of ${page.items.length} decisions on this page${page.nextAfterDecisionId ? " · More pages available" : ""}`}
+          </p>
+          {catalogue.error && (
+            <p role="alert" className="alert">
+              {catalogue.error}
             </p>
-            <div className="button-row">
-              <button className="primary" type="submit">
-                Save decision
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onRequestTransition(() => {
-                    setDraft(null);
-                    setComparison(null);
-                  })
-                }
-              >
-                Discard draft
-              </button>
-              {shownDraft.expectedStateToken !== undefined && (
+          )}
+          {catalogue.loading ? (
+            <p>Loading decisions…</p>
+          ) : page?.items.length === 0 ? (
+            <p>No decisions recorded.</p>
+          ) : visibleRows.length > 0 ? (
+            <ul aria-label="Loaded decisions">
+              {visibleRows.map((row) => (
+                <li key={row.decisionId}>
+                  <button
+                    data-decision-id={row.decisionId}
+                    aria-current={
+                      detailOpen && readerId === row.decisionId
+                        ? "true"
+                        : undefined
+                    }
+                    disabled={editingBlocked}
+                    onClick={() =>
+                      onRequestTransition(() => {
+                        setDraft(null);
+                        void run(() => show(row.decisionId));
+                      })
+                    }
+                  >
+                    {row.title}
+                  </button>
+                  <span>
+                    {row.status} ·{" "}
+                    {row.provenance === "UserDecision"
+                      ? "User decision"
+                      : "Agent interpretation"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {page && page.items.length > 0 && visibleRows.length === 0 && (
+            <p>No matching decisions on this page.</p>
+          )}
+          <nav className="decision-pagination" aria-label="Decision pages">
+            <div>
+              {catalogue.pageNumber > 2 && (
                 <button
                   type="button"
-                  onClick={() =>
-                    void run(async () => {
-                      const value = await readProgram<ApplicationDecision>(
-                        scope,
-                        "application.decision.read",
-                        { decisionId: shownDraft.decisionId },
-                      );
-                      if (alive.current) setComparison(value);
-                    })
-                  }
+                  disabled={busy || catalogue.loading || catalogue.stale}
+                  onClick={() => changePage(catalogue.first)}
                 >
-                  Compare current decision
+                  First page
                 </button>
               )}
-            </div>
-          </fieldset>
-          {comparison && (
-            <div aria-label="Current saved decision">
-              <h3>Current saved decision</h3>
-              <DecisionText
-                decision={comparison}
-                actorName={actorName(comparison)}
-              />
               <button
                 type="button"
-                disabled={editingBlocked}
-                onClick={() => {
-                  setDraft({
-                    ...shownDraft,
-                    expectedStateToken: comparison.stateToken,
-                  });
-                  setError("");
-                }}
+                disabled={busy || !catalogue.canPrevious}
+                onClick={() => changePage(catalogue.previous)}
               >
-                Keep draft against current state
+                Previous decisions
+              </button>
+              <button
+                type="button"
+                disabled={busy || !catalogue.canNext}
+                onClick={() => changePage(catalogue.next)}
+              >
+                Next decisions
               </button>
             </div>
+            <button
+              type="button"
+              disabled={busy || catalogue.loading}
+              onClick={() => changePage(catalogue.refresh)}
+            >
+              {catalogue.pageNumber > 1 || catalogue.stale
+                ? "Reload from first page"
+                : "Reload decisions"}
+            </button>
+          </nav>
+        </div>
+        <div className="decision-detail" hidden={!detailOpen && !shownDraft}>
+          {detailOpen && !shownDraft && (
+            <h3 ref={readerHeading} tabIndex={-1}>
+              {selected?.title ??
+                (busy ? "Loading decision…" : "Decision unavailable")}
+            </h3>
           )}
-        </form>
-      )}
+          {selected && detailOpen && !shownDraft && (
+            <div>
+              <DecisionText
+                decision={selected}
+                actorName={actorName(selected)}
+                showTitle={false}
+              />
+              <div className="button-row">
+                {canAuthor && allowed("replace") && (
+                  <button
+                    disabled={editingBlocked}
+                    onClick={() =>
+                      onRequestTransition(() => {
+                        setDraft(content(selected));
+                        setComparison(null);
+                      })
+                    }
+                  >
+                    Edit decision
+                  </button>
+                )}
+                {canAuthor &&
+                  allowed("withdraw") &&
+                  selected.status === "Active" && (
+                    <button
+                      disabled={editingBlocked || draft !== null}
+                      onClick={() =>
+                        void submitDecision("application.decision.withdraw", {
+                          decisionId: selected.decisionId,
+                          expectedStateToken: selected.stateToken,
+                        })
+                      }
+                    >
+                      Withdraw decision
+                    </button>
+                  )}
+              </div>
+            </div>
+          )}
+          {shownDraft && (
+            <form
+              className={comparison ? "has-comparison" : undefined}
+              onSubmit={(event) => {
+                event.preventDefault();
+                save();
+              }}
+            >
+              <h3 ref={draftHeading} tabIndex={-1}>
+                {shownDraft.expectedStateToken === undefined
+                  ? "New decision"
+                  : "Edit current decision"}
+              </h3>
+              <fieldset disabled={editingBlocked || !canAuthor}>
+                <label>
+                  Title
+                  <input
+                    value={shownDraft.title}
+                    maxLength={200}
+                    required
+                    onChange={(event) => change("title", event.target.value)}
+                  />
+                </label>
+                <label>
+                  Provenance
+                  <select
+                    value={shownDraft.provenance}
+                    onChange={(event) =>
+                      change("provenance", event.target.value)
+                    }
+                  >
+                    <option value="UserDecision">User decision</option>
+                    <option value="AgentInterpretation">
+                      Agent interpretation
+                    </option>
+                  </select>
+                </label>
+                <label>
+                  Decision
+                  <textarea
+                    value={shownDraft.text}
+                    maxLength={8000}
+                    required
+                    rows={6}
+                    onChange={(event) => change("text", event.target.value)}
+                  />
+                </label>
+                <label>
+                  Rationale (optional)
+                  <textarea
+                    value={shownDraft.rationale}
+                    maxLength={2000}
+                    rows={3}
+                    onChange={(event) =>
+                      change("rationale", event.target.value)
+                    }
+                  />
+                </label>
+                <label>
+                  Source reference (optional)
+                  <textarea
+                    rows={2}
+                    value={shownDraft.sourceReference}
+                    maxLength={1000}
+                    onChange={(event) =>
+                      change("sourceReference", event.target.value)
+                    }
+                  />
+                </label>
+                <p>
+                  Saving records context and the current actor. It does not
+                  change cube data or activate rules.
+                </p>
+                <div className="button-row">
+                  <button className="primary" type="submit">
+                    Save decision
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRequestTransition(() => {
+                        setDraft(null);
+                        setComparison(null);
+                      })
+                    }
+                  >
+                    Discard draft
+                  </button>
+                  {shownDraft.expectedStateToken !== undefined && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void run(async () => {
+                          const value = await readProgram<ApplicationDecision>(
+                            scope,
+                            "application.decision.read",
+                            { decisionId: shownDraft.decisionId },
+                          );
+                          if (alive.current) setComparison(value);
+                        })
+                      }
+                    >
+                      Compare current decision
+                    </button>
+                  )}
+                </div>
+              </fieldset>
+              {comparison && (
+                <section
+                  className="decision-comparison"
+                  aria-label="Current saved decision"
+                >
+                  <h3 ref={comparisonHeading} tabIndex={-1}>
+                    Current saved decision
+                  </h3>
+                  <DecisionText
+                    decision={comparison}
+                    actorName={actorName(comparison)}
+                  />
+                  <button
+                    type="button"
+                    disabled={editingBlocked}
+                    onClick={() => {
+                      setDraft({
+                        ...shownDraft,
+                        expectedStateToken: comparison.stateToken,
+                      });
+                      setError("");
+                      setComparison(null);
+                      draftHeading.current?.focus();
+                    }}
+                  >
+                    Keep draft against current state
+                  </button>
+                </section>
+              )}
+            </form>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

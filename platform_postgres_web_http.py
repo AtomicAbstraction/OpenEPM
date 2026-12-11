@@ -31,6 +31,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 from openepm.diagnostics import SourceValidationError
 from epm_core.public_program_diagnostics import ProgramValidationError
 from epm_core.mcp_diagnostics import validate_public_diagnostic_payload
+from epm_core.source_csv_diagnostics import (SourceCsvInputError, CODES as SOURCE_CSV_CODES,
+    message as source_csv_message)
+from epm_core.rule_input_diagnostics import (RuleInputError, CODES as RULE_INPUT_CODES,
+    message as rule_input_message)
 from epm_core.multidimensional_roles import programmable_application_blueprint
 from epm_core.persistence_contract import ApplicationScope
 from epm_core.operation_admission_contract import (
@@ -40,7 +44,9 @@ from epm_core.postgres_access import (SECURITY_READ_AUTHORIZATION_STALE,
                                       AccessDenied, PostgresAccessChecker,
                                       VerifiedIdentity, assert_lifecycle_role)
 from epm_core.postgres_application_capabilities import catalog_access_state
-from epm_core.postgres_attribute_catalog import WRITE_FUNCTIONS as ATTRIBUTE_WRITES
+from epm_core.postgres_attribute_catalog import (
+    DEFINITION_STATUS as ATTRIBUTE_DEFINITION_STATUS, MAX_ATTRIBUTE_BATCH_BYTES,
+    WRITE_FUNCTIONS as ATTRIBUTE_WRITES)
 from epm_core.postgres_capacity_metrics import CAPACITY_READ_AUTHORIZATION_STALE
 from epm_core.postgres_calculated_members import (EVALUATION_AUTHORIZATION_STALE,
     EVALUATION_SNAPSHOT_STALE, PREVIEW_SNAPSHOT_STALE, REVIEW_AUTHORIZATION_STALE)
@@ -55,10 +61,9 @@ from epm_core.postgres_calendar import SET_FUNCTION as CALENDAR_SET
 from epm_core.postgres_adjusted_scan import FUNCTION as ADJUSTED_SCAN
 from epm_core.postgres_cube_layer_report import FUNCTION as LAYER_REPORT_SCAN
 from epm_core.postgres_fact_export import FUNCTION as FACT_EXPORT_PAGE
-from epm_core.postgres_generic_facts import READ_AUTHORIZATION_STALE as GENERIC_FACT_READ_AUTHORIZATION_STALE
 from epm_core.postgres_dimensional_security import CUBE_READ_AUTHORIZATION_STALE
 from epm_core.postgres_jobs import JOB_READ_AUTHORIZATION_STALE, PostgresJobQueue, _canonical_digest
-from epm_core.postgres_language_v2 import POPULATED_LAYOUT_REQUESTS, PostgresLanguageV2
+from epm_core.postgres_language_v2 import METADATA_MUTATION_FUNCTIONS, POPULATED_LAYOUT_REQUESTS, PostgresLanguageV2
 from epm_core.postgres_populated_layout_preview import (
     FUNCTION as POPULATED_LAYOUT_PREVIEW, REVIEW as POPULATED_LAYOUT_REVIEW)
 from epm_core.postgres_metadata import VALUE_EDIT_FUNCTIONS as METADATA_VALUE_EFFECTS
@@ -123,14 +128,17 @@ def _ui_root() -> Path:
 
 
 MAX_BODY = 16_384
+# Native canonical attribute payload plus bounded program/admission framing.
+# This remains below the shared execution child's 32 MiB request envelope.
+MAX_ATTRIBUTE_BODY = MAX_ATTRIBUTE_BATCH_BYTES + MAX_BODY
 MAX_SOURCE_LOAD_BODY = 10_000_000
 # A raw read may carry the core's full signed cursor or escaped Unicode filters.
 MAX_RAW_CUBE_BODY = 192 * 1024
 _HEX40 = re.compile(r'^[0-9a-f]{40}$')
 _IMAGE_DIGEST = re.compile(r'^sha256:[0-9a-f]{64}$')
 _ERROR_CODE = re.compile(r'^[A-Z][A-Z0-9_]{2,127}$')
-_DIAGNOSTIC_ERRORS = (SourceValidationError, ProgramValidationError, CatalogDiscoveryError)
-_DIAGNOSTIC_CODES = CATALOG_DISCOVERY_CODES | {SourceValidationError.code, ProgramValidationError.code}
+_DIAGNOSTIC_ERRORS = (SourceValidationError, ProgramValidationError, CatalogDiscoveryError, RuleInputError, SourceCsvInputError)
+_DIAGNOSTIC_CODES = CATALOG_DISCOVERY_CODES | RULE_INPUT_CODES | SOURCE_CSV_CODES | {SourceValidationError.code, ProgramValidationError.code}
 
 
 def _error_payload(scope: dict, status: int, code: object,
@@ -138,7 +146,8 @@ def _error_payload(scope: dict, status: int, code: object,
     """Return the one safe browser failure envelope.
 
     ``error`` remains as a compatibility alias while clients migrate to the
-    explicit code.  Free-form exception text and business values never enter
+    explicit code. Input diagnostics may identify an already-supplied binding
+    key. Free-form exception text and business values never enter
     this boundary.
     """
     stable = code if isinstance(code, str) and _ERROR_CODE.fullmatch(code) \
@@ -148,6 +157,18 @@ def _error_payload(scope: dict, status: int, code: object,
             r'[0-9a-f]{32}', correlation):
         correlation = '0' * 32
     message = stable.replace('_', ' ').capitalize()
+    if stable == 'REQUEST_TOO_LARGE' and status == 413:
+        message = 'This request is too large. Reduce the amount of data and try again.'
+    if stable == 'ATTRIBUTE_TEXT_INVALID':
+        message = 'Enter valid text within the field’s length limit.'
+    if stable == 'ATTRIBUTE_DISPLAY_NAME_EXISTS':
+        message = 'An attribute already uses this display name in this context. Enter a different name.'
+    if stable == 'ATTRIBUTE_VALUE_CHOICE_INVALID':
+        message = 'Choose one of the attribute’s allowed values.'
+    if stable in ('ATTRIBUTE_VALUE_BELOW_MINIMUM', 'ATTRIBUTE_VALUE_ABOVE_MAXIMUM'):
+        message = 'The value is outside the attribute’s allowed range.'
+    if stable == 'ATTRIBUTE_REFERENCE_MEMBER_UNAVAILABLE':
+        message = 'Choose an active member in the attribute’s reference dimension.'
     if stable == 'APPLICATION_QUEUE_FULL' and status == 429:
         message = ('This application’s queue is full. The server refused this submission. '
                    'Check existing tasks in Monitor before retrying.')
@@ -227,8 +248,6 @@ def _error_payload(scope: dict, status: int, code: object,
         message = 'The model or access changed. Refresh the definition list under current access.'
     if stable == CUBE_READ_AUTHORIZATION_STALE and status == 409:
         message = 'Read access changed while loading this cube page. Start again from the first page.'
-    if stable == GENERIC_FACT_READ_AUTHORIZATION_STALE and status == 409:
-        message = 'Access changed while reading generic facts. Refresh application access and start the read again.'
     if stable == 'RESOLVED_READ_SNAPSHOT_CHANGED' and status == 409:
         message = 'The cube changed while loading. Refresh the application and run the read again.'
     if stable == 'SCENARIO_COMPARISON_SNAPSHOT_STALE' and status == 409:
@@ -245,6 +264,9 @@ def _error_payload(scope: dict, status: int, code: object,
         message = 'The selection context changed. Refresh the application and review the selection again.'
     if stable == 'APPLICATION_WORKFLOW_EVIDENCE_LIST_STALE' and status == 409:
         message = 'Evidence changed while loading. Refresh the workflow to check choices from the first page.'
+    if stable == 'APPLICATION_WORKFLOW_EVIDENCE_SEARCH_INCOMPLETE':
+        message = ('Completion choices could not be fully checked because there is too much recent activity. '
+                   'Ask an application administrator to investigate.')
     if stable == 'APPLICATION_WORKFLOW_RECEIPT_CONTRACT_UNSUPPORTED':
         message = 'Choose an operation receipt supported by the activity destination, then review the workflow again.'
     if stable in ('APPLICATION_WORKFLOW_EVIDENCE_VIEW_SCOPE_MISMATCH', 'APPLICATION_WORKFLOW_EVIDENCE_VIEW_UNSUPPORTED'):
@@ -284,6 +306,16 @@ def _error_payload(scope: dict, status: int, code: object,
         details = validated
         message = (details['recovery'] if stable in CATALOG_DISCOVERY_CODES else
                    f"{details['path']}: expected {details['expected']}. {details['recovery']}")
+    if stable in SOURCE_CSV_CODES and details:
+        diagnostic_code, details = validate_public_diagnostic_payload(details)
+        if diagnostic_code != stable:
+            raise ValueError('PUBLIC_DIAGNOSTIC_CODE_MISMATCH')
+        message = source_csv_message(details)
+    if stable in RULE_INPUT_CODES and details:
+        diagnostic_code, details = validate_public_diagnostic_payload(details)
+        if diagnostic_code != stable:
+            raise ValueError('PUBLIC_DIAGNOSTIC_CODE_MISMATCH')
+        message = rule_input_message(details)
     return {
         'error': stable,
         'code': stable,
@@ -415,10 +447,16 @@ _SOURCE_LOAD_WRITES=frozenset((
     'facts.source.begin','facts.source.csv.append','facts.source.seal',
     'facts.source.manifest.attach')) | _SOURCE_LOAD_IMPORT_WRITES
 _LARGE_SOURCE_ADMISSIONS = _SOURCE_LOAD_WRITES - {'facts.transfer.import.cancel'}
+_LARGE_ATTRIBUTE_WRITES = ATTRIBUTE_WRITES - {ATTRIBUTE_DEFINITION_STATUS}
 _REQUEST_BODY_LIMITS = {
-    '/api/operation-admission': (MAX_BODY, dict.fromkeys(
-        _LARGE_SOURCE_ADMISSIONS | POPULATED_LAYOUT_REQUESTS, MAX_SOURCE_LOAD_BODY)),
-    '/api/metadata-action': (MAX_BODY, dict.fromkeys(POPULATED_LAYOUT_REQUESTS, MAX_SOURCE_LOAD_BODY)),
+    '/api/operation-admission': (MAX_BODY, {
+        **dict.fromkeys(_LARGE_SOURCE_ADMISSIONS | POPULATED_LAYOUT_REQUESTS, MAX_SOURCE_LOAD_BODY),
+        **dict.fromkeys(_LARGE_ATTRIBUTE_WRITES, MAX_ATTRIBUTE_BODY),
+    }),
+    '/api/metadata-action': (MAX_BODY, {
+        **dict.fromkeys(POPULATED_LAYOUT_REQUESTS, MAX_SOURCE_LOAD_BODY),
+        **dict.fromkeys(_LARGE_ATTRIBUTE_WRITES, MAX_ATTRIBUTE_BODY),
+    }),
     '/api/source-load': (MAX_SOURCE_LOAD_BODY, None),
     '/api/read': (MAX_BODY, {
         **dict.fromkeys((RAW_CUBE_SCAN, CALCULATION_SCAN, ADJUSTED_SCAN,
@@ -436,8 +474,6 @@ _EXPORT_ARTIFACT_READS=frozenset((
     'facts.transfer.export.payload.page'))
 _EXPORT_WRITES=frozenset((
     'facts.transfer.export.request','facts.transfer.export.cancel'))
-_AGGREGATE_READS=frozenset((
-    'facts.cube.aggregate.read',))
 
 _PROGRAM_OPERATION_KEY_FIELDS={
     'facts.slice.copy.prepare':'idempotencyKey',
@@ -474,9 +510,9 @@ _OBSERVABLE_ROUTES=frozenset(('/', '/ui/*', '/api/applications',
     '/api/runtime', '/api/session-identity', '/api/catalog',
     '/api/operation-admission',
     '/api/capacity-metrics', '/api/read', '/api/preview', '/api/submit', '/api/events',
-    '/api/job', '/api/cancel', '/api/metadata-action', '/api/rule-action',
+    '/api/job', '/api/jobs', '/api/cancel', '/api/metadata-action', '/api/rule-action',
     '/api/ownership-action', '/api/planning-action', '/api/planning-policy',
-    '/api/source-action', '/api/source-load', '/api/export', '/api/aggregate',
+    '/api/source-action', '/api/source-load', '/api/export',
     '/api/python-program', '/api/python-environment', '/api/python-schedule',
     '/api/execution-delegation', '/api/python-build', '/api/python-run',
     '/api/security', '/api/application-schedule', '/api/application-assignment',
@@ -492,18 +528,16 @@ _OBSERVABLE_ROUTES=frozenset(('/', '/ui/*', '/api/applications',
 # by the public ASGI boundary and the isolated child boundary.
 _BROWSER_POST_ROUTES=frozenset((
     '/api/catalog','/api/operation-admission','/api/capacity-metrics','/api/read','/api/preview','/api/events',
-    '/api/job','/api/tasks','/api/task','/api/task-logs',
+    '/api/job','/api/jobs','/api/tasks','/api/task','/api/task-logs',
     '/api/submit','/api/cancel','/api/metadata-action','/api/rule-action',
     '/api/ownership-action','/api/planning-action','/api/planning-policy',
-    '/api/source-action','/api/source-load','/api/export','/api/aggregate',
+    '/api/source-action','/api/source-load','/api/export',
     '/api/python-program','/api/python-environment','/api/python-schedule',
     '/api/execution-delegation','/api/python-build','/api/python-run',
     '/api/security','/api/application-schedule','/api/application-assignment',
     '/api/application-workflow','/api/application-decision',
     '/api/application-workflow-occurrence',
     '/api/workspace-application','/api/application-purge','/api/workspace-access','/api/workspace-catalog'))
-_AGGREGATE_CONTROLS=frozenset((
-    'facts.cube.aggregate.request','facts.cube.aggregate.cancel'))
 _PYTHON_PROGRAM_READS=frozenset((
     'python.program.read','python.program.list'))
 _PYTHON_PROGRAM_WRITES=frozenset((
@@ -511,7 +545,7 @@ _PYTHON_PROGRAM_WRITES=frozenset((
     'python.program.delete'))
 _PYTHON_ENVIRONMENT_READS=frozenset((
     'python.environment.read','python.environment.list',
-    'python.environment.profile.list'))
+    'python.environment.profile.list','python.environment.authoring.read'))
 _PYTHON_ENVIRONMENT_WRITES=frozenset(('python.environment.register',))
 _PYTHON_SCHEDULE_WRITES=frozenset((
     'python.schedule.save','python.schedule.activate',
@@ -774,7 +808,8 @@ class PostgresWebApp:
                 raise ValueError('OPERATION_ADMISSION_REQUEST_INVALID')
             assert_public_program_admitted(body['program'])
             function=body['program']['function']
-            specification=PostgresLanguageV2.catalog()['functions'].get(function)
+            core_specification=PostgresLanguageV2.catalog()['functions'].get(function)
+            specification=core_specification
             if specification is None:
                 specification=(PostgresSecurityLanguage.catalog()
                                ['functions'].get(function))
@@ -788,9 +823,14 @@ class PostgresWebApp:
                     PostgresAccessChecker.check_in_transaction(
                         db,identity,scope,specification['permission'],
                         function=function,arguments=body['program']['arguments'])
-            admission=issue_operation_admission(
-                self.router.preview_secret,scope,identity,function=function,
-                intent_digest=_canonical_digest(body['program']))
+            if core_specification is not None:
+                admission=PostgresLanguageV2(self.router.runtime_dsn,
+                    identity=identity,preview_secret=self.router.preview_secret
+                ).issue_operation_admission(scope,body['program'])
+            else:
+                admission=issue_operation_admission(
+                    self.router.preview_secret,scope,identity,function=function,
+                    intent_digest=_canonical_digest(body['program']))
             return {'operationId':admission.operation_id,
                     'expiresAt':admission.expires_at,
                     'intentDigest':admission.intent_digest}
@@ -916,13 +956,13 @@ class PostgresWebApp:
                 preview_secret=self.router.preview_secret)
             function=body['program']['function']
             try:
-                if function in POPULATED_LAYOUT_REQUESTS:
+                if function in POPULATED_LAYOUT_REQUESTS | ATTRIBUTE_WRITES:
                     return language.execute_metadata(scope,body['program'],
                         idempotency_key=body['idempotencyKey'])
                 language._validate_signed_operation_id(
                     scope,body['program'],body['idempotencyKey'])
             except ValueError as error:
-                if (function not in POPULATED_LAYOUT_REQUESTS | {CALENDAR_SET}
+                if (function not in POPULATED_LAYOUT_REQUESTS | METADATA_MUTATION_FUNCTIONS | {CALENDAR_SET}
                         or str(error)!='OPERATION_ADMISSION_EXPIRED'):
                     raise
                 return language.reconcile_expired_operation(
@@ -1143,30 +1183,13 @@ class PostgresWebApp:
             return (language.execute_read(scope,body['program'])
                     if execute=='read' else
                     language.execute_source(scope,program))
-        if path=='/api/aggregate':
-            if not isinstance(body.get('program'),dict):
-                raise ValueError('AGGREGATE_ACTION_INVALID')
-            function=body['program'].get('function')
-            if function in _AGGREGATE_READS:
-                if set(body)!={'workspaceId','applicationId','program'}:
-                    raise ValueError('AGGREGATE_ACTION_INVALID')
-            elif function in _AGGREGATE_CONTROLS:
-                if (set(body)!={'workspaceId','applicationId','program','confirmed'}
-                        or body['confirmed'] is not True):
-                    raise ValueError('AGGREGATE_CONFIRMATION_REQUIRED')
-            else:
-                raise ValueError('AGGREGATE_ACTION_INVALID')
-            assert_public_program_admitted(body['program'])
-            return PostgresLanguageV2(self.router.runtime_dsn,
-                identity=identity,
-                preview_secret=self.router.preview_secret).execute_read(
-                    scope,body['program'])
         if path=='/api/python-program':
             if not isinstance(body.get('program'),dict):
                 raise ValueError('PYTHON_PROGRAM_ACTION_INVALID')
             function=body['program'].get('function')
             language=PostgresLanguageV2(self.router.runtime_dsn,
-                identity=identity,preview_secret=self.router.preview_secret)
+                identity=identity,preview_secret=self.router.preview_secret,
+                approved_python_profiles=self.router.approved_python_profiles)
             if function in _PYTHON_PROGRAM_READS:
                 if set(body)!={'workspaceId','applicationId','program'}:
                     raise ValueError('PYTHON_PROGRAM_ACTION_INVALID')
@@ -1249,12 +1272,14 @@ class PostgresWebApp:
                         or not body['idempotencyKey']):
                     raise ValueError('SECURITY_CONFIRMATION_REQUIRED')
                 assert_public_program_admitted(body['program'])
+                if function==authorization_config.APPLY:
+                    if not is_signed_operation_id(body['idempotencyKey']):
+                        raise ValueError('OPERATION_ADMISSION_REQUIRED')
+                    return postgres_authorization_config.run_configuration(self.router.security_dsn,scope,
+                        identity,body['program'],operation_id=body['idempotencyKey'],secret=self.router.preview_secret)
                 _validate_browser_operation(
                     self.router.preview_secret,scope,identity,
                     body['program'],body['idempotencyKey'])
-                if function==authorization_config.APPLY:
-                    return postgres_authorization_config.run_configuration(self.router.security_dsn,scope,
-                        identity,body['program'],operation_id=body['idempotencyKey'],secret=self.router.preview_secret)
                 if function in (_SECURITY_RULE_SET,_SECURITY_RULE_GROUP_SET):
                     return security.execute_rule(scope,body['program'],
                         idempotency_key=body['idempotencyKey'])
@@ -1549,12 +1574,14 @@ class PostgresWebApp:
         tasks=PostgresTaskService(self.router.runtime_dsn,identity=identity)
         if path=='/api/tasks':
             if set(body)-{'workspaceId','applicationId','afterSequence','limit',
-                          'attentionOnly'}:
+                          'attentionOnly','includeCalculationSteps','taskIds'}:
                 raise ValueError('TASK_LIST_ARGUMENTS_INVALID')
             return tasks.list(scope,
                 after_sequence=body.get('afterSequence',0),
                 limit=body.get('limit',100),
-                attention_only=body.get('attentionOnly',False))
+                attention_only=body.get('attentionOnly',False),
+                include_calculation_steps=body.get('includeCalculationSteps',True),
+                task_ids=body.get('taskIds'))
         if path=='/api/task':
             if set(body)-{'workspaceId','applicationId','taskId','afterEvent',
                           'eventLimit'} or 'taskId' not in body:
@@ -1573,6 +1600,11 @@ class PostgresWebApp:
                 after_character=body.get('afterCharacter',0),
                 character_limit=body.get('characterLimit',16_384))
         queue=PostgresJobQueue(self.router.runtime_dsn,identity=identity)
+        if path=='/api/jobs':
+            if set(body)-{'workspaceId','applicationId','beforeSequence','limit'}:
+                raise ValueError('JOB_LIST_ARGUMENTS_INVALID')
+            return queue.list(scope,before_sequence=body.get('beforeSequence',0),
+                              limit=body.get('limit',100))
         if path=='/api/events':
             if set(body)-{'workspaceId','applicationId','afterSequence','limit'}:
                 raise ValueError('EVENT_ARGUMENTS_INVALID')
@@ -1723,7 +1755,8 @@ class PostgresWebApp:
                 'securityDsn':self.router.security_dsn,
                 'lifecycleDsn':self.lifecycle_dsn,
                 'pythonProfiles':[{'profileId':item.profile_id,
-                    'imageDigest':item.image_digest,'manifest':item.manifest}
+                    'imageDigest':item.image_digest,'manifest':item.manifest,
+                    'sdkInventory':item.authoring_inventory()}
                     for item in self.router.approved_python_profiles]}
             with verified_mcp_request(principal):
                 result=await execute_web_request({'configuration':configuration,'path':path,
@@ -1817,9 +1850,10 @@ def _web_request(arguments,headers):
         if type(profiles) is not list:
             raise ValueError('WEB_CONFIGURATION_INVALID')
         approved_profiles=tuple(ApprovedPythonEnvironment(
-            item['profileId'],item['imageDigest'],item['manifest'])
+            item['profileId'],item['imageDigest'],item['manifest'],item.get('sdkInventory'))
             for item in profiles if type(item) is dict and
-            set(item)=={'profileId','imageDigest','manifest'})
+            set(item) in ({'profileId','imageDigest','manifest'},
+                          {'profileId','imageDigest','manifest','sdkInventory'}))
         if len(approved_profiles)!=len(profiles):
             raise ValueError('WEB_CONFIGURATION_INVALID')
         principal=principal_claims(access_token(headers),'web')

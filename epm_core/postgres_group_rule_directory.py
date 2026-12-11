@@ -3,7 +3,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 
 from .dimensional_privileges import coordinate_write_assignment_sql
-from .postgres_group_rule_source import runnable_rules
+from .postgres_group_rule_source import NUMERIC_RULE_OPERATIONS, runnable_rules
 
 
 def _candidate_query(policy, *, filtered):
@@ -30,8 +30,10 @@ def _candidate_query(policy, *, filtered):
               ? (v.current_certificate->>'compilerVersion')
           AND NOT jsonb_path_exists(v.program,
                 '$.arguments.parameters[*] ? (@.type != "Amount" && @.type != "Ratio")')
-          AND NOT jsonb_path_exists(v.program,
-                '$.arguments.units[*].operations[*] ? (@.function != "facts.numeric.sequence" && @.function != "facts.numeric.batch")')
+          AND NOT EXISTS (
+              SELECT 1 FROM jsonb_path_query(v.program,
+                  '$.arguments.units[*].operations[*].function') operation_name
+              WHERE NOT (operation_name #>> '{{}}' = ANY(%(allowed_operations)s::text[])))
           {operation}
           AND NOT EXISTS (
             SELECT 1 FROM (
@@ -79,6 +81,7 @@ def runnable_page(db, identity, scope, authority, state, *, after, limit, operat
     query = _candidate_query(authority.policy, filtered=operation is not None)
     args = {'workspace': scope.workspace_id, 'app': scope.application_id, 'epoch': state['schema_epoch'],
             'metadata': state['metadata_revision'], 'after': after or '',
+            'allowed_operations': sorted(NUMERIC_RULE_OPERATIONS),
             'grants': Jsonb([g for g in grants if g['assignment'] in complete])}
     if operation is not None:
         args['operation'] = Jsonb({'function':stored_function,

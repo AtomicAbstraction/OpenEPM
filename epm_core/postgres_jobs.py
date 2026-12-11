@@ -41,6 +41,29 @@ _KEY = re.compile(r'[A-Za-z0-9._-]{8,128}\Z')
 JOB_READ_AUTHORIZATION_STALE = 'JOB_READ_AUTHORIZATION_STALE'
 _NUMERIC_FUNCTION = 'facts.numeric.batch'
 _NUMERIC_COMPILER = 'numeric-fixed-v1'
+# Original target identifiers only. Callers must first apply the complete current
+# numeric_job_visibility predicate; metadata names and submitted values are not
+# part of this projection. Counts describe omitted axes/members, not a Cartesian
+# product of cells. The directory evaluates it only after its bounded page CTE.
+_NUMERIC_TARGET_SUMMARY = sql.SQL('''(
+    SELECT jsonb_build_object(
+        'dimensionCount',coalesce(max(s.dimension_count),0),
+        'dimensions',coalesce(jsonb_agg(jsonb_build_object(
+            'dimensionId',s.dimension_id,'memberCount',s.member_count,
+            'memberIds',s.member_ids) ORDER BY s.dimension_id COLLATE "C"),'[]'::jsonb))
+    FROM (
+        SELECT axis.key COLLATE "C" AS dimension_id,
+            count(DISTINCT axis.value COLLATE "C") AS member_count,
+            (array_agg(DISTINCT axis.value COLLATE "C"
+                ORDER BY axis.value COLLATE "C"))[1:3] AS member_ids,
+            count(*) OVER () AS dimension_count
+        FROM jsonb_array_elements({program}->'mutations') AS mutation
+        CROSS JOIN LATERAL jsonb_each_text(mutation->'members') AS axis
+        GROUP BY axis.key COLLATE "C"
+        ORDER BY axis.key COLLATE "C"
+        LIMIT 16
+    ) s
+)''')
 _TEXT_FUNCTION = 'facts.text.batch'
 _TEXT_COMPILER = 'text-fixed-v1'
 _DETAIL_FUNCTION = 'facts.line-detail.replace'
@@ -108,8 +131,8 @@ def _validate_submission_revisions(state: dict, function_name: str,
 
 
 _STAGED_COMPILERS = {
-    'facts.projections.rebuild':'fact-projections-rebuild-v2',
-    'facts.projections.cleanup':'projection-generations-cleanup-v1',
+    'facts.projections.rebuild':'fact-projections-rebuild-v3',
+    'facts.projections.cleanup':'projection-generations-cleanup-v2',
 }
 
 
@@ -689,14 +712,16 @@ class PostgresJobQueue:
                     (scope.workspace_id, scope.application_id)).fetchone()
                 if state is None:
                     raise ValueError('APPLICATION_UNAVAILABLE')
+                from .postgres_group_rule_source import NUMERIC_RULE_OPERATIONS
+                rule_numeric_child = rule_admission is not None and function_name in NUMERIC_RULE_OPERATIONS
                 access=PostgresAccessChecker.check_in_transaction(
                     db, self.identity, scope,
                     'admin' if function_name in ('consolidation.acquisition.journal.publish',
                         'consolidation.journal.from_calculation.publish',
                         'facts.projections.rebuild','facts.projections.cleanup') else 'write',
-                    function=('application.rule.run' if rule_admission is not None and function_name=='facts.numeric.sequence'
+                    function=('application.rule.run' if rule_numeric_child
                               else authorization_function or function_name), arguments=normalized_program)
-                if rule_admission is not None and function_name=='facts.numeric.sequence':
+                if rule_numeric_child:
                     PostgresAccessChecker.require_capability_in_transaction(db,scope,function_name,normalized_program)
                 if materialization:
                     recheck_materialization_run_access(db, self.identity, scope, access)
@@ -766,13 +791,17 @@ class PostgresJobQueue:
                 _validate_submission_revisions(state,function_name,
                     expected_metadata_revision,expected_data_revision,
                     expected_policy_revision)
-                if access.authorization_model == 'group_assignments' and function_name in (
-                        _NUMERIC_FUNCTION, 'facts.numeric.sequence'):
+                if access.authorization_model == 'group_assignments' and function_name in NUMERIC_RULE_OPERATIONS:
                     from .postgres_planning_write_guard import enforce_active_planning_policy
                     if function_name == _NUMERIC_FUNCTION:
                         checked = _decode_numeric_program(normalized_program)
                         enforce_active_planning_policy(db, scope, workflow_role=access.role,
                             identity=self.identity, writes=tuple((m.coordinate, m.kind.value.capitalize()) for m in checked))
+                    elif function_name == 'facts.numeric.transform':
+                        from .postgres_group_rule_source import authorize_rule_points
+                        authorize_rule_points(db, self.identity, scope,
+                            {'languageVersion': 2, 'function': function_name,
+                             'arguments': normalized_program['arguments']}, check_planning=True)
                     else:
                         from .postgres_numeric_sequence import decode_program, enforce_sequence_target_policy
                         enforce_sequence_target_policy(db, scope, decode_program(normalized_program),
@@ -1046,14 +1075,17 @@ class PostgresJobQueue:
             PostgresAccessChecker.lock_workspace(db,scope.workspace_id)
             access = PostgresAccessChecker.check_in_transaction(
                 db, self.identity, scope, 'read', function=_NUMERIC_FUNCTION)
-            statement = f'''SELECT job_id,status,claim_generation,attempts,
-                next_attempt_at,receipt_revision,error_code,result
-                FROM epm.job j WHERE workspace_id=%s AND application_id=%s
-                AND issuer=%s AND subject_id=%s AND {column}=%s'''
+            statement = sql.SQL('''SELECT job_id,status,claim_generation,attempts,
+                next_attempt_at,receipt_revision,error_code,result''')
             bindings = ()
             if access.authorization_model == 'group_assignments':
+                statement += sql.SQL(', {} AS target_summary').format(
+                    _NUMERIC_TARGET_SUMMARY.format(program=sql.Identifier('j','normalized_program')))
+            statement += sql.SQL(''' FROM epm.job j WHERE workspace_id=%s AND application_id=%s
+                AND issuer=%s AND subject_id=%s AND {}=%s''').format(sql.Identifier(column))
+            if access.authorization_model == 'group_assignments':
                 eligible, bindings = numeric_job_visibility(db,scope,self.identity,access)
-                statement = sql.SQL(statement+' AND ')+eligible
+                statement += sql.SQL(' AND ')+eligible
             row = db.execute(statement,
                 (scope.workspace_id,scope.application_id,
                  self.identity.issuer,self.identity.subject_id,reference,*bindings)).fetchone()
@@ -1072,16 +1104,83 @@ class PostgresJobQueue:
                 access = PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'read',
                     function='application.rule.run.read')
                 if access.authorization_model == 'group_assignments':
+                    from .postgres_group_rule_source import NUMERIC_RULE_OPERATIONS
                     job = db.execute("""SELECT job_id,issuer,subject_id,idempotency_key,status,receipt_revision
                         FROM epm.job WHERE workspace_id=%s AND application_id=%s AND job_id=%s
                           AND issuer=%s AND subject_id=%s AND admission_origin_kind='application_rule'
-                          AND function_name IN ('facts.numeric.batch','facts.numeric.sequence')""",
-                        (scope.workspace_id,scope.application_id,job_id,self.identity.issuer,self.identity.subject_id)).fetchone()
+                          AND function_name = ANY(%s::text[])""",
+                        (scope.workspace_id,scope.application_id,job_id,self.identity.issuer,self.identity.subject_id,
+                         sorted(NUMERIC_RULE_OPERATIONS))).fetchone()
                     if not job:
                         raise ValueError('JOB_UNAVAILABLE')
                     _require_python_job_authority(db, scope, job, replay_only=True)
                     return {'status':job['status'],'receipt_revision':job['receipt_revision']}
         return self.read(scope, job_id)
+
+    def list(self, scope: ApplicationScope, *, before_sequence: int = 0,
+             limit: int = 100) -> dict:
+        """Page owned operations newest first, with one current row per job.
+
+        The existing task sequence is immutable admission order. Job events
+        remain an ascending transition feed; they are not a work directory.
+        """
+        if (not isinstance(scope, ApplicationScope)
+                or type(before_sequence) is not int or before_sequence < 0
+                or type(limit) is not int or not 1 <= limit <= 500):
+            raise ValueError('An application scope and bounded job cursor are required')
+        with connect_postgres(self.dsn, row_factory=dict_row) as db:
+            with db.transaction():
+                db.execute('SET TRANSACTION READ ONLY')
+                PostgresNumericFactStore._set_scope(db, scope)
+                PostgresAccessChecker.lock_directory_membership_for_assignment(db)
+                PostgresAccessChecker.lock_workspace(db, scope.workspace_id)
+                access = PostgresAccessChecker.check_in_transaction(
+                    db, self.identity, scope, 'read', function=_NUMERIC_FUNCTION)
+                statement = '''SELECT t.sequence,j.job_id,j.function_name,j.status,
+                    j.created_at,j.updated_at,
+                    CASE WHEN j.function_name='facts.numeric.batch'
+                      AND jsonb_typeof(j.normalized_program->'mutations')='array'
+                      THEN jsonb_array_length(j.normalized_program->'mutations')
+                      ELSE NULL END AS cell_count'''
+                grouped = access.authorization_model == 'group_assignments'
+                if grouped:
+                    statement += ',j.normalized_program'
+                statement += ''' FROM epm.task t JOIN epm.job j
+                      ON (j.workspace_id,j.application_id,j.job_id)=
+                         (t.workspace_id,t.application_id,t.source_id)
+                    WHERE t.workspace_id=%s AND t.application_id=%s
+                      AND t.source_family='Job' AND t.task_id=j.job_id
+                      AND t.issuer=%s AND t.subject_id=%s
+                      AND j.issuer=t.issuer AND j.subject_id=t.subject_id
+                      AND (%s=0 OR t.sequence<%s)'''
+                bindings = ()
+                if grouped:
+                    eligible, bindings = numeric_job_visibility(db, scope, self.identity, access)
+                    statement = sql.SQL(statement+' AND ')+eligible
+                else:
+                    statement = sql.SQL(statement)
+                statement += sql.SQL(' ORDER BY t.sequence DESC LIMIT %s')
+                if grouped:
+                    statement = sql.SQL('''WITH page AS MATERIALIZED ({page})
+                        SELECT p.sequence,p.job_id,p.function_name,p.status,
+                            p.created_at,p.updated_at,p.cell_count,
+                            {summary} AS target_summary
+                        FROM page p ORDER BY p.sequence DESC''').format(
+                            page=statement,
+                            summary=_NUMERIC_TARGET_SUMMARY.format(
+                                program=sql.Identifier('p','normalized_program')))
+                rows = db.execute(statement, (
+                    scope.workspace_id, scope.application_id,
+                    self.identity.issuer, self.identity.subject_id,
+                    before_sequence, before_sequence, *bindings, limit+1)).fetchall()
+                self._recheck_read_access(db, scope, access)
+                page = rows[:limit]
+                return {'jobs': [{**dict(row),
+                                  'created_at': row['created_at'].isoformat(),
+                                  'updated_at': row['updated_at'].isoformat()}
+                                 for row in page],
+                        'nextSequence': page[-1]['sequence'] if page else before_sequence,
+                        'hasMore': len(rows)>limit}
 
     def events(self, scope: ApplicationScope, *, after_sequence: int = 0,
                limit: int = 100) -> dict:
@@ -1687,9 +1786,9 @@ class PostgresJobWorker:
                     AND NOT (j.job_id=ANY(%s::text[]))
                     ORDER BY dispatch.last_claim_sequence NULLS FIRST,
                         CASE WHEN (j.function_name='facts.projections.rebuild'
-                            AND j.compiler_version='fact-projections-rebuild-v2')
+                            AND j.compiler_version='fact-projections-rebuild-v3')
                             OR (j.function_name='facts.projections.cleanup'
-                            AND j.compiler_version='projection-generations-cleanup-v1')
+                            AND j.compiler_version='projection-generations-cleanup-v2')
                             THEN j.updated_at ELSE j.created_at END,
                         j.created_at,j.job_id
                     LIMIT 1'''

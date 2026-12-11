@@ -11,7 +11,10 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
-import { resetBrowserLifecycleForTests } from "./browser-lifecycle";
+import {
+  resetBrowserLifecycleForTests,
+  setBrowserLifecycle,
+} from "./browser-lifecycle";
 import { resetUnsavedWorkForTests, setUnsavedWork } from "./unsaved-work";
 
 vi.mock("./CapabilityArea", () => ({
@@ -54,12 +57,34 @@ function platformAccess(authorized: boolean) {
   );
 }
 
-function catalog(policy: number, role: "Editor" | "Reader" = "Editor") {
+function catalog(
+  policy: number,
+  role: "Editor" | "Reader" = "Editor",
+  work = false,
+  calculations = true,
+) {
   return new Response(
     JSON.stringify({
       applicationAccess: { role, workspaceAdministrator: false },
       enabledCapabilities: [],
-      functions: { "python.program.list": {}, "python.program.read": {} },
+      functions: {
+        ...(calculations
+          ? { "python.program.list": {}, "python.program.read": {} }
+          : {}),
+        ...(work
+          ? {
+              "application.workflow.worklist": {
+                programSchema: {
+                  properties: {
+                    arguments: {
+                      properties: { includeWaiting: { type: "boolean" } },
+                    },
+                  },
+                },
+              },
+            }
+          : {}),
+      },
       revisions: {
         metadata: 1,
         policy,
@@ -71,7 +96,8 @@ function catalog(policy: number, role: "Editor" | "Reader" = "Editor") {
     }),
   );
 }
-function fixture() {
+function fixture(work = false) {
+  let identity = browserIdentityFixture("designer");
   const refreshes: {
     finish: (value: Response) => void;
     signal?: AbortSignal;
@@ -81,6 +107,7 @@ function fixture() {
   let holdBetaCatalog = false;
   let finishBetaCatalog: (value: Response) => void = () => undefined;
   let applicationReads = 0;
+  let workReads = 0;
   let holdApplicationList = false;
   let refreshApplications: (value: Response) => void = () => undefined;
   vi.stubGlobal(
@@ -96,7 +123,7 @@ function fixture() {
         return applicationList("alpha", "beta");
       }
       if (url === "/api/session-identity")
-        return new Response(JSON.stringify(browserIdentityFixture("designer")));
+        return new Response(JSON.stringify(identity));
       if (url === "/api/runtime")
         return new Response(
           JSON.stringify({
@@ -105,6 +132,24 @@ function fixture() {
         );
       if (url === "/api/platform/browser/catalog")
         return new Response("{}", { status: 403 });
+      if (work && url === "/api/read") {
+        workReads++;
+        return Response.json({
+          result: {
+            items: [
+              {
+                occurrenceId: "forecast-november",
+                activityId: "prepare",
+                name: "Prepare regional forecast",
+                flowId: "forecast",
+              },
+            ],
+            waitingItems: [],
+            blockedItems: [],
+            nextCursor: null,
+          },
+        });
+      }
       if (url === "/api/catalog") {
         const scope = JSON.parse(init.body);
         if (scope.applicationId === "beta") {
@@ -115,7 +160,7 @@ function fixture() {
             });
           return catalog(3);
         }
-        if (++alphaReads === 1) return catalog(1);
+        if (++alphaReads === 1) return catalog(1, "Editor", work);
         return new Promise<Response>((resolve) => {
           refreshes.push({ finish: resolve, signal: init.signal });
         });
@@ -126,12 +171,16 @@ function fixture() {
   window.history.replaceState(
     null,
     "",
-    "#/rules/0?workspace=ws&application=alpha&section=python",
+    work
+      ? "#/work/0?workspace=ws&application=alpha"
+      : "#/rules/0?workspace=ws&application=alpha&section=python",
   );
   return {
+    changeIdentity: () => (identity = browserIdentityFixture("other-person")),
     finish: (value: Response) => refreshes.at(-1)!.finish(value),
     earlier: () => refreshes.at(-2)!,
     reads: () => alphaReads,
+    workReads: () => workReads,
     pauseBetaCatalog: () => (holdBetaCatalog = true),
     betaReads: () => betaReads,
     finishBetaCatalog: (value: Response) => finishBetaCatalog(value),
@@ -156,9 +205,147 @@ function applicationList(...ids: string[]) {
 }
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   resetBrowserLifecycleForTests();
   resetUnsavedWorkForTests();
   window.history.replaceState(null, "", "/");
+});
+
+it("retains typing and caret through the required reconnect action", async () => {
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  const field = screen.getByRole("textbox", {
+    name: "Draft text",
+  }) as HTMLInputElement;
+  fireEvent.change(field, { target: { value: "Unsaved business input" } });
+  field.focus();
+  field.setSelectionRange(3, 12, "backward");
+  act(() => setBrowserLifecycle("offline", "NETWORK_UNAVAILABLE"));
+  const retry = screen.getByRole("button", { name: "Retry connection" });
+  expect(retry).toHaveFocus();
+  fireEvent.keyDown(retry, { key: "Tab" });
+  fireEvent.pointerDown(retry);
+  fireEvent.click(retry);
+  await waitFor(() => expect(pending.reads()).toBe(2));
+  await act(async () => pending.finish(catalog(2)));
+  await screen.findByText("Context: alpha policy 2");
+  expect(field).toHaveValue("Unsaved business input");
+  expect(field).toHaveFocus();
+  expect([
+    field.selectionStart,
+    field.selectionEnd,
+    field.selectionDirection,
+  ]).toEqual([3, 12, "backward"]);
+});
+
+it("keeps editing uninterrupted while a healthy tab refreshes its authority", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const channel = Object.assign(new EventTarget(), {
+    close: vi.fn(),
+    postMessage: vi.fn(),
+  });
+  vi.stubGlobal(
+    "BroadcastChannel",
+    class {
+      constructor() {
+        return channel;
+      }
+    },
+  );
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  channel.postMessage.mockClear();
+  const draft = screen.getByRole("textbox", { name: "Draft text" });
+  draft.focus();
+  fireEvent.change(draft, { target: { value: "Forecast in progress" } });
+
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.reads()).toBe(2));
+  expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+  expect(screen.queryByText("Revalidating your session")).toBeNull();
+  expect(draft).toHaveFocus();
+  fireEvent.change(draft, { target: { value: "Forecast continued" } });
+  fireEvent(document, new Event("visibilitychange"));
+  await act(async () => undefined);
+  expect(pending.reads()).toBe(2);
+
+  await act(async () => pending.finish(catalog(2)));
+  expect(await screen.findByText("Context: alpha policy 2")).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Draft text" })).toBe(draft);
+  expect(draft).toHaveValue("Forecast continued");
+  expect(draft).toHaveFocus();
+  expect(channel.postMessage).not.toHaveBeenCalled();
+});
+
+it("keeps a loaded worklist and search focus when a fresh authority response is unchanged", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const pending = fixture(true);
+  render(<App />);
+  await screen.findByText("Prepare regional forecast");
+  const search = screen.getByRole("searchbox", { name: "Find an activity" });
+  search.focus();
+  fireEvent.change(search, { target: { value: "regional" } });
+  const activity = screen.getByText("Prepare regional forecast");
+  expect(pending.workReads()).toBe(1);
+
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.reads()).toBe(2));
+  await act(async () => pending.finish(catalog(1, "Editor", true)));
+  expect(pending.workReads()).toBe(1);
+  expect(screen.getByText("Prepare regional forecast")).toBe(activity);
+  expect(search).toHaveFocus();
+  expect(search).toHaveValue("regional");
+
+  // A changed grant must still take effect, even with identical revision fields.
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.reads()).toBe(3));
+  await act(async () => pending.finish(catalog(1)));
+  expect(screen.queryByText("Prepare regional forecast")).toBeNull();
+});
+
+it("removes revoked access when a background authority check completes", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.reads()).toBe(2));
+  expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+  await act(async () => pending.finish(revokedCatalog()));
+  expect(await screen.findByText("Application grant required")).toBeVisible();
+  expect(screen.queryByText("Context: alpha policy 1")).toBeNull();
+});
+
+it("blocks a changed account discovered in the background before loading its applications", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  pending.pauseDiscovery();
+  pending.changeIdentity();
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.discoveryReads()).toBe(2));
+  expect(document.querySelector(".shell")).toHaveAttribute("inert");
+  expect(screen.getByText("Revalidating your session")).toBeVisible();
+  await act(async () => pending.finishDiscovery(applicationList("beta")));
+  await screen.findByRole("heading", { name: "Application unavailable" });
+  expect(screen.queryByText("Context: alpha policy 1")).toBeNull();
+});
+
+it("blocks editing when a background check cannot establish current authority", async () => {
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  fireEvent(document, new Event("visibilitychange"));
+  await waitFor(() => expect(pending.reads()).toBe(2));
+  await act(async () => pending.finish(new Response("{}", { status: 503 })));
+  expect(document.querySelector(".shell")).toHaveAttribute("inert");
+  expect(
+    screen.getByRole("button", { name: "Retry context check" }),
+  ).toBeVisible();
 });
 
 it("pauses an open workspace until a same-application check confirms current access", async () => {
@@ -188,7 +375,30 @@ it("pauses an open workspace until a same-application check confirms current acc
   expect(refresh).toHaveFocus();
 });
 
-it("renders the new workspace availability after the current role changes", async () => {
+it("keeps the readable workspace available after the current role changes", async () => {
+  const pending = fixture();
+  render(<App />);
+  await screen.findByText("Context: alpha policy 1");
+  const refresh = screen.getByRole("button", {
+    name: "Refresh shared context",
+  });
+  refresh.focus();
+  const route = window.location.hash;
+  fireEvent.click(refresh);
+  await screen.findByRole("heading", {
+    name: "Checking the application context…",
+  });
+  refresh.blur();
+  await act(async () => pending.finish(catalog(2, "Reader")));
+  expect(await screen.findByText("Context: alpha policy 2")).toBeVisible();
+  expect(
+    screen.queryByRole("heading", { name: "Calculations unavailable" }),
+  ).toBeNull();
+  expect(refresh).toHaveFocus();
+  expect(window.location.hash).toBe(route);
+});
+
+it("withdraws the workspace when refreshed capabilities no longer allow its operations", async () => {
   const pending = fixture();
   render(<App />);
   await screen.findByText("Context: alpha policy 1");
@@ -202,12 +412,12 @@ it("renders the new workspace availability after the current role changes", asyn
     name: "Checking the application context…",
   });
   expect(
-    screen.queryByRole("heading", { name: "Rules unavailable" }),
+    screen.queryByRole("heading", { name: "Calculations unavailable" }),
   ).toBeNull();
   refresh.blur();
-  await act(async () => pending.finish(catalog(2, "Reader")));
+  await act(async () => pending.finish(catalog(2, "Reader", false, false)));
   expect(
-    await screen.findByRole("heading", { name: "Rules unavailable" }),
+    await screen.findByRole("heading", { name: "Calculations unavailable" }),
   ).toBeVisible();
   expect(
     screen.queryByRole("heading", { name: "Application unavailable" }),
@@ -586,6 +796,8 @@ it("keeps an exact link unverified when a later page of its initial application 
   await screen.findByRole("heading", {
     name: "Open EPM is temporarily unavailable",
   });
+  expect(screen.getByText(/could not complete a request/)).toBeVisible();
+  expect(screen.queryByText(/did not confirm your session/)).toBeNull();
   expect(screen.queryByText(/linked application is unavailable/)).toBeNull();
   expect(document.querySelector(".shell")).toHaveAttribute("inert");
   expect(pending.reads()).toBe(0);
@@ -688,7 +900,9 @@ it("keeps a paged directory bound to the signed-in account that started discover
   expect(checks.filter(({ path }) => path === "/api/catalog")).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Retry connection" }));
   expect(
-    await screen.findByRole("button", { name: "Open current-private" }),
+    await screen.findByRole("button", {
+      name: "Open current-private ws / current-private Active",
+    }),
   ).toBeVisible();
   expect(screen.queryByText("former-private")).toBeNull();
   expect(
@@ -778,9 +992,11 @@ it("keeps the revoked route unavailable and reopens the picker with only current
     }),
   );
   await screen.findByRole("heading", { name: "Applications" });
-  expect(screen.getByRole("button", { name: "Open gamma" })).toBeVisible();
   expect(
-    screen.queryByRole("button", { name: "Open alpha" }),
+    screen.getByRole("button", { name: "Open gamma ws / gamma Active" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Open alpha ws / alpha Active" }),
   ).not.toBeInTheDocument();
 });
 
@@ -805,7 +1021,7 @@ it("preserves the selected application by scope when reconnect changes its list 
   window.history.replaceState(null, "", "#/home/1");
   render(<App />);
   const selection = {
-    name: "Choose application; current beta",
+    name: "Choose application; current Application beta ws ws / beta",
   };
   await screen.findByRole("button", selection);
   pending.pauseDiscovery();
@@ -866,6 +1082,8 @@ function identityDiscoveryFixture(holdPlatformRefresh = false) {
       const url = String(input);
       if (url === "/api/session-identity")
         return new Response(JSON.stringify(browserIdentityFixture(subject)));
+      if (url.startsWith("/api/applications?view=managedWorkspaces"))
+        return Response.json({ workspaces: [], nextAfter: null });
       if (url.startsWith("/api/applications")) {
         discoveryCount++;
         if (subject === "first-identity")
@@ -1078,5 +1296,59 @@ it.each([
     await act(async () => context.platformRefreshes[1](platformAccess(true)));
     await screen.findByRole("heading", { name: "Server directory fixture" });
     expect(window.location.hash).toBe("#/server/0?section=groups");
+  },
+);
+
+it.each([false, true])(
+  "preserves focus before another-tab session checking makes the shell inert, without stealing another control (moved=%s)",
+  async (moved) => {
+    const channel = Object.assign(new EventTarget(), {
+      close: vi.fn(),
+      postMessage: vi.fn(),
+    });
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        constructor() {
+          return channel;
+        }
+      },
+    );
+    const pending = fixture();
+    render(<App />);
+    await screen.findByText("Context: alpha policy 1");
+    const draft = screen.getByRole("textbox", {
+      name: "Draft text",
+    }) as HTMLInputElement;
+    fireEvent.change(draft, { target: { value: "Forecast in progress" } });
+    draft.focus();
+    draft.setSelectionRange(4, 9);
+    act(() => {
+      channel.dispatchEvent(
+        new MessageEvent("message", { data: { state: "authenticated" } }),
+      );
+      // Chromium blurs the focused descendant when the shell becomes inert.
+      // This happens before the asynchronous identity read starts the catalog check.
+      draft.blur();
+    });
+    await waitFor(() => expect(pending.reads()).toBe(2));
+    expect(document.querySelector(".shell")).toHaveAttribute("inert");
+    const outside = document.createElement("button");
+    outside.textContent = "Other control";
+    if (moved) {
+      document.body.append(outside);
+      outside.focus();
+    }
+    try {
+      await act(async () => pending.finish(catalog(2)));
+      expect(await screen.findByText("Context: alpha policy 2")).toBeVisible();
+      expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+      expect(screen.getByRole("textbox", { name: "Draft text" })).toBe(draft);
+      expect(draft).toHaveValue("Forecast in progress");
+      expect(moved ? outside : draft).toHaveFocus();
+      expect([draft.selectionStart, draft.selectionEnd]).toEqual([4, 9]);
+    } finally {
+      outside.remove();
+    }
   },
 );

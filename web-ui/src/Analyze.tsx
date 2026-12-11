@@ -1,19 +1,31 @@
 import {
+  dataViewNavigationOwner,
+  useDataViewNavigation,
+} from "./data-view-navigation";
+import { SavedViewLibrary } from "./SavedViewLibrary";
+import { acceptCursorPage, cursorPageRequest } from "./grid-pagination";
+import type { CursorPageRequest, CursorPaging } from "./grid-pagination";
+import { canonicalProgramDigest } from "./canonical-program-digest";
+import { RawCellEntry } from "./RawCellEntry";
+import {
   useCallback,
   useEffect,
-  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type KeyboardEvent,
+  type SetStateAction,
 } from "react";
 import {
   ApiError,
+  canonicalJson,
   isApplicationAccessDenied,
+  isDefiniteEffectRefusal,
+  prepareAdmittedProgramEffect,
   readProgram,
-  request,
-  requestAdmittedEffect,
+  replayAdmittedEffect,
+  type AdmittedEffectPacket,
 } from "./api";
 import {
   canCopyScenario,
@@ -31,11 +43,17 @@ import {
 } from "./exact-cell-mutation";
 import type { ApplicationCatalog, ApplicationSummary, Scope } from "./types";
 import type { AnalyticalRead, SavedViewContext } from "./reference-handoff";
-import { useUnsavedWork } from "./unsaved-work";
+import {
+  usePreservedDraft,
+  useUnsavedWork,
+  type DraftRecoveryLease,
+} from "./unsaved-work";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import { gridCoordinateKey, useGridFocus } from "./grid-focus";
 import { collectAllContinuations } from "./continuation";
 import { activeFactDimensions } from "./metadata-data";
+import { CellAccessReview } from "./CellAccessReview";
+import { SupportingDetail } from "./SupportingDetail";
 import { MemberSelectionDialog } from "./member-selection/MemberSelectionDialog";
 import {
   canonicalCubeSelection,
@@ -44,11 +62,23 @@ import {
   type CubeSelector,
 } from "./member-selection/selection-types";
 import { selectorSummary } from "./member-selection/selection-summary";
+import { GridMemberListRecovery } from "./GridMemberListRecovery";
+import {
+  readGridMemberNames,
+  supportsMemberIdFilter,
+  type GridMemberNames,
+} from "./grid-member-labels";
+import { useSavedViewDeleteRecovery } from "./saved-view-delete-recovery";
+import { focusWhenInteractive } from "./MetadataReceiptRecovery";
 import { scalarPovFromCubeSelection } from "./member-selection/selection-adapter";
 import {
   canonicalGridReadLabel,
+  defaultSavedViewReadSemantics,
   gridLayoutSummary,
   gridReadPlan,
+  gridReadFailure,
+  gridMemberListReferences,
+  type GridMemberListReference,
   type GridReadPlan,
   type GridReadSemantics,
 } from "./grid-read-contract";
@@ -93,6 +123,7 @@ type ResolvedCubePage = {
     pageSize: number;
     suppression: { missing: boolean; zero: boolean };
     rowCount: number;
+    memberOrder: Record<string, string[]>;
   };
 };
 
@@ -106,16 +137,28 @@ type CubeLayerValue = {
   resultStateToken: string | null;
 };
 type CubeViewReadPage = {
-  format: "openepm-cube-view-read-v1";
+  format: "openepm-cube-view-read-v1" | "openepm-saved-view-read-v1";
+  viewDigest?: string;
+  requestDigest?: string;
+  savedView?: { gridId: string; stateToken: string; canonicalDigest: string };
   dataSource: SavedGridDefinition["dataSource"];
   readPolicy: { semantics: "stored" | "own" };
   rows: Array<{
     members: Record<string, string>;
     values: Partial<Record<"raw" | "calculated", CubeLayerValue[]>>;
   }>;
-  snapshot: { commitRevision: number };
+  snapshot: {
+    commitRevision: number;
+    metadataRevision?: number;
+    policyRevision?: number;
+    securityRevision?: number;
+  };
   complete: boolean;
-  presentation: { pageSize: number; rowCount: number };
+  presentation: {
+    pageSize: number;
+    rowCount: number;
+    memberOrder: Record<string, string[]>;
+  };
   calculation?: {
     resultKey: string;
     resultStateToken: string;
@@ -199,12 +242,15 @@ function gridMemberComparator(
   dimensions: readonly string[],
   members: Record<string, Member[]>,
   selectorFor: (dimensionId: string) => CubeSelector | null,
+  memberOrder?: Record<string, string[]>,
 ) {
   const ranks = dimensions.map((dimension) => {
     const selected = explicitMemberIds(selectorFor(dimension));
-    const order = selected.length
-      ? selected
-      : (members[dimension] || []).map((member) => member.member_id);
+    const order =
+      memberOrder?.[dimension] ??
+      (selected.length
+        ? selected
+        : (members[dimension] || []).map((member) => member.member_id));
     return new Map(order.map((id, index) => [id, index]));
   });
   return (left: readonly string[], right: readonly string[]) => {
@@ -330,76 +376,30 @@ type SavedGrid = {
   canonicalDigest: string;
 };
 
-type AggregateMeasure =
-  | "SumAmount"
-  | "CountPresent"
-  | "MinAmount"
-  | "MaxAmount";
-
-type AggregateRow = {
-  members: Record<string, string>;
-  sumAmount?: string | null;
-  countPresent?: string | null;
-  minAmount?: string | null;
-  maxAmount?: string | null;
-};
-
-type AggregateResult = {
-  queryId: string;
-  status: string;
-  errorCode?: string;
-  rows?: AggregateRow[];
-  nextCursor?: string | null;
-  technicalCertificate?: unknown;
-};
-
-type AggregateQueryState = {
+type PendingViewSave = {
   owner: string;
-  queryId: string;
-  query: ReturnType<typeof aggregateQueryIntent>;
-  pageSize: number;
-  context: string;
-  status: string;
-  errorCode?: string;
-  rows: AggregateRow[];
-  cursor: string | null;
-  stateRead: boolean;
-};
-
-const aggregateMeasureLabels: Record<AggregateMeasure, string> = {
-  SumAmount: "Sum",
-  CountPresent: "Count present",
-  MinAmount: "Minimum",
-  MaxAmount: "Maximum",
-};
-
-type AnalyzePresentation = "grid" | "kpi" | "chart" | "generic";
-
-type GenericTable = {
-  table_id: string;
+  packet: AdmittedEffectPacket;
+  gridId: string;
   name: string;
-  status: string;
-  short_description?: string;
-  semantic_definition?: string;
+  catalogueContext: string;
+  componentInstance: string;
+  identityGeneration: number;
+  authoringVersion: number;
 };
 
-type GenericFactRow = {
-  series_key: string;
-  value: unknown;
-  change_id: string;
-  last_revision: number;
-};
-
-type GenericFactPage = {
-  rows: GenericFactRow[];
-  nextCursor?: string | null;
-  snapshotRevision: number;
-};
-
-type GenericTablePage = {
-  rows: GenericTable[];
-  nextAfterTableId: string | null;
-};
+const definiteViewSaveRefusals = new Set([
+  "APPLICATION_GRANT_REQUIRED",
+  "APPLICATION_UNAVAILABLE",
+  "APPLICATION_NOT_WRITABLE",
+  "WORKSPACE_NOT_WRITABLE",
+  "OPERATION_ADMISSION_EXPIRED",
+  "SAVED_GRID_SCOPE_UNAVAILABLE",
+  "SAVED_GRID_METADATA_STALE",
+  "SAVED_GRID_METADATA_REVISION_MISMATCH",
+  "SAVED_GRID_STATE_CONFLICT",
+  "SAVED_GRID_STATE_TOKEN_REQUIRED",
+  "SAVED_GRID_NOT_FOUND",
+]);
 
 type DimensionPage = {
   rows: Dimension[];
@@ -428,6 +428,10 @@ function readGridDensity(key: string): "comfortable" | "compact" {
   } catch {
     return "comfortable";
   }
+}
+
+function newViewId() {
+  return `view-${globalThis.crypto.randomUUID()}`;
 }
 
 export function buildScanArguments(
@@ -509,26 +513,6 @@ export function resolvedGridProgram(
   };
 }
 
-export function genericTableListArguments(afterTableId?: string | null) {
-  return { afterTableId: afterTableId ?? null, limit: 100 };
-}
-
-export function genericSnapshotArguments(
-  tableId: string,
-  cursor?: string | null,
-) {
-  return { tableId, cursor: cursor ?? null, limit: 100 };
-}
-
-export function genericValueText(value: unknown) {
-  try {
-    const rendered = JSON.stringify(value);
-    return rendered === undefined ? "null" : rendered;
-  } catch {
-    return "Unrenderable value";
-  }
-}
-
 export function savedGridListArguments(
   afterGridId?: string | null,
   expectedCollectionToken?: string,
@@ -574,18 +558,6 @@ export function collectAnalyzeMembers(
     nextCursor: (page) => page.nextAfterMemberId,
     rowIdentity: (row) => row.member_id,
     consistencyIdentity: (page) => page.metadataRevision,
-  });
-}
-
-export function collectGenericTables(
-  readPage: (cursor: string | null) => Promise<GenericTablePage>,
-) {
-  return collectAllContinuations<GenericTablePage, GenericTable>({
-    label: "Generic fact tables",
-    readPage,
-    rows: (page) => page.rows,
-    nextCursor: (page) => page.nextAfterTableId,
-    rowIdentity: (row) => row.table_id,
   });
 }
 
@@ -755,92 +727,6 @@ export function currentSavedGridDefinition(
   };
 }
 
-export function aggregateQueryIntent(
-  dimensions: Array<Pick<Dimension, "dimension_id" | "model_role">>,
-  rowDimension: string,
-  columnDimension: string,
-  pov: Record<string, string>,
-  measures: AggregateMeasure[],
-) {
-  const input = dimensions.filter(
-    (dimension) => dimension.model_role !== "Currency",
-  );
-  const inputDimensions = input.map((dimension) => dimension.dimension_id);
-  const groupBy = [rowDimension, columnDimension].filter(Boolean);
-  if (
-    groupBy.length !== 2 ||
-    new Set(groupBy).size !== groupBy.length ||
-    groupBy.some((dimension) => !inputDimensions.includes(dimension))
-  )
-    throw new Error("Choose two distinct non-currency aggregate axes.");
-  if (
-    Object.keys(pov).some(
-      (dimension) =>
-        !inputDimensions.includes(dimension) || groupBy.includes(dimension),
-    )
-  )
-    throw new Error("Each aggregate POV must fix a non-axis fact dimension.");
-  const remaining = input.filter(
-    (dimension) =>
-      !groupBy.includes(dimension.dimension_id) &&
-      !Object.hasOwn(pov, dimension.dimension_id),
-  );
-  const unsafe = remaining.filter(
-    (dimension) => dimension.model_role && dimension.model_role !== "Custom",
-  );
-  if (unsafe.length)
-    throw new Error(
-      `Fix non-custom dimensions before reduction: ${unsafe.map((item) => item.dimension_id).join(", ")}.`,
-    );
-  if (!measures.length)
-    throw new Error("Choose at least one aggregate measure.");
-  const uniqueMeasures = [...new Set(measures)];
-  return {
-    source: "raw_numeric",
-    grain: {
-      inputDimensions,
-      groupBy,
-      reduceDimensions: remaining.map((dimension) => dimension.dimension_id),
-    },
-    selectors: Object.fromEntries(
-      Object.entries(pov).map(([dimension, member]) => [
-        dimension,
-        { kind: "Members", memberIds: [member] },
-      ]),
-    ),
-    measures: uniqueMeasures.map((kind) => ({ kind })),
-    missing: "exclude",
-    aggregation: uniqueMeasures.some((kind) =>
-      ["MinAmount", "MaxAmount"].includes(kind),
-    )
-      ? "unique_coordinate_reduction"
-      : "unique_coordinate_sum",
-  };
-}
-
-export function aggregateRequestProgram(
-  query: ReturnType<typeof aggregateQueryIntent>,
-  pageSize: number,
-) {
-  return {
-    languageVersion: 2,
-    function: "facts.cube.aggregate.request",
-    arguments: { query, limits: { pageSize } },
-  };
-}
-
-export function aggregateReadProgram(
-  queryId: string,
-  pageSize: number,
-  cursor?: string | null,
-) {
-  return {
-    languageVersion: 2,
-    function: "facts.cube.aggregate.read",
-    arguments: { queryId, pageSize, ...(cursor ? { cursor } : {}) },
-  };
-}
-
 export function buildWritebackProgram(
   kind: "numeric" | "text",
   operation: "set" | "add" | "clear",
@@ -962,6 +848,77 @@ export function cellValue(cell?: CubeCell) {
   return cell.text === "" ? "“”" : cell.text;
 }
 
+// Spacing belongs to presentation. The text nodes retain every original digit,
+// sign and decimal place for selection, accessibility and exact inspection.
+export function ExactGridNumber({ value }: { value: string }) {
+  const parts = /^([+-]?)(\d+)(\.\d+)?$/.exec(value);
+  if (!parts) return <>{value}</>;
+  const groups: string[] = [];
+  let offset = parts[2].length % 3 || 3;
+  groups.push(parts[2].slice(0, offset));
+  for (; offset < parts[2].length; offset += 3)
+    groups.push(parts[2].slice(offset, offset + 3));
+  return (
+    <span className="grid-exact-number">
+      {parts[1]}
+      {groups.map((group, index) => (
+        <span className="grid-digit-group" key={index}>
+          {group}
+        </span>
+      ))}
+      {parts[3] || ""}
+    </span>
+  );
+}
+
+export function GridCellValue({ cell }: { cell?: CubeCell }) {
+  if (cell?.layerValues && cellPresence(cell) === "Separate source values") {
+    return (
+      <span className="grid-source-values">
+        {Object.entries(cell.layerValues).map(([layer, values]) => (
+          <span className="grid-source-layer" key={layer}>
+            <span className="grid-source-name">
+              {layer === "raw" ? "Raw" : "Calculated"}:{" "}
+            </span>
+            <span className="grid-source-value">
+              {values?.map((value, index) => {
+                const numeric =
+                  value.present &&
+                  value.unit !== "text" &&
+                  typeof value.value === "string";
+                const text = layerValueText(value);
+                return (
+                  <span
+                    className="grid-layer-item"
+                    data-kind={numeric ? "numeric" : "text"}
+                    key={index}
+                  >
+                    {numeric ? (
+                      <>
+                        <ExactGridNumber value={value.value!} />
+                        {text.slice(value.value!.length)}
+                      </>
+                    ) : (
+                      text
+                    )}
+                  </span>
+                );
+              })}
+            </span>
+          </span>
+        ))}
+      </span>
+    );
+  }
+  return cell?.kind === "numeric" && typeof cell.amount === "string" ? (
+    <ExactGridNumber value={cell.amount} />
+  ) : cell?.kind === "text" ? (
+    <span className="grid-text-preview">{cellValue(cell)}</span>
+  ) : (
+    <>{cellValue(cell)}</>
+  );
+}
+
 export function cellClass(cell?: CubeCell) {
   if (!cell) return "missing";
   if (cell.kind === "text" && cell.text === "") return "empty-text";
@@ -1014,7 +971,11 @@ export function Analyze({
   targetAnalyticalRead,
   interactionBlocked = false,
   onViewContextChange,
+  onOpenSavedView,
+  onLeaveSavedView,
+  onSavedView,
   onRefreshCatalog,
+  onOpenMemberLists,
   onRequestTransition = (action) => action(),
 }: {
   app?: ApplicationSummary;
@@ -1026,23 +987,32 @@ export function Analyze({
   targetAnalyticalRead?: AnalyticalRead;
   interactionBlocked?: boolean;
   onViewContextChange?: (context: SavedViewContext | null) => void;
-  onRefreshCatalog?: () => Promise<ApplicationCatalog>;
+  onOpenSavedView?: (
+    view: Pick<SavedViewContext, "viewId" | "analyticalRead">,
+  ) => void;
+  onLeaveSavedView?: () => void;
+  onSavedView?: (
+    view: Pick<SavedViewContext, "viewId" | "analyticalRead">,
+  ) => boolean;
+  onOpenMemberLists?: (
+    reference?: GridMemberListReference,
+    returnView?: SavedViewContext,
+  ) => void;
+  onRefreshCatalog?: (
+    signal?: AbortSignal,
+    background?: boolean,
+  ) => Promise<ApplicationCatalog>;
   onRequestTransition?: (action: () => void) => void;
 }) {
   const scope = app
     ? { workspaceId: app.workspaceId, applicationId: app.applicationId }
     : null;
-  const catalogueContext = JSON.stringify([
+  const catalogueContext = dataViewNavigationOwner(app, catalog, subject);
+  const viewPrincipalContext = JSON.stringify([
     app?.workspaceId,
     app?.applicationId,
     subject,
-    catalog?.accessContext,
-    catalog?.applicationAccess,
-    catalog?.revisions.metadata,
-    catalog?.revisions.policy,
-    catalog?.revisions.security,
-    catalog?.revisions.schemaEpoch,
-    Object.keys(catalog?.functions || {}).sort(),
+    catalog?.applicationAccess.issuer,
   ]);
   const currentCatalogueContext = useRef(catalogueContext);
   currentCatalogueContext.current = catalogueContext;
@@ -1061,6 +1031,10 @@ export function Analyze({
   const [rowDimension, setRowDimension] = useState("");
   const [columnDimension, setColumnDimension] = useState("");
   const [layoutOpen, setLayoutOpen] = useState(false);
+  const layoutHeading = useRef<HTMLHeadingElement | null>(null);
+  useLayoutEffect(() => {
+    if (layoutOpen) layoutHeading.current?.focus();
+  }, [layoutOpen]);
   const [pov, setPov] = useState<Record<string, string>>({});
   const [povDialogDimensionId, setPovDialogDimensionId] = useState("");
   const [axisDialogDimensionId, setAxisDialogDimensionId] = useState("");
@@ -1086,17 +1060,22 @@ export function Analyze({
   const [memberCache, setMemberCache] = useState<{
     context: string;
     rows: Record<string, Member[]>;
+    names?: GridMemberNames;
   } | null>(null);
   const memberCatalog = useMemo(
     () => (memberCache?.context === memberContext ? memberCache.rows : {}),
     [memberCache, memberContext],
   );
   const [rows, setRows] = useState<CubeCell[]>([]);
-  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [cursorPaging, setCursorPaging] = useState<CursorPaging | null>(null);
+  // Failed reads discard values and signed cursors. Only a page ordinal may
+  // survive for a retry within the same read intent and authority context.
+  const gridPageRetry = useRef<{ context: string; index: number } | null>(null);
   const [resolvedPage, setResolvedPage] = useState<{
     cells: CubeCell[];
     pageSize: number;
     offset: number;
+    memberOrder: Record<string, string[]>;
   } | null>(null);
   const [source, setSource] = useState("");
   const [resolvedStatus, setResolvedStatus] =
@@ -1106,12 +1085,16 @@ export function Analyze({
   // must preserve the selected policy, including an explicit unavailable one.
   const [selectedReadSemantics, setReadSemantics] =
     useState<GridReadSemantics | null>(null);
-  const defaultReadSemantics: GridReadSemantics = catalog?.functions[
-    "facts.cube.resolved.read"
-  ]
-    ? "own"
-    : "stored";
-  const readSemantics = selectedReadSemantics ?? defaultReadSemantics;
+  const groupAssignedGrid =
+    catalog?.applicationAccess.authorizationModel === "group_assignments";
+  const defaultReadSemantics: GridReadSemantics = groupAssignedGrid
+    ? "stored"
+    : catalog?.functions["facts.cube.resolved.read"]
+      ? "own"
+      : "stored";
+  const readSemantics = groupAssignedGrid
+    ? "stored"
+    : (selectedReadSemantics ?? defaultReadSemantics);
   const [completedRead, setCompletedRead] = useState<{
     context: string;
     plan: GridReadPlan;
@@ -1133,28 +1116,41 @@ export function Analyze({
   const [resolvedBindings, setResolvedBindings] = useState<ResolvedBinding[]>(
     [],
   );
-  const [otherBusy, setBusy] = useState(false);
+  const [bindingReadPending, setBindingReadPending] = useState(false);
+  const [gridBusy, setBusy] = useState(false);
+  const [readInProgress, setReadInProgress] = useState(false);
   const [cellReadBusy, setCellReadBusy] = useState(false);
-  const [aggregatePending, setAggregatePending] = useState<{
-    context: string;
-    token: number;
-    controller: AbortController;
-  } | null>(null);
-  const gridBusy = otherBusy || aggregatePending?.context === catalogueContext;
   const busy = gridBusy || cellReadBusy;
   const [errorRecord, setErrorRecord] = useState<{
     context: string;
     value: string;
+    readContext?: string;
+    code?: string;
   } | null>(null);
   const error =
     errorRecord?.context === catalogueContext ? errorRecord.value : "";
   const setError = (value: string) =>
     setErrorRecord({ context: catalogueContext, value });
+  const modelUpdateFocus = useRef<{
+    definition: string;
+    owner: string;
+    trigger: HTMLElement;
+  } | null>(null);
   const [selectedCell, setSelectedCell] = useState<CubeCell | null>(null);
+  const [detailTarget, setDetailTarget] = useState<{
+    context: string;
+    coordinate: Record<string, string>;
+    origin: HTMLButtonElement;
+  } | null>(null);
+  const detailReturn = useRef<{
+    origin: HTMLButtonElement;
+    from: Element | null;
+  } | null>(null);
   const [cellInspectorOpening, setCellInspectorOpening] = useState(0);
   const cellInspectorHeading = useRef<HTMLHeadingElement | null>(null);
   const cellTrigger = useRef<HTMLButtonElement | null>(null);
   const cellReturn = useRef<HTMLButtonElement | null>(null);
+  const copyReturn = useRef(false);
   const cellReadVersion = useRef(0);
   const cellReadController = useRef<AbortController | null>(null);
   const activeScopeKey = `${app?.workspaceId || ""}:${app?.applicationId || ""}`;
@@ -1165,6 +1161,24 @@ export function Analyze({
       preventScroll: window.innerWidth > 1240,
     });
   }, [cellInspectorOpening]);
+  useEffect(() => {
+    if (!selectedCell) return;
+    const compact = window.matchMedia("(max-width: 1240px)");
+    const changed = () => {
+      const heading = cellInspectorHeading.current;
+      const active = document.activeElement;
+      if (
+        compact.matches &&
+        heading &&
+        (active === document.body ||
+          heading.closest(".analyze-page")?.contains(active)) &&
+        !heading.closest(".cell-inspection-column")?.contains(active)
+      )
+        heading.focus();
+    };
+    compact.addEventListener("change", changed);
+    return () => compact.removeEventListener("change", changed);
+  }, [Boolean(selectedCell)]);
   useEffect(
     () => () => {
       cellReadVersion.current += 1;
@@ -1186,8 +1200,7 @@ export function Analyze({
   const [cellResolved, setCellResolved] = useState(false);
   const [cellEditability, setCellEditability] =
     useState<CellEditability | null>(null);
-  const [reviewed, setReviewed] = useState(false);
-  const [writeResult, setWriteResult] = useState("");
+
   const [inspectorSnapshot, setInspectorSnapshot] = useState<number | null>(
     null,
   );
@@ -1198,17 +1211,7 @@ export function Analyze({
   const [savedGridsAccessFailed, setSavedGridsAccessFailed] = useState(false);
   const [savedGridsContext, setSavedGridsContext] = useState("");
   const canReadSavedGrids = Boolean(catalog?.functions["grid.definition.list"]);
-  const savedGridReadKey = JSON.stringify([
-    app?.workspaceId,
-    app?.applicationId,
-    catalog?.accessContext,
-    catalog?.applicationAccess.issuer,
-    subject,
-    catalog?.revisions.metadata,
-    catalog?.revisions.policy,
-    catalog?.revisions.security,
-    canReadSavedGrids,
-  ]);
+  const savedGridReadKey = catalogueContext;
   const currentSavedGridReadKey = useRef(savedGridReadKey);
   currentSavedGridReadKey.current = savedGridReadKey;
   const savedGridReadController = useRef<AbortController | null>(null);
@@ -1222,11 +1225,92 @@ export function Analyze({
   const readingSavedGrids =
     canReadSavedGrids &&
     (savedGridsLoading || savedGridsContext !== savedGridReadKey);
-  const [selectedSavedGrid, setSelectedSavedGrid] = useState("");
+  const [navigationMemory, setNavigationMemory] =
+    useDataViewNavigation(catalogueContext);
+  const selectedSavedGrid = navigationMemory.selectedId;
+  const setSelectedSavedGrid = (update: SetStateAction<string>) =>
+    setNavigationMemory((current) => ({
+      ...current,
+      selectedId:
+        typeof update === "function" ? update(current.selectedId) : update,
+    }));
+  // Retain only a navigation reference. Current catalogue and data reads own
+  // the result; never keep cells, definitions, drafts or execution state here.
+  const navigationReturn = useRef({
+    owner: catalogueContext,
+    value: navigationMemory,
+    done: false,
+  });
+  if (navigationReturn.current.owner !== catalogueContext)
+    navigationReturn.current = {
+      owner: catalogueContext,
+      value: navigationMemory,
+      done: false,
+    };
+  const [viewLibraryOpen, setViewLibraryOpen] = useState(true);
+  const [memberLabelMode, setMemberLabelMode] = useState<"name" | "code">(
+    "name",
+  );
+  const memberNames = useMemo(() => {
+    const names =
+      memberCache?.context === memberContext ? memberCache.names : {};
+    return {
+      ...names,
+      ...Object.fromEntries(
+        Object.entries(memberCatalog).map(([dimensionId, members]) => [
+          dimensionId,
+          Object.fromEntries(
+            members.map((member) => [member.member_id, member.name]),
+          ),
+        ]),
+      ),
+    };
+  }, [memberCatalog, memberCache, memberContext]);
+  const gridMemberName = (dimensionId: string, memberId: string) =>
+    memberNames[dimensionId]?.[memberId] || memberId;
+  const gridMemberLabel = (dimensionId: string, memberId: string) =>
+    memberLabelMode === "name"
+      ? gridMemberName(dimensionId, memberId)
+      : memberId;
   const [savedGridId, setSavedGridId] = useState("");
   const [savedGridName, setSavedGridName] = useState("");
+  const [savedGridBaseline, setSavedGridBaseline] = useState<{
+    gridId: string;
+    stateToken: string;
+  } | null>(null);
+  const currentSavedGridBaseline = useRef(savedGridBaseline);
+  currentSavedGridBaseline.current = savedGridBaseline;
+  const [viewComponentInstance] = useState(() => crypto.randomUUID());
+  const currentSavedGridId = useRef(savedGridId);
+  currentSavedGridId.current = savedGridId;
+  const viewIdentityGeneration = useRef(0);
   const [savedGridTouched, setSavedGridTouched] = useState(false);
+  const [viewNamingOpen, setViewNamingOpen] = useState(false);
   const [savedGridResult, setSavedGridResult] = useState("");
+  const [pendingViewSave, setPendingViewSave] =
+    useState<PendingViewSave | null>(null);
+  const viewSaveOwner = JSON.stringify([
+    catalog?.applicationAccess.issuer,
+    subject,
+  ]);
+  const currentPendingViewSave =
+    pendingViewSave?.owner === viewSaveOwner &&
+    pendingViewSave.packet.body.workspaceId === scope?.workspaceId &&
+    pendingViewSave.packet.body.applicationId === scope?.applicationId
+      ? pendingViewSave
+      : null;
+  const viewSaveRecovery = usePreservedDraft(
+    scope?.workspaceId || "none",
+    scope?.applicationId || "none",
+    "grid-view-save-recovery",
+    "Unconfirmed saved view",
+    Boolean(currentPendingViewSave),
+    { pending: currentPendingViewSave },
+    (draft) => setPendingViewSave(draft.pending),
+  );
+  const viewLibraryButton = useRef<HTMLButtonElement | null>(null);
+  const saveViewDetails = useRef<HTMLDetailsElement | null>(null);
+  const saveViewNameInput = useRef<HTMLInputElement | null>(null);
   const viewMutationSequence = useRef(0);
   const pendingViewMutation = useRef<number | null>(null);
   useEffect(() => {
@@ -1270,71 +1354,53 @@ export function Analyze({
     targetViewDigest,
     targetAnalyticalRead,
   });
+  const linkedViewRead = useRef<AbortController | null>(null);
+  const previousLinkedView = useRef<{
+    request: string;
+    principal: string;
+  } | null>(null);
+  const [changedLinkedView, setChangedLinkedView] = useState<{
+    request: string;
+    authority: string;
+    grid: SavedGrid;
+  } | null>(null);
   const [openedGridReference, setOpenedGridReference] = useState<{
     viewId: string;
     viewDigest: string;
+    stateToken: string;
+    owner: string;
     definition: string;
     authority: string;
     requestedContext: string;
   } | null>(null);
+  const [pendingGridRead, setPendingGridRead] = useState<{
+    sequence: number;
+    kind: "open" | "apply" | "selection" | "access";
+    intent?: string;
+    catalogueContext: string;
+    gridId?: string;
+    digest?: string;
+    definition?: string;
+  } | null>(null);
+  const accessRetry = useRef<{
+    intent: string;
+    controller: AbortController;
+  } | null>(null);
+  const [checkingAccessIntent, setCheckingAccessIntent] = useState<
+    string | null
+  >(null);
+  const [accessCheckResult, setAccessCheckResult] = useState<{
+    intent: string;
+    message: string;
+  } | null>(null);
+  const gridReadSequence = useRef(0);
+  const consumedGridRead = useRef(0);
   const [calculationContext, setCalculationContext] = useState<{
     resultKey: string;
     resultStateToken: string;
     inputsMatch: boolean;
     accountingStatus?: string;
   } | null>(null);
-  const [aggregateMeasures, setAggregateMeasures] = useState<
-    AggregateMeasure[]
-  >(["SumAmount", "CountPresent"]);
-  const [aggregatePageSize, setAggregatePageSize] = useState(100);
-  const [aggregateReviewedIntent, setAggregateReviewed] = useState<
-    string | null
-  >(null);
-  const [aggregateQueryState, setAggregateQueryState] =
-    useState<AggregateQueryState | null>(null);
-  const aggregateOwner = JSON.stringify([
-    app?.workspaceId,
-    app?.applicationId,
-    catalog?.applicationAccess.issuer,
-    subject,
-  ]);
-  const aggregateQuery =
-    aggregateQueryState?.owner === aggregateOwner ? aggregateQueryState : null;
-  const aggregateObservation =
-    aggregateQuery?.context === catalogueContext ? aggregateQuery : null;
-  const aggregateQueryId = aggregateQuery?.queryId || "";
-  const aggregateStatus = aggregateObservation?.status || "";
-  const aggregateRows = aggregateObservation?.rows || [];
-  const aggregateCursor = aggregateObservation?.cursor || null;
-  const aggregateStateRead = aggregateObservation?.stateRead || false;
-  const [aggregateCancelReviewed, setAggregateCancelReviewed] = useState(false);
-  const aggregateRequestSequence = useRef(0);
-  const pendingAggregateRequest = useRef<{
-    context: string;
-    token: number;
-    controller: AbortController;
-  } | null>(null);
-  useEffect(() => {
-    // Release only the departed authority's HTTP/presentation owner. This
-    // does not cancel the durable query or issue another request to the server.
-    if (currentCatalogueContext.current !== catalogueContext) return;
-    const pending = pendingAggregateRequest.current;
-    if (pending && pending.context !== catalogueContext) {
-      pending.controller.abort();
-      pendingAggregateRequest.current = null;
-      setAggregatePending((current) => (current === pending ? null : current));
-    }
-    setAggregateReviewed(null);
-    setAggregateCancelReviewed(false);
-  }, [catalogueContext]);
-  useEffect(
-    () => () => {
-      pendingAggregateRequest.current?.controller.abort();
-      pendingAggregateRequest.current = null;
-    },
-    [],
-  );
-  const [presentation, setPresentation] = useState<AnalyzePresentation>("grid");
   const densityStorageKey =
     app && subject
       ? gridDensityStorageKey(subject, app.workspaceId, app.applicationId)
@@ -1342,60 +1408,6 @@ export function Analyze({
   const [gridDensity, setGridDensity] = useState<"comfortable" | "compact">(
     () => readGridDensity(densityStorageKey),
   );
-  const [genericState, setGenericState] = useState<{
-    context: string;
-    tables: GenericTable[];
-    tableId: string;
-    rows: GenericFactRow[];
-    cursor: string | null;
-    snapshot: number | null;
-  } | null>(null);
-  const currentGenericState =
-    genericState?.context === catalogueContext ? genericState : null;
-  const genericTables = currentGenericState?.tables || [];
-  const selectedGenericTable = currentGenericState?.tableId || "";
-  const genericRows = currentGenericState?.rows || [];
-  const genericCursor = currentGenericState?.cursor || null;
-  const genericSnapshot = currentGenericState?.snapshot ?? null;
-  const genericReadContext = JSON.stringify([
-    catalogueContext,
-    presentation,
-    selectedGenericTable,
-  ]);
-  const currentGenericReadContext = useRef(genericReadContext);
-  currentGenericReadContext.current = genericReadContext;
-  const genericReadController = useRef<{
-    context: string;
-    controller: AbortController;
-  } | null>(null);
-  const genericReadVersion = useRef(0);
-  function cancelGenericRead(expectedContext?: string) {
-    const pending = genericReadController.current;
-    if (expectedContext !== undefined && pending?.context !== expectedContext)
-      return;
-    genericReadVersion.current += 1;
-    if (pending) {
-      pending.controller.abort();
-      genericReadController.current = null;
-      setBusy(false);
-    }
-  }
-  function choosePresentation(next: AnalyzePresentation) {
-    cancelGenericRead();
-    setPresentation(next);
-  }
-  useEffect(() => {
-    const pending = genericReadController.current;
-    if (
-      currentGenericReadContext.current === genericReadContext &&
-      pending &&
-      pending.context !== genericReadContext
-    )
-      cancelGenericRead(pending.context);
-    // A current read can start as the new table is committed, before the
-    // previous context's passive cleanup. Cancel only that departed owner.
-    return () => cancelGenericRead(genericReadContext);
-  }, [genericReadContext]);
   const mutationIntentKey = useStableMutationIntentKey("grid-ui");
   useUnsavedWork(
     `analyze:${app?.workspaceId || "none"}:${app?.applicationId || "none"}`,
@@ -1429,39 +1441,39 @@ export function Analyze({
     setResolvedBindingId("");
     setResolvedBindingStateToken("");
     setResolvedBindings([]);
-    setNextCursor(null);
+    setBindingReadPending(false);
+    setCursorPaging(null);
     setResolvedPage(null);
     setSelectedCell(null);
     setWriteValue("");
     setWriteTouched(false);
-    setReviewed(false);
-    setWriteResult("");
+
     setResolvedChangeIds({ numeric: "", text: "" });
     setCellResolved(false);
     setCellEditability(null);
     setCellReadBusy(false);
     setBusy(false);
+    setReadInProgress(false);
     setError("");
     setPov({});
     setPovDialogDimensionId("");
     setAxisDialogDimensionId("");
     setAxisSelections({});
     setAxisSelectionSummaries({});
-    setGenericState(null);
     setSavedGrids([]);
+    setViewLibraryOpen(true);
+    setMemberLabelMode("name");
     setSavedGridsRead(false);
-    setSelectedSavedGrid("");
     setSavedGridId("");
     setSavedGridName("");
+    setSavedGridBaseline(null);
     setSavedGridTouched(false);
     setSavedGridResult("");
+    setPendingViewSave(null);
     setOpenedGridDefinition(null);
+    setPendingGridRead(null);
+    viewIdentityGeneration.current += 1;
     setCalculationContext(null);
-    setAggregateMeasures(["SumAmount", "CountPresent"]);
-    setAggregatePageSize(100);
-    setAggregateReviewed(null);
-    setAggregateQueryState(null);
-    setAggregateCancelReviewed(false);
   }, [app?.workspaceId, app?.applicationId]);
 
   useEffect(() => {
@@ -1472,12 +1484,22 @@ export function Analyze({
     if (!scope || !catalog?.functions["metadata.dimension.list"]) return;
     const controller = new AbortController();
     readAllDimensions(scope, controller.signal)
-      .then((result) => {
+      .then(async (result) => {
         if (
           controller.signal.aborted ||
           currentCatalogueContext.current !== catalogueContext
         )
           return;
+        if (
+          onRefreshCatalog &&
+          result.metadataRevision !== catalog.revisions.metadata
+        ) {
+          // A model edit can precede the shell's periodic catalogue read.
+          // Synchronize through the server before exposing layout or pickers;
+          // never splice a newer revision into an older authority snapshot.
+          await onRefreshCatalog(controller.signal, true);
+          return;
+        }
         setMetadataSnapshot({ context: catalogueContext, ...result });
       })
       .catch((reason: Error) => {
@@ -1497,49 +1519,58 @@ export function Analyze({
       readSemantics !== "effective" ||
       openedGridDefinition !== null ||
       !catalog?.functions["facts.cube.resolved.binding.list"]
-    )
+    ) {
+      setBindingReadPending(false);
       return;
+    }
     const controller = new AbortController();
-    readProgram<{ bindings: ResolvedBinding[] }>(
-      scope,
-      "facts.cube.resolved.binding.list",
-      { limit: 100 },
-      controller.signal,
-    )
+    setBindingReadPending(true);
+    setResolvedBindings([]);
+    setResolvedBindingId("");
+    setResolvedBindingStateToken("");
+    collectAllContinuations<
+      { bindings: ResolvedBinding[]; nextAfterBindingId: string | null },
+      ResolvedBinding
+    >({
+      label: "Effective bindings",
+      readPage: async (cursor) => {
+        controller.signal.throwIfAborted();
+        const page = await readProgram<{
+          bindings: ResolvedBinding[];
+          nextAfterBindingId: string | null;
+        }>(
+          scope,
+          "facts.cube.resolved.binding.list",
+          { limit: 100, ...(cursor ? { afterBindingId: cursor } : {}) },
+          controller.signal,
+        );
+        controller.signal.throwIfAborted();
+        return page;
+      },
+      rows: (page) => page.bindings,
+      nextCursor: (page) => page.nextAfterBindingId,
+      rowIdentity: (binding) => binding.bindingId,
+    })
       .then((value) => {
         if (controller.signal.aborted) return;
-        setResolvedBindings(value.bindings);
-        if (value.bindings[0]) {
-          setResolvedBindingId(value.bindings[0].bindingId);
-          setResolvedBindingStateToken(value.bindings[0].stateToken);
+        setResolvedBindings(value.rows);
+        if (value.rows[0]) {
+          setResolvedBindingId(value.rows[0].bindingId);
+          setResolvedBindingStateToken(value.rows[0].stateToken);
         }
       })
       .catch(() => {
         if (!controller.signal.aborted) setResolvedBindings([]);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBindingReadPending(false);
       });
     return () => controller.abort();
   }, [
-    app?.workspaceId,
-    app?.applicationId,
+    catalogueContext,
     readSemantics,
     Boolean(openedGridDefinition),
     Boolean(catalog?.functions["facts.cube.resolved.binding.list"]),
-  ]);
-
-  useEffect(
-    () => setReviewed(false),
-    [writeKind, writeOperation, writeValue, expectedChangeId, selectedCell],
-  );
-
-  useEffect(() => {
-    setAggregateReviewed(null);
-    setAggregateCancelReviewed(false);
-  }, [
-    rowDimension,
-    columnDimension,
-    pov,
-    aggregateMeasures,
-    aggregatePageSize,
   ]);
 
   const activeRowDimensions = openedGridDefinition
@@ -1581,7 +1612,7 @@ export function Analyze({
       return `${selector.memberIds.length} selected ${selector.memberIds.length === 1 ? "member" : "members"}`;
     if (selector.kind === "hierarchy")
       return `${selector.operator.replace("_", " ")} hierarchy selection`;
-    if (selector.kind === "member_list") return "Governed member list";
+    if (selector.kind === "member_list") return "Saved member list";
     if (selector.kind === "attribute") return "Attribute-based selection";
     return "Dynamic member expression";
   }
@@ -1614,6 +1645,21 @@ export function Analyze({
     };
   }
 
+  function currentViewDraft(
+    definition: SavedGridDefinition,
+  ): SavedGridDefinition {
+    // A deliberate edit starts a new pinned intent in the editor's metadata
+    // context. Opening/reading a saved view never rewrites its authored revision.
+    return {
+      ...definition,
+      selection: {
+        ...definition.selection,
+        metadataRevision:
+          metadataRevision ?? definition.selection.metadataRevision,
+      },
+    };
+  }
+
   function applyCanonicalLayout(
     layout: SavedGridDefinition["layout"],
     focusDimension?: string,
@@ -1627,7 +1673,7 @@ export function Analyze({
         viewAuthoring.current.version !== version
       )
         return;
-      const definition = { ...openedGridDefinition, layout };
+      const definition = currentViewDraft({ ...openedGridDefinition, layout });
       if (focusDimension)
         layoutFocus.current = {
           dimensionId: focusDimension,
@@ -1640,7 +1686,6 @@ export function Analyze({
       setSavedGridTouched(true);
       setSavedGridResult("");
       setWriteTouched(false);
-      setReviewed(false);
     };
     if (writeTouched) onRequestTransition(apply);
     else apply();
@@ -1695,19 +1740,17 @@ export function Analyze({
       layout[role][destination],
       layout[role][index],
     ];
-    applyCanonicalLayout(layout);
+    applyCanonicalLayout(layout, layout[role][destination]);
   }
-  const gridReadContext = JSON.stringify([
-    catalogueContext,
+  // A retry may adopt fresh permissions, but never a different user, view or
+  // selection. Count A → B → A edits too; equality cannot revive an old retry.
+  const readSelection = JSON.stringify([
     activeScopeKey,
     subject,
     catalog?.applicationAccess.issuer,
-    catalog?.applicationAccess.role,
-    catalog?.revisions.security,
-    catalog?.revisions.metadata,
-    catalog?.revisions.policy,
-    metadataRevision,
+    viewIdentityGeneration.current,
     openedGridDefinition,
+    savedGridBaseline,
     rowDimension,
     columnDimension,
     pov,
@@ -1716,8 +1759,41 @@ export function Analyze({
     resolvedBindingId,
     resolvedBindingStateToken,
   ]);
+  const readIntent = useRef({ selection: readSelection, version: 0 });
+  if (readIntent.current.selection !== readSelection)
+    readIntent.current = {
+      selection: readSelection,
+      version: readIntent.current.version + 1,
+    };
+  const gridReadIntent = JSON.stringify([
+    readIntent.current.version,
+    readSelection,
+  ]);
+  const currentGridReadIntent = useRef(gridReadIntent);
+  currentGridReadIntent.current = gridReadIntent;
+  const gridReadContext = JSON.stringify([
+    catalogueContext,
+    metadataRevision,
+    gridReadIntent,
+  ]);
+  useEffect(
+    () => () => {
+      if (accessRetry.current?.intent === gridReadIntent) {
+        accessRetry.current.controller.abort();
+        accessRetry.current = null;
+      }
+    },
+    [gridReadIntent],
+  );
   const activeGridReadContext = useRef(gridReadContext);
   activeGridReadContext.current = gridReadContext;
+  const responseReadFailure =
+    error && errorRecord?.readContext === gridReadContext
+      ? gridReadFailure(errorRecord.code, error)
+      : null;
+  const canOpenMemberLists = Boolean(
+    onOpenMemberLists && catalog?.functions["metadata.member_list.list"],
+  );
   const layoutSuggestionContext = JSON.stringify([
     gridReadContext,
     dimensions.map(({ dimension_id, name, model_role, status }) => [
@@ -1735,38 +1811,152 @@ export function Analyze({
     gridReadController.current?.pending &&
     gridReadController.current.context === gridReadContext;
   let plannedRead: GridReadPlan | null = null;
+  const currentSavedViewRead =
+    (
+      catalog?.functions["facts.cube.resolved.read"] as
+        | { currentSavedViewRead?: string }
+        | undefined
+    )?.currentSavedViewRead === "openepm-saved-view-read-v1";
+  const exactSavedView =
+    openedGridReference &&
+    openedGridDefinition &&
+    savedGridBaseline &&
+    openedGridReference.owner === viewPrincipalContext &&
+    openedGridReference.requestedContext === requestedViewContext &&
+    openedGridReference.definition === JSON.stringify(openedGridDefinition) &&
+    savedGridBaseline.gridId === openedGridReference.viewId &&
+    savedGridBaseline.stateToken === openedGridReference.stateToken
+      ? {
+          gridId: savedGridBaseline.gridId,
+          stateToken: savedGridBaseline.stateToken,
+          canonicalDigest: openedGridReference.viewDigest,
+        }
+      : undefined;
   let readUnavailable = "";
-  try {
-    plannedRead = gridReadPlan({
-      view: openedGridDefinition,
-      semantics: readSemantics,
-      pov,
-      hasNativeSelection: hasCustomAxisSelection,
-      bindingId: resolvedBindingId,
-      bindingStateToken: resolvedBindingStateToken,
-      canonicalViewRead:
-        (
-          catalog?.functions["facts.cube.resolved.read"] as
-            | { canonicalViewRead?: string }
-            | undefined
-        )?.canonicalViewRead === "openepm-cube-view-read-v1",
-    });
-    if (
-      plannedRead.kind !== "stored" &&
-      !catalog?.functions[plannedRead.function]
-    )
+  // Group-assigned saved views require the canonical read. Its absence from
+  // authorized discovery is an access restriction, not an older wire format.
+  let readAccessUnavailable = Boolean(
+    catalog &&
+      groupAssignedGrid &&
+      openedGridDefinition &&
+      !catalog.functions["facts.cube.resolved.read"],
+  );
+  if (!readAccessUnavailable)
+    try {
+      plannedRead = gridReadPlan({
+        view: openedGridDefinition,
+        semantics: readSemantics,
+        pov,
+        hasNativeSelection: hasCustomAxisSelection,
+        bindingId: resolvedBindingId,
+        bindingStateToken: resolvedBindingStateToken,
+        currentSavedViewRead,
+        savedView: exactSavedView,
+        canonicalViewRead:
+          (
+            catalog?.functions["facts.cube.resolved.read"] as
+              | { canonicalViewRead?: string }
+              | undefined
+          )?.canonicalViewRead === "openepm-cube-view-read-v1",
+      });
+      if (catalog && !catalog.functions[plannedRead.function])
+        readUnavailable =
+          "This read is not available in the current application context.";
+    } catch (reason) {
       readUnavailable =
-        "This read is not available in the current application context.";
-  } catch (reason) {
-    readUnavailable =
-      reason instanceof Error
-        ? reason.message
-        : "This view cannot be read exactly.";
-  }
+        reason instanceof Error
+          ? reason.message
+          : "This view cannot be read exactly.";
+    }
   if (!catalog) readUnavailable = "Checking grid availability…";
-  else if (!catalog.functions["metadata.dimension.list"])
+  else if (
+    bindingReadPending &&
+    readSemantics === "effective" &&
+    !openedGridDefinition
+  )
+    readUnavailable = "Loading effective bindings…";
+  else if (!catalog.functions["metadata.dimension.list"]) {
     readUnavailable =
       "Model metadata is not available in the current application context.";
+    readAccessUnavailable = Boolean(groupAssignedGrid && openedGridDefinition);
+  } else if (
+    groupAssignedGrid &&
+    openedGridDefinition &&
+    openedGridDefinition.dataSource.kind !== "raw"
+  ) {
+    readAccessUnavailable = false;
+    readUnavailable =
+      "This application can read saved views from stored raw values only.";
+  }
+  if (readAccessUnavailable) readUnavailable = "View access unavailable";
+  const checkingAccess =
+    checkingAccessIntent === gridReadIntent ||
+    (pendingGridRead?.kind === "access" &&
+      pendingGridRead.intent === gridReadIntent);
+  const savedViewModelChanged = Boolean(
+    openedGridDefinition &&
+      metadataRevision !== null &&
+      openedGridDefinition.selection.metadataRevision !== metadataRevision,
+  );
+  const readFailure =
+    readAccessUnavailable || checkingAccess
+      ? gridReadFailure("APPLICATION_ACTION_REQUIRED", "")
+      : responseReadFailure ||
+        (savedViewModelChanged &&
+        !loadedRead &&
+        !(plannedRead?.kind === "canonical" && plannedRead.savedView)
+          ? gridReadFailure("CUBE_SELECTION_METADATA_STALE", "")
+          : null);
+  const accessCheckMessage =
+    accessCheckResult?.intent === gridReadIntent
+      ? accessCheckResult.message
+      : "";
+
+  async function retryViewAccess() {
+    if (
+      !app ||
+      !onRefreshCatalog ||
+      interactionBlocked ||
+      checkingAccess ||
+      busy ||
+      readInProgress ||
+      accessRetry.current
+    )
+      return;
+    const intent = gridReadIntent;
+    const attempt = { intent, controller: new AbortController() };
+    accessRetry.current = attempt;
+    setCheckingAccessIntent(intent);
+    setAccessCheckResult(null);
+    const current = () =>
+      mounted.current &&
+      !attempt.controller.signal.aborted &&
+      accessRetry.current === attempt &&
+      currentGridReadIntent.current === intent;
+    try {
+      const fresh = await onRefreshCatalog(attempt.controller.signal, true);
+      if (!current()) return;
+      // The normal read effect waits for this catalogue and its metadata. Do
+      // not call scan() with the old closure after refreshing permissions.
+      setPendingGridRead({
+        sequence: ++gridReadSequence.current,
+        kind: "access",
+        intent,
+        catalogueContext: dataViewNavigationOwner(app, fresh, subject),
+      });
+    } catch (reason) {
+      if (current())
+        setAccessCheckResult({
+          intent,
+          message: `Unable to check access. ${reason instanceof Error ? reason.message : "Try again."}`,
+        });
+    } finally {
+      if (accessRetry.current === attempt) {
+        accessRetry.current = null;
+        setCheckingAccessIntent(null);
+      }
+    }
+  }
   function cancelLayoutSuggestion(expectedContext: string) {
     const pending = layoutSuggestionController.current;
     if (pending?.context !== expectedContext) return;
@@ -1791,7 +1981,7 @@ export function Analyze({
     gridReadVersion.current += 1;
     read.controller.abort();
     gridReadController.current = null;
-    if (read.pending && mounted.current) setBusy(false);
+    if (read.pending && mounted.current) setReadInProgress(false);
   }
   function cancelCellRead() {
     cellReadVersion.current += 1;
@@ -1801,8 +1991,9 @@ export function Analyze({
   }
   function clearGridSnapshot() {
     cancelCellRead();
+    gridPageRetry.current = null;
     setRows([]);
-    setNextCursor(null);
+    setCursorPaging(null);
     setResolvedPage(null);
     setSource("");
     setResolvedStatus(null);
@@ -1856,6 +2047,7 @@ export function Analyze({
       );
     setMemberCache((current) => ({
       context: memberContext,
+      names: current?.context === memberContext ? current.names : undefined,
       rows: {
         ...(current?.context === memberContext ? current.rows : {}),
         [dimensionId]: members,
@@ -1901,180 +2093,63 @@ export function Analyze({
     selector: CubeSelector,
     displaySummary: string,
   ) {
-    setAxisSelections((current) => ({ ...current, [dimensionId]: selector }));
-    setAxisSelectionSummaries((current) => ({
-      ...current,
-      [dimensionId]: displaySummary,
-    }));
-    setOpenedGridDefinition((current) =>
-      current
-        ? {
-            ...current,
-            selection: {
-              ...current.selection,
-              dimensions: current.selection.dimensions.map((dimension) =>
-                dimension.dimensionId === dimensionId
-                  ? { ...dimension, include: selector }
-                  : dimension,
-              ),
-            },
-          }
-        : current,
-    );
-    setCalculationContext(null);
-    if (openedGridDefinition) setSavedGridTouched(true);
-    setRows([]);
-    setResolvedPage(null);
-    setAxisDialogDimensionId("");
+    changeGridContext(() => {
+      setAxisSelections((current) => ({ ...current, [dimensionId]: selector }));
+      setAxisSelectionSummaries((current) => ({
+        ...current,
+        [dimensionId]: displaySummary,
+      }));
+      setOpenedGridDefinition((current) =>
+        current
+          ? currentViewDraft({
+              ...current,
+              selection: {
+                ...current.selection,
+                dimensions: current.selection.dimensions.map((dimension) =>
+                  dimension.dimensionId === dimensionId
+                    ? { ...dimension, include: selector }
+                    : dimension,
+                ),
+              },
+            })
+          : current,
+      );
+      setCalculationContext(null);
+      if (openedGridDefinition) setSavedGridTouched(true);
+      setRows([]);
+      setResolvedPage(null);
+      setAxisDialogDimensionId("");
+      if (!layoutOpen) queueGridRead("selection");
+    });
   }
 
   function applyPovMember(dimensionId: string, memberId: string) {
-    setPov((current) => ({ ...current, [dimensionId]: memberId }));
-    setOpenedGridDefinition((current) =>
-      current
-        ? {
-            ...current,
-            selection: {
-              ...current.selection,
-              dimensions: current.selection.dimensions.map((dimension) =>
-                dimension.dimensionId === dimensionId
-                  ? {
-                      ...dimension,
-                      include: { kind: "member", memberId },
-                      exclude: null,
-                    }
-                  : dimension,
-              ),
-            },
-          }
-        : current,
-    );
-    setCalculationContext(null);
-    if (openedGridDefinition) setSavedGridTouched(true);
-    setPovDialogDimensionId("");
-  }
-
-  async function openGenericFacts() {
-    if (!scope || !catalog?.functions["facts.generic.table.list"]) return;
-    const version = ++genericReadVersion.current;
-    genericReadController.current?.controller.abort();
-    const controller = new AbortController();
-    genericReadController.current = { context: genericReadContext, controller };
-    const current = () =>
-      !controller.signal.aborted &&
-      genericReadVersion.current === version &&
-      currentGenericReadContext.current === genericReadContext;
-    setBusy(true);
-    setError("");
-    try {
-      const collected = await collectGenericTables((afterTableId) => {
-        if (!current())
-          throw new DOMException("Table read cancelled", "AbortError");
-        return readProgram<GenericTablePage>(
-          scope,
-          "facts.generic.table.list",
-          genericTableListArguments(afterTableId),
-          controller.signal,
-        );
-      });
-      if (!current()) return;
-      const tables = collected.rows.filter(
-        (table) => table.status === "Active",
+    changeGridContext(() => {
+      setPov((current) => ({ ...current, [dimensionId]: memberId }));
+      setOpenedGridDefinition((current) =>
+        current
+          ? currentViewDraft({
+              ...current,
+              selection: {
+                ...current.selection,
+                dimensions: current.selection.dimensions.map((dimension) =>
+                  dimension.dimensionId === dimensionId
+                    ? {
+                        ...dimension,
+                        include: { kind: "member", memberId },
+                        exclude: null,
+                      }
+                    : dimension,
+                ),
+              },
+            })
+          : current,
       );
-      setGenericState({
-        context: catalogueContext,
-        tables,
-        tableId: tables.some((table) => table.table_id === selectedGenericTable)
-          ? selectedGenericTable
-          : tables[0]?.table_id || "",
-        rows: [],
-        cursor: null,
-        snapshot: null,
-      });
-      setPresentation("generic");
-    } catch (reason) {
-      if (!current()) return;
-      setGenericState(null);
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to read generic-fact tables",
-      );
-    } finally {
-      if (current()) {
-        genericReadController.current = null;
-        setBusy(false);
-      }
-    }
-  }
-
-  async function readGenericFacts(cursor?: string | null) {
-    if (
-      !scope ||
-      !selectedGenericTable ||
-      !catalog?.functions["facts.generic.value.snapshot.scan"]
-    )
-      return;
-    const version = ++genericReadVersion.current;
-    genericReadController.current?.controller.abort();
-    const controller = new AbortController();
-    genericReadController.current = { context: genericReadContext, controller };
-    const current = () =>
-      !controller.signal.aborted &&
-      genericReadVersion.current === version &&
-      currentGenericReadContext.current === genericReadContext;
-    setBusy(true);
-    setError("");
-    try {
-      const page = await readProgram<GenericFactPage>(
-        scope,
-        "facts.generic.value.snapshot.scan",
-        genericSnapshotArguments(selectedGenericTable, cursor),
-        controller.signal,
-      );
-      if (!current()) return;
-      setGenericState((state) =>
-        state?.context === catalogueContext &&
-        state.tableId === selectedGenericTable
-          ? {
-              ...state,
-              rows: cursor ? [...state.rows, ...page.rows] : page.rows,
-              cursor: page.nextCursor || null,
-              snapshot: page.snapshotRevision,
-            }
-          : state,
-      );
-    } catch (reason) {
-      if (!current()) return;
-      const tableAccessUnconfirmed =
-        reason instanceof ApiError &&
-        (reason.kind === "authorization" ||
-          [
-            "GENERIC_FACT_READ_AUTHORIZATION_STALE",
-            "FACT_TABLE_UNAVAILABLE",
-            "STALE_METADATA_REVISION",
-          ].includes(reason.code));
-      setGenericState((state) => {
-        if (
-          state?.context !== catalogueContext ||
-          state.tableId !== selectedGenericTable
-        )
-          return state;
-        return tableAccessUnconfirmed
-          ? null
-          : { ...state, rows: [], cursor: null, snapshot: null };
-      });
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to read generic facts",
-      );
-    } finally {
-      if (current()) {
-        genericReadController.current = null;
-        setBusy(false);
-      }
-    }
+      setCalculationContext(null);
+      if (openedGridDefinition) setSavedGridTouched(true);
+      setPovDialogDimensionId("");
+      if (!layoutOpen) queueGridRead("selection");
+    });
   }
 
   async function suggestLayout() {
@@ -2155,83 +2230,85 @@ export function Analyze({
     }
   }
 
-  const readSavedGrids = useCallback(async () => {
-    if (
-      !app?.workspaceId ||
-      !app.applicationId ||
-      !canReadSavedGrids ||
-      currentSavedGridReadKey.current !== savedGridReadKey
-    )
-      return;
-    savedGridReadController.current?.abort();
-    const controller = new AbortController();
-    savedGridReadController.current = controller;
-    const requestVersion = ++savedGridReadVersion.current;
-    const isCurrent = () =>
-      !controller.signal.aborted &&
-      requestVersion === savedGridReadVersion.current &&
-      currentSavedGridReadKey.current === savedGridReadKey;
-    setSavedGridsContext(savedGridReadKey);
-    setSavedGridsLoading(true);
-    setSavedGridsError("");
-    try {
-      let collectionToken: string | undefined;
-      const collected = await collectSavedGrids(async (afterGridId) => {
-        if (!isCurrent())
-          throw new DOMException("Saved view read cancelled", "AbortError");
-        const page = await readProgram<SavedGridPage>(
-          { workspaceId: app.workspaceId, applicationId: app.applicationId },
-          "grid.definition.list",
-          savedGridListArguments(afterGridId, collectionToken),
-          controller.signal,
-        );
-        collectionToken = page.collectionToken;
-        return page;
-      });
-      if (!isCurrent()) return;
-      const grids = collected.rows;
-      setSavedGrids(grids);
-      setSavedGridsRead(true);
-      setSavedGridsAccessFailed(false);
-      setSelectedSavedGrid((current) =>
-        grids.some((grid) => grid.gridId === current)
-          ? current
-          : grids[0]
-            ? grids[0].gridId
-            : "",
-      );
-    } catch (reason) {
-      if (!isCurrent()) return;
+  const readSavedGrids = useCallback(
+    async (preserveSelection = false) => {
       if (
-        reason instanceof ApiError &&
-        (reason.kind === "authorization" ||
-          reason.kind === "authentication" ||
-          ["SAVED_GRID_AUTHORIZATION_STALE", "SAVED_GRID_LIST_STALE"].includes(
-            reason.code,
-          ))
-      ) {
-        setSavedGrids([]);
-        setSavedGridsRead(false);
-        setSelectedSavedGrid("");
-        setSavedGridsAccessFailed(true);
+        !app?.workspaceId ||
+        !app.applicationId ||
+        !canReadSavedGrids ||
+        currentSavedGridReadKey.current !== savedGridReadKey
+      )
+        return;
+      savedGridReadController.current?.abort();
+      const controller = new AbortController();
+      savedGridReadController.current = controller;
+      const requestVersion = ++savedGridReadVersion.current;
+      const isCurrent = () =>
+        !controller.signal.aborted &&
+        requestVersion === savedGridReadVersion.current &&
+        currentSavedGridReadKey.current === savedGridReadKey;
+      setSavedGridsContext(savedGridReadKey);
+      setSavedGridsLoading(true);
+      setSavedGridsError("");
+      try {
+        let collectionToken: string | undefined;
+        const collected = await collectSavedGrids(async (afterGridId) => {
+          if (!isCurrent())
+            throw new DOMException("Saved view read cancelled", "AbortError");
+          const page = await readProgram<SavedGridPage>(
+            { workspaceId: app.workspaceId, applicationId: app.applicationId },
+            "grid.definition.list",
+            savedGridListArguments(afterGridId, collectionToken),
+            controller.signal,
+          );
+          collectionToken = page.collectionToken;
+          return page;
+        });
+        if (!isCurrent()) return;
+        const grids = collected.rows;
+        setSavedGrids(grids);
+        setSavedGridsRead(true);
+        setSavedGridsAccessFailed(false);
+        if (!preserveSelection)
+          setSelectedSavedGrid((current) =>
+            grids.some((grid) => grid.gridId === current)
+              ? current
+              : grids[0]
+                ? grids[0].gridId
+                : "",
+          );
+        return grids;
+      } catch (reason) {
+        if (!isCurrent()) return;
+        if (
+          reason instanceof ApiError &&
+          (reason.kind === "authorization" ||
+            reason.kind === "authentication" ||
+            [
+              "SAVED_GRID_AUTHORIZATION_STALE",
+              "SAVED_GRID_LIST_STALE",
+            ].includes(reason.code))
+        ) {
+          setSavedGrids([]);
+          setSavedGridsRead(false);
+          setSelectedSavedGrid("");
+          setSavedGridsAccessFailed(true);
+        }
+        setSavedGridsError(
+          reason instanceof Error
+            ? reason.message
+            : "Unable to load saved views",
+        );
+      } finally {
+        if (isCurrent()) setSavedGridsLoading(false);
       }
-      setSavedGridsError(
-        reason instanceof Error ? reason.message : "Unable to load saved views",
-      );
-    } finally {
-      if (isCurrent()) setSavedGridsLoading(false);
-    }
-  }, [
-    app?.workspaceId,
-    app?.applicationId,
-    canReadSavedGrids,
-    savedGridReadKey,
-  ]);
+    },
+    [app?.workspaceId, app?.applicationId, canReadSavedGrids, savedGridReadKey],
+  );
 
   useEffect(() => {
     setSavedGrids([]);
     setSavedGridsRead(false);
-    setSelectedSavedGrid("");
     setSavedGridsError("");
     setSavedGridsLoading(false);
     setSavedGridsAccessFailed(false);
@@ -2255,6 +2332,8 @@ export function Analyze({
     clearGridSnapshot();
     setOpenedGridReference(null);
     setOpenedGridDefinition(null);
+    setPendingGridRead(null);
+    viewIdentityGeneration.current += 1;
     setReadSemantics(null);
     setResolvedBindingId("");
     setResolvedBindingStateToken("");
@@ -2265,6 +2344,7 @@ export function Analyze({
     setAxisSelectionSummaries({});
     setSavedGridId("");
     setSavedGridName("");
+    setSavedGridBaseline(null);
     setSavedGridTouched(false);
     setSavedGridResult("");
   }, [
@@ -2276,24 +2356,37 @@ export function Analyze({
     savedGridReadKey,
   ]);
 
-  function openSavedGrid(grid: SavedGrid, analyticalRead?: AnalyticalRead) {
+  function openSavedGrid(
+    grid: SavedGrid,
+    analyticalRead?: AnalyticalRead,
+    navigateToCurrent = false,
+  ) {
     if (!canOpenSavedGrid(grid)) {
       setError(
         "This saved definition is invalid or cannot be represented without changing its declared semantics.",
       );
       return;
     }
+    if (
+      groupAssignedGrid &&
+      analyticalRead?.semantics !== undefined &&
+      analyticalRead.semantics !== "stored"
+    )
+      throw new Error(
+        "This application can read saved views from stored raw values only.",
+      );
     const semantics =
       analyticalRead?.semantics ||
-      (grid.definition.dataSource.kind === "raw" &&
-      catalog?.functions["facts.cube.resolved.read"]
-        ? "own"
-        : "stored");
+      defaultSavedViewReadSemantics(
+        grid.definition.dataSource,
+        Boolean(catalog?.functions["facts.cube.resolved.read"]),
+        groupAssignedGrid,
+      );
+    if (semantics === "effective")
+      throw new Error(
+        "This saved-view reference cannot restore an effective binding without changing its declared source layer. Request a compatible reference.",
+      );
     if (analyticalRead) {
-      if (semantics === "effective")
-        throw new Error(
-          "This saved-view reference cannot restore an effective binding without changing its declared source layer. Request a compatible reference.",
-        );
       const restored = gridReadPlan({
         view: grid.definition,
         semantics,
@@ -2313,11 +2406,26 @@ export function Analyze({
           "The referenced read policy is unavailable in the current application context. Request a supported reference.",
         );
     }
+    const sameCurrentLocation =
+      targetViewId === grid.gridId &&
+      !targetViewDigest &&
+      targetAnalyticalRead?.semantics === semantics;
+    if (navigateToCurrent && onOpenSavedView && !sameCurrentLocation) {
+      onOpenSavedView({ viewId: grid.gridId, analyticalRead: { semantics } });
+      return;
+    }
+    if (navigateToCurrent) linkedViewRead.current?.abort();
+    setChangedLinkedView(null);
+    setError("");
     const fixed = savedGridPointOfView(grid.definition);
+    setViewLibraryOpen(false);
+    viewIdentityGeneration.current += 1;
     setOpenedGridDefinition(structuredClone(grid.definition));
     setOpenedGridReference({
       viewId: grid.gridId,
       viewDigest: grid.canonicalDigest,
+      stateToken: grid.stateToken,
+      owner: viewPrincipalContext,
       definition: JSON.stringify(grid.definition),
       authority: savedGridReadKey,
       requestedContext: requestedViewContext,
@@ -2348,21 +2456,120 @@ export function Analyze({
     setSavedGridId(grid.gridId);
     setSelectedSavedGrid(grid.gridId);
     setSavedGridName(grid.name);
+    setSavedGridBaseline({ gridId: grid.gridId, stateToken: grid.stateToken });
     setSavedGridTouched(false);
+    setPendingGridRead({
+      sequence: ++gridReadSequence.current,
+      kind: "open",
+      catalogueContext,
+      gridId: grid.gridId,
+      digest: grid.canonicalDigest,
+    });
     setRows([]);
     setResolvedStatus(null);
-    setNextCursor(null);
+    setCursorPaging(null);
     setResolvedPage(null);
     setSelectedCell(null);
-    setSavedGridResult(
-      `Opened ${grid.name} · ${grid.definition.dataSource.kind} · ${grid.definition.layout.rows.length} row axes · ${grid.definition.layout.columns.length} column axes`,
-    );
+    setSavedGridResult("");
+  }
+
+  function beginNewView() {
+    changeGridContext(() => {
+      onLeaveSavedView?.();
+      setChangedLinkedView(null);
+      setError("");
+      navigationReturn.current.done = true;
+      setViewLibraryOpen(false);
+      viewIdentityGeneration.current += 1;
+      const id = newViewId();
+      setOpenedGridDefinition(null);
+      setPendingGridRead(null);
+      setOpenedGridReference(null);
+      setSavedGridBaseline(null);
+      setSelectedSavedGrid("");
+      setSavedGridId(id);
+      setSavedGridName("");
+      setSavedGridTouched(false);
+      setSavedGridResult("");
+      setRowDimension("");
+      setColumnDimension("");
+      setPov({});
+      setAxisSelections({});
+      setAxisSelectionSummaries({});
+      setReadSemantics(defaultReadSemantics);
+      clearGridSnapshot();
+      saveViewDetails.current?.removeAttribute("open");
+      setLayoutOpen(true);
+    }, true);
+  }
+
+  function beginSaveAs() {
+    if (!openedGridDefinition) return;
+    changeGridContext(() => {
+      onLeaveSavedView?.();
+      setChangedLinkedView(null);
+      setError("");
+      setViewLibraryOpen(false);
+      viewIdentityGeneration.current += 1;
+      const id = newViewId();
+      const name = `${savedGridName} copy`;
+      setOpenedGridDefinition(
+        currentViewDraft({
+          ...structuredClone(openedGridDefinition),
+          viewId: id,
+          name,
+        }),
+      );
+      setOpenedGridReference(null);
+      setPendingGridRead(null);
+      setSavedGridBaseline(null);
+      setSelectedSavedGrid("");
+      setSavedGridId(id);
+      setSavedGridName(name);
+      setSavedGridTouched(true);
+      setSavedGridResult("");
+      saveViewDetails.current?.setAttribute("open", "");
+      saveViewNameInput.current?.focus();
+    });
   }
 
   useEffect(() => {
+    const prior = previousLinkedView.current;
+    previousLinkedView.current = {
+      request: requestedViewContext,
+      principal: viewPrincipalContext,
+    };
     if (!scope || !targetViewId || !catalog?.functions["grid.definition.read"])
       return;
+    // A catalogue update withdraws stale read results through their existing
+    // context guards. It must not replace the user's local layout/cell draft
+    // or an unresolved save with another copy of the saved definition.
+    if (
+      prior?.request === requestedViewContext &&
+      prior.principal === viewPrincipalContext &&
+      (savedGridTouched ||
+        writeTouched ||
+        currentPendingViewSave ||
+        cellMutation.pending)
+    )
+      return;
+    // A confirmed save has already adopted this definition under current
+    // authority. Canonicalizing its address must not reopen the editor and
+    // overwrite a subsequent keystroke or issue a second grid read.
+    if (
+      prior?.request !== requestedViewContext &&
+      prior?.principal === viewPrincipalContext &&
+      openedGridReference?.requestedContext === requestedViewContext &&
+      openedGridReference.owner === viewPrincipalContext &&
+      openedGridReference.authority === savedGridReadKey &&
+      openedGridReference.viewId === targetViewId &&
+      !targetViewDigest &&
+      openedGridReference.definition === JSON.stringify(openedGridDefinition)
+    )
+      return;
     const controller = new AbortController();
+    linkedViewRead.current = controller;
+    setChangedLinkedView(null);
     setOpenedGridReference(null);
     setOpenedGridDefinition(null);
     setRowDimension("");
@@ -2378,17 +2585,34 @@ export function Analyze({
     )
       .then((grid) => {
         if (controller.signal.aborted) return;
-        if (targetViewDigest && grid.canonicalDigest !== targetViewDigest)
+        if (grid.gridId !== targetViewId)
           throw new Error(
-            "Workflow destination no longer matches its pinned grid digest.",
+            "The saved-view response does not match the requested view.",
           );
+        if (targetViewDigest && grid.canonicalDigest !== targetViewDigest) {
+          if (
+            canOpenSavedGrid(grid) &&
+            /^[0-9a-f]{64}$/.test(grid.canonicalDigest)
+          )
+            setChangedLinkedView({
+              request: requestedViewContext,
+              authority: savedGridReadKey,
+              grid,
+            });
+          throw new Error(
+            "This saved view has changed since it was opened. Choose its current definition from Views.",
+          );
+        }
         openSavedGrid(grid, targetAnalyticalRead);
       })
       .catch((reason: Error) => {
         if (!controller.signal.aborted && reason.name !== "AbortError")
           setError(reason.message);
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (linkedViewRead.current === controller) linkedViewRead.current = null;
+    };
   }, [
     app?.workspaceId,
     app?.applicationId,
@@ -2399,12 +2623,35 @@ export function Analyze({
     Boolean(catalog?.functions["grid.definition.read"]),
   ]);
 
+  const currentChangedLinkedView =
+    changedLinkedView?.request === requestedViewContext &&
+    changedLinkedView.authority === savedGridReadKey &&
+    catalog?.functions["grid.definition.read"]
+      ? changedLinkedView.grid
+      : null;
+
+  function openChosenView(grid: SavedGrid, analyticalRead?: AnalyticalRead) {
+    changeGridContext(() => {
+      try {
+        openSavedGrid(grid, analyticalRead, true);
+      } catch (reason) {
+        setChangedLinkedView(null);
+        setError(
+          reason instanceof Error
+            ? reason.message
+            : "Unable to open this view.",
+        );
+      }
+    }, true);
+  }
+
   const selectedGrid = currentSavedGrids.find(
     (grid) => grid.gridId === selectedSavedGrid,
   );
-  const currentGridForSave = currentSavedGrids.find(
-    (grid) => grid.gridId === savedGridId.trim(),
-  );
+  const saveBaselineToken =
+    savedGridBaseline?.gridId === savedGridId
+      ? savedGridBaseline.stateToken
+      : undefined;
   const savedGridDefinition = openedGridDefinition
     ? {
         ...structuredClone(openedGridDefinition),
@@ -2433,7 +2680,8 @@ export function Analyze({
     openedGridReference.authority === savedGridReadKey &&
     openedGridReference.requestedContext === requestedViewContext &&
     openedGridReference.definition === JSON.stringify(openedGridDefinition) &&
-    openedGridDefinition.selection.metadataRevision === metadataRevision &&
+    (openedGridDefinition.selection.metadataRevision === metadataRevision ||
+      (plannedRead?.kind === "canonical" && plannedRead.savedView)) &&
     /^[0-9a-f]{64}$/.test(openedGridReference.viewDigest) &&
     plannedRead &&
     !readUnavailable &&
@@ -2445,6 +2693,64 @@ export function Analyze({
         }
       : null;
   const shareableViewContextKey = JSON.stringify(shareableViewContext);
+  useEffect(() => {
+    const returning = navigationReturn.current;
+    if (returning.done) return;
+    if (targetViewId || !canReadSavedGrids) {
+      returning.done = true;
+      return;
+    }
+    if (!currentSavedGridsRead && !currentSavedGridsError) return;
+    returning.done = true;
+    const remembered = returning.value;
+    const grid = currentSavedGrids.find(
+      (item) => item.gridId === remembered.viewId,
+    );
+    if (
+      !grid ||
+      grid.canonicalDigest !== remembered.viewDigest ||
+      !canOpenSavedGrid(grid) ||
+      (remembered.semantics !== "own" && remembered.semantics !== "stored")
+    )
+      return;
+    try {
+      openSavedGrid(grid, { semantics: remembered.semantics });
+      setViewLibraryOpen(remembered.libraryOpen);
+    } catch (reason) {
+      setError(
+        reason instanceof Error
+          ? reason.message
+          : "Unable to reopen this view.",
+      );
+    }
+  }, [
+    catalogueContext,
+    targetViewId,
+    canReadSavedGrids,
+    currentSavedGridsRead,
+    currentSavedGridsError,
+  ]);
+  useEffect(() => {
+    if (!navigationReturn.current.done) return;
+    const context: SavedViewContext | null = JSON.parse(
+      shareableViewContextKey,
+    );
+    setNavigationMemory((current) => ({
+      ...current,
+      viewId: context?.viewId || "",
+      viewName: context ? openedGridDefinition?.name || context.viewId : "",
+      viewDigest: context?.viewDigest || "",
+      semantics: context?.analyticalRead.semantics || "",
+      libraryOpen: viewLibraryOpen,
+    }));
+  }, [
+    catalogueContext,
+    shareableViewContextKey,
+    openedGridDefinition?.name,
+    viewLibraryOpen,
+    currentSavedGridsRead,
+    currentSavedGridsError,
+  ]);
   useEffect(() => {
     onViewContextChange?.(JSON.parse(shareableViewContextKey));
   }, [shareableViewContextKey, onViewContextChange]);
@@ -2467,9 +2773,122 @@ export function Analyze({
       savedGridDefinition.layout.columns.length,
   );
 
-  async function saveSharedGrid() {
-    if (!scope || !metadataRevision || !savedGridReady) return;
+  async function adoptConfirmedViewSave(
+    saved: SavedGrid,
+    pending: PendingViewSave,
+    sameContext: () => boolean,
+    updateTrigger: HTMLElement | null = null,
+  ) {
+    if (
+      pending.componentInstance !== viewComponentInstance ||
+      pending.catalogueContext !== catalogueContext ||
+      viewIdentityGeneration.current !== pending.identityGeneration
+    ) {
+      setSavedGridResult(`Saved ${saved.name}. Reopen it to continue editing.`);
+      await readSavedGrids(true);
+      return;
+    }
+    if (
+      currentSavedGridId.current === pending.gridId &&
+      saved.gridId === pending.gridId
+    ) {
+      setSavedGridBaseline({
+        gridId: pending.gridId,
+        stateToken: saved.stateToken,
+      });
+    }
+    setSavedGridResult(`Saved ${saved.name}.`);
+    // Refresh discovery without letting its default selection rewrite the
+    // editor. Adopt the saved definition, reference and read together only
+    // while the initiating draft and current authority still own this save.
+    const refreshed = await readSavedGrids(true);
+    if (
+      !sameContext() ||
+      viewIdentityGeneration.current !== pending.identityGeneration
+    )
+      return;
+    if (viewAuthoring.current.version !== pending.authoringVersion) {
+      setSavedGridResult(
+        `Saved ${saved.name}. Your newer view edits are still unsaved.`,
+      );
+      return;
+    }
+    const current = refreshed?.find((grid) => grid.gridId === pending.gridId);
+    if (!current) return;
+    if (
+      current.stateToken !== saved.stateToken ||
+      current.canonicalDigest !== saved.canonicalDigest
+    ) {
+      setSavedGridResult(
+        `Saved ${saved.name}, but it changed again. Reopen the current view before saving more changes.`,
+      );
+      return;
+    }
+    const savedDefinition = JSON.stringify(saved.definition);
+    if (updateTrigger)
+      modelUpdateFocus.current = {
+        definition: savedDefinition,
+        owner: catalogueContext,
+        trigger: updateTrigger,
+      };
+    // Effective bindings stay session-only; their address cannot promise
+    // restoration. Own/stored saves canonicalize the confirmed saved object.
+    const analyticalRead =
+      readSemantics === "effective" ? undefined : { semantics: readSemantics };
+    const movedLocation =
+      analyticalRead &&
+      onSavedView?.({ viewId: pending.gridId, analyticalRead });
+    const savedLocation = movedLocation
+      ? JSON.stringify({
+          targetViewId: pending.gridId,
+          targetViewDigest: undefined,
+          targetAnalyticalRead: analyticalRead,
+        })
+      : requestedViewContext;
+    setSelectedSavedGrid(pending.gridId);
+    setOpenedGridDefinition(structuredClone(saved.definition));
+    setOpenedGridReference({
+      viewId: pending.gridId,
+      viewDigest: saved.canonicalDigest,
+      stateToken: saved.stateToken,
+      owner: viewPrincipalContext,
+      definition: savedDefinition,
+      authority: savedGridReadKey,
+      requestedContext: savedLocation,
+    });
+    setSavedGridTouched(false);
+    setPendingGridRead({
+      sequence: ++gridReadSequence.current,
+      kind: "open",
+      catalogueContext,
+      gridId: pending.gridId,
+      digest: saved.canonicalDigest,
+      definition: savedDefinition,
+    });
+  }
+
+  async function saveSharedGrid(useCurrentModel = false) {
+    if (
+      !scope ||
+      !metadataRevision ||
+      !savedGridReady ||
+      currentPendingViewSave ||
+      viewDeleteRecovery.pending ||
+      viewDeleteRecovery.busy
+    )
+      return;
+    if (
+      useCurrentModel &&
+      (!openedGridDefinition || !saveBaselineToken || !savedViewModelChanged)
+    )
+      return;
     const version = viewAuthoring.current.version;
+    const updateTrigger =
+      useCurrentModel && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const identityGeneration = viewIdentityGeneration.current;
+    let lease: DraftRecoveryLease | null = null;
     const requestVersion = ++viewMutationSequence.current;
     pendingViewMutation.current = requestVersion;
     const sameContext = () =>
@@ -2478,9 +2897,10 @@ export function Analyze({
       pendingViewMutation.current === requestVersion;
     setBusy(true);
     setError("");
+    setSavedGridResult("");
     try {
       const definition = openedGridDefinition
-        ? savedGridDefinition
+        ? currentViewDraft(savedGridDefinition)
         : currentSavedGridDefinition(
             savedGridId,
             savedGridName,
@@ -2503,7 +2923,7 @@ export function Analyze({
       if (
         !canOpenSavedGrid({
           gridId: savedGridId,
-          stateToken: currentGridForSave?.stateToken || "a".repeat(64),
+          stateToken: saveBaselineToken || "a".repeat(64),
           name: savedGridName,
           definition,
           metadataRevision,
@@ -2513,7 +2933,7 @@ export function Analyze({
         throw new Error(
           "The current grid selection is incomplete or invalid. Choose current members before saving this view.",
         );
-      const response = await requestAdmittedEffect<{ result: SavedGrid }>(
+      const packet = await prepareAdmittedProgramEffect(
         "/api/metadata-action",
         {
           ...scope,
@@ -2521,35 +2941,76 @@ export function Analyze({
             savedGridId,
             definition,
             metadataRevision,
-            currentGridForSave?.stateToken,
+            saveBaselineToken,
           ),
-          idempotencyKey: mutationIntentKey({
-            scope,
-            function: "grid.definition.save",
-            gridId: savedGridId,
-            stateToken: currentGridForSave?.stateToken,
-            definition,
-            metadataRevision,
-          }),
           confirmed: true,
         },
+        mutationIntentKey({
+          scope,
+          function: "grid.definition.save",
+          gridId: savedGridId,
+          stateToken: saveBaselineToken,
+          definition,
+          metadataRevision,
+        }),
       );
-      if (!sameContext()) return;
-      if (viewAuthoring.current.version === version) {
-        setSavedGridResult(`Saved ${response.result.name}.`);
-        setSavedGridTouched(false);
-      } else {
-        setSavedGridResult(
-          `Saved ${response.result.name}. Your newer view edits are still unsaved.`,
+      if (!sameContext() || viewAuthoring.current.version !== version) return;
+      const pending: PendingViewSave = {
+        owner: viewSaveOwner,
+        packet,
+        gridId: savedGridId,
+        name: savedGridName,
+        catalogueContext,
+        componentInstance: viewComponentInstance,
+        identityGeneration,
+        authoringVersion: version,
+      };
+      // Retain the admitted operation before dispatch. An uncertain response
+      // must be retried with this packet, never with a newly admitted effect.
+      lease = viewSaveRecovery.retain({ pending }, null);
+      setPendingViewSave(pending);
+      const response = await replayAdmittedEffect<{ result: SavedGrid }>(
+        packet,
+      );
+      if (
+        response.result?.gridId !== savedGridId ||
+        response.result.definition?.viewId !== savedGridId ||
+        response.result.name !== savedGridName
+      )
+        throw new Error(
+          "The saved view response did not match the requested view.",
         );
-      }
-      await readSavedGrids();
+      viewSaveRecovery.release(lease, { pending: null });
+      lease = null;
+      if (mounted.current)
+        setPendingViewSave((current) =>
+          current?.packet.body.idempotencyKey === packet.body.idempotencyKey
+            ? null
+            : current,
+        );
+      if (!sameContext()) return;
+      await adoptConfirmedViewSave(
+        response.result,
+        pending,
+        sameContext,
+        updateTrigger,
+      );
     } catch (reason) {
+      if (lease && isDefiniteEffectRefusal(reason, definiteViewSaveRefusals)) {
+        viewSaveRecovery.release(lease, { pending: null });
+        lease = null;
+        if (mounted.current) setPendingViewSave(null);
+      }
       if (!sameContext()) return;
       setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to save shared grid definition",
+        lease
+          ? "Unable to confirm the view save. Retry the same request to check its outcome."
+          : reason instanceof ApiError &&
+              reason.code === "SAVED_GRID_STATE_CONFLICT"
+            ? "Someone updated this saved view. Your edits are still here. Save as a new view, or copy them before reopening the latest view."
+            : reason instanceof Error
+              ? reason.message
+              : "Unable to save view",
       );
     } finally {
       if (sameContext()) {
@@ -2559,14 +3020,10 @@ export function Analyze({
     }
   }
 
-  async function deleteSharedGrid() {
-    if (
-      !scope ||
-      !selectedGrid ||
-      !catalog?.functions["grid.definition.delete"]
-    )
-      return;
-    const version = viewAuthoring.current.version;
+  async function retryViewSave() {
+    if (!scope || !currentPendingViewSave || !viewSaveRecovery.lease) return;
+    const pending = currentPendingViewSave;
+    const lease = viewSaveRecovery.lease;
     const requestVersion = ++viewMutationSequence.current;
     pendingViewMutation.current = requestVersion;
     const sameContext = () =>
@@ -2576,9 +3033,91 @@ export function Analyze({
     setBusy(true);
     setError("");
     try {
-      await requestAdmittedEffect<{
-        result: { gridId: string; status: "Deleted" };
-      }>("/api/metadata-action", {
+      const response = await replayAdmittedEffect<{ result: SavedGrid }>(
+        pending.packet,
+      );
+      if (!sameContext()) return;
+      if (
+        response.result?.gridId !== pending.gridId ||
+        response.result.definition?.viewId !== pending.gridId ||
+        response.result.name !== pending.name
+      )
+        throw new Error(
+          "The saved view response did not match the original request.",
+        );
+      viewSaveRecovery.release(lease, { pending: null });
+      setPendingViewSave(null);
+      await adoptConfirmedViewSave(response.result, pending, sameContext);
+    } catch {
+      if (sameContext())
+        setError(
+          "The original view save is still unconfirmed. Check it again before saving another view.",
+        );
+    } finally {
+      if (sameContext()) {
+        pendingViewMutation.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  const viewDeleteRecovery = useSavedViewDeleteRecovery(
+    scope ?? undefined,
+    catalog,
+    catalogueContext,
+    subject,
+    (deleted) => {
+      setSavedGridResult(`Original deletion of ${deleted.name} completed.`);
+      const baseline = currentSavedGridBaseline.current;
+      // A historical receipt cannot detach a recreated view with a newer token.
+      if (
+        baseline?.gridId === deleted.gridId &&
+        baseline.stateToken === deleted.stateToken
+      ) {
+        setOpenedGridReference((current) =>
+          current?.viewId === deleted.gridId ? null : current,
+        );
+        if (
+          deleted.componentInstance === viewComponentInstance &&
+          deleted.viewGeneration === viewIdentityGeneration.current &&
+          deleted.authoringVersion === viewAuthoring.current.version &&
+          currentSavedGridId.current === deleted.gridId
+        ) {
+          viewIdentityGeneration.current += 1;
+          setSelectedSavedGrid("");
+          setSavedGridId("");
+          setSavedGridName("");
+          setSavedGridBaseline(null);
+          setOpenedGridDefinition(null);
+          setSavedGridTouched(false);
+        }
+      }
+      void readSavedGrids();
+    },
+  );
+  const viewDeletionHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (viewDeleteRecovery.pending && !viewDeleteRecovery.busy)
+      return focusWhenInteractive(viewDeletionHeading.current);
+  }, [viewDeleteRecovery.pending, viewDeleteRecovery.busy]);
+
+  async function deleteSharedGrid() {
+    if (
+      !scope ||
+      !selectedGrid ||
+      !catalog?.applicationAccess.issuer ||
+      !subject ||
+      busy ||
+      currentPendingViewSave ||
+      viewDeleteRecovery.pending ||
+      viewDeleteRecovery.busy ||
+      !catalog?.functions["grid.definition.delete"]
+    )
+      return;
+    setError("");
+    setSavedGridResult("");
+    await viewDeleteRecovery.submit(
+      {
         ...scope,
         program: savedGridDeleteProgram(
           selectedGrid.gridId,
@@ -2591,305 +3130,42 @@ export function Analyze({
           stateToken: selectedGrid.stateToken,
         }),
         confirmed: true,
-      });
-      if (!sameContext()) return;
-      setSavedGridResult(`Deleted ${selectedGrid.name}`);
-      setOpenedGridReference((current) =>
-        current?.viewId === selectedGrid.gridId ? null : current,
-      );
-      if (
-        viewAuthoring.current.version === version &&
-        savedGridId === selectedGrid.gridId
-      ) {
-        setSelectedSavedGrid("");
-        setSavedGridId("");
-        setSavedGridName("");
-        setOpenedGridDefinition(null);
-        setSavedGridTouched(false);
-      }
-      await readSavedGrids();
-    } catch (reason) {
-      if (!sameContext()) return;
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to delete saved view",
-      );
-    } finally {
-      if (sameContext()) {
-        pendingViewMutation.current = null;
-        setBusy(false);
-      }
-    }
-  }
-
-  let aggregateIntent: ReturnType<typeof aggregateQueryIntent> | null = null;
-  let aggregateIntentError = "";
-  try {
-    if (hasCustomAxisSelection)
-      throw new Error(
-        "Aggregate requests do not support member-restricted axes. Use the resolved grid read for this selection.",
-      );
-    if (
-      calculatedGrid ||
-      activeRowDimensions.length !== 1 ||
-      activeColumnDimensions.length !== 1
-    )
-      throw new Error(
-        "Aggregate requests require one raw row axis and one raw column axis.",
-      );
-    aggregateIntent = aggregateQueryIntent(
-      dimensions,
-      activeRowDimensions[0] || "",
-      activeColumnDimensions[0] || "",
-      pov,
-      aggregateMeasures,
+      },
+      {
+        gridId: selectedGrid.gridId,
+        stateToken: selectedGrid.stateToken,
+        name: selectedGrid.name,
+        issuer: catalog.applicationAccess.issuer,
+        actorId: subject,
+        previousCommit: catalog.revisions.commit,
+        authoringVersion: viewAuthoring.current.version,
+        viewGeneration: viewIdentityGeneration.current,
+        componentInstance: viewComponentInstance,
+      },
     );
-  } catch (reason) {
-    aggregateIntentError =
-      reason instanceof Error ? reason.message : "Aggregate intent is invalid.";
-  }
-  const aggregatePageSizeValid =
-    Number.isInteger(aggregatePageSize) &&
-    aggregatePageSize >= 1 &&
-    aggregatePageSize <= 500;
-  const aggregateReady = Boolean(
-    aggregateIntent &&
-      aggregatePageSizeValid &&
-      catalog?.functions["facts.cube.aggregate.request"],
-  );
-  const aggregateReviewKey = JSON.stringify([
-    catalogueContext,
-    aggregateIntent,
-    aggregatePageSize,
-  ]);
-  const aggregateReviewed = aggregateReviewedIntent === aggregateReviewKey;
-  const aggregateCanCancel = Boolean(
-    aggregateQueryId &&
-      aggregateStateRead &&
-      ["accepted", "ready", "running", "computed"].includes(
-        aggregateStatus.toLowerCase(),
-      ) &&
-      catalog?.functions["facts.cube.aggregate.cancel"],
-  );
-
-  function beginAggregateRequest() {
-    pendingAggregateRequest.current?.controller.abort();
-    const pending = {
-      context: catalogueContext,
-      token: ++aggregateRequestSequence.current,
-      controller: new AbortController(),
-    };
-    pendingAggregateRequest.current = pending;
-    setAggregatePending(pending);
-    setError("");
-    setAggregateCancelReviewed(false);
-    const current = () =>
-      mounted.current &&
-      currentCatalogueContext.current === pending.context &&
-      pendingAggregateRequest.current === pending &&
-      !pending.controller.signal.aborted;
-    return { pending, current };
   }
 
-  function hideAggregateObservation() {
-    // Retain the known query handle for a later authorized inspection; neither
-    // a refusal nor a context change authorizes displaying its old intent/data.
-    setAggregateQueryState((query) =>
-      query?.owner === aggregateOwner
-        ? {
-            ...query,
-            context: "",
-            status: "",
-            errorCode: undefined,
-            rows: [],
-            cursor: null,
-            stateRead: false,
-          }
-        : query,
-    );
-    setAggregateCancelReviewed(false);
-  }
-
-  async function requestAggregate() {
-    if (!scope || !aggregateIntent || !aggregateReady || !aggregateReviewed)
-      return;
-    const query = aggregateIntent;
-    const pageSize = aggregatePageSize;
-    const { pending, current } = beginAggregateRequest();
-    setAggregateReviewed(null);
-    hideAggregateObservation();
-    try {
-      const response = await request<{ result: AggregateResult }>(
-        "/api/aggregate",
-        {
-          ...scope,
-          confirmed: true,
-          program: aggregateRequestProgram(query, pageSize),
-        },
-        pending.controller.signal,
-      );
-      if (!current()) return;
-      if (
-        typeof response.result.queryId !== "string" ||
-        !response.result.queryId
-      )
-        throw new Error(
-          "The aggregate response did not identify the accepted query.",
-        );
-      setAggregateQueryState({
-        owner: aggregateOwner,
-        queryId: response.result.queryId,
-        query,
-        pageSize,
-        context: catalogueContext,
-        status: response.result.status,
-        rows: [],
-        cursor: null,
-        stateRead: false,
-      });
-    } catch (reason) {
-      if (!current()) return;
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to request aggregate query",
-      );
-    } finally {
-      if (current()) {
-        pendingAggregateRequest.current = null;
-        setAggregatePending((current) =>
-          current === pending ? null : current,
-        );
-      }
-    }
-  }
-
-  async function readAggregate(cursor?: string | null) {
-    if (
-      !scope ||
-      !aggregateQuery ||
-      !catalog?.functions["facts.cube.aggregate.read"]
-    )
-      return;
-    const query = aggregateQuery;
-    const { pending, current } = beginAggregateRequest();
-    try {
-      const response = await request<{ result: AggregateResult }>(
-        "/api/aggregate",
-        {
-          ...scope,
-          program: aggregateReadProgram(query.queryId, query.pageSize, cursor),
-        },
-        pending.controller.signal,
-      );
-      if (!current()) return;
-      if (response.result.queryId !== query.queryId)
-        throw new Error(
-          "The aggregate response does not match the requested query.",
-        );
-      const sealed = response.result.status === "sealed";
-      if (
-        !sealed &&
-        (response.result.rows !== undefined || response.result.nextCursor)
-      )
-        throw new Error(
-          "Aggregate results are unavailable until the query is sealed.",
-        );
-      setAggregateQueryState({
-        ...query,
-        context: catalogueContext,
-        status: response.result.status,
-        errorCode: response.result.errorCode,
-        rows: sealed
-          ? cursor
-            ? [
-                ...(aggregateObservation?.rows || []),
-                ...(response.result.rows || []),
-              ]
-            : response.result.rows || []
-          : [],
-        cursor: sealed ? response.result.nextCursor || null : null,
-        stateRead: true,
-      });
-    } catch (reason) {
-      if (!current()) return;
-      hideAggregateObservation();
-      setError(
-        reason instanceof Error ? reason.message : "Unable to read aggregate",
-      );
-    } finally {
-      if (current()) {
-        pendingAggregateRequest.current = null;
-        setAggregatePending((current) =>
-          current === pending ? null : current,
-        );
-      }
-    }
-  }
-
-  async function cancelAggregate() {
-    if (
-      !scope ||
-      !aggregateQuery ||
-      !aggregateCanCancel ||
-      !aggregateCancelReviewed
-    )
-      return;
-    if (!window.confirm("Request cancellation of this aggregate query?"))
-      return;
-    const query = aggregateQuery;
-    const { pending, current } = beginAggregateRequest();
-    try {
-      const response = await request<{ result: AggregateResult }>(
-        "/api/aggregate",
-        {
-          ...scope,
-          confirmed: true,
-          program: {
-            languageVersion: 2,
-            function: "facts.cube.aggregate.cancel",
-            arguments: { queryId: query.queryId },
-          },
-        },
-        pending.controller.signal,
-      );
-      if (!current()) return;
-      if (response.result.queryId !== query.queryId)
-        throw new Error(
-          "The aggregate response does not match the requested query.",
-        );
-      setAggregateQueryState({
-        ...query,
-        context: catalogueContext,
-        status: response.result.status,
-        rows: [],
-        cursor: null,
-        stateRead: false,
-      });
-    } catch (reason) {
-      if (!current()) return;
-      hideAggregateObservation();
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to cancel aggregate query",
-      );
-    } finally {
-      if (current()) {
-        pendingAggregateRequest.current = null;
-        setAggregatePending((current) =>
-          current === pending ? null : current,
-        );
-      }
-    }
-  }
-
-  async function scan(cursor?: string | null) {
+  async function scan(
+    navigation?: CursorPageRequest,
+    background = false,
+    retainPage = false,
+  ) {
     if (!scope || !plannedRead || readUnavailable) return;
-    const focusRequest = gridFocus.begin();
+    if (navigation && (busy || readInProgress || !loadedRead)) return;
+    const cursor = navigation?.cursor;
+    const focusRequest = background ? null : gridFocus.begin();
     const plan = plannedRead;
     const context = gridReadContext;
+    const targetPageIndex =
+      retainPage && !navigation
+        ? loadedRead
+          ? resolvedPage
+            ? Math.floor(resolvedPage.offset / resolvedPage.pageSize)
+            : (cursorPaging?.starts.length || 1) - 1
+          : gridPageRetry.current?.context === context
+            ? gridPageRetry.current.index
+            : 0
+        : 0;
     const version = ++gridReadVersion.current;
     const prior = gridReadController.current;
     prior?.controller.abort();
@@ -2903,9 +3179,11 @@ export function Analyze({
       !controller.signal.aborted &&
       version === gridReadVersion.current &&
       activeGridReadContext.current === context;
-    setBusy(true);
+    setReadInProgress(true);
     setError("");
     try {
+      const boundedMemberReads =
+        app && catalog && supportsMemberIdFilter(catalog);
       const requiredDimensions = [
         ...new Set(
           plan.kind === "resolved"
@@ -2914,7 +3192,7 @@ export function Analyze({
         ),
       ];
       const resolvedMemberCatalog = { ...memberCatalog };
-      if (!cursor) {
+      const loadMemberLabels = async () => {
         const loaded = await Promise.all(
           requiredDimensions.map(
             async (dimension) =>
@@ -2926,55 +3204,167 @@ export function Analyze({
         );
         for (const [dimension, members] of loaded)
           resolvedMemberCatalog[dimension] = members;
-      }
+      };
+      // A persisted reference resolves on the server before reading its labels.
+      // An older local metadata cache must not veto that current value read.
+      if (
+        !cursor &&
+        !(plan.kind === "canonical" && (plan.savedView || boundedMemberReads))
+      )
+        await loadMemberLabels();
       if (!current()) return;
-      const orderCells = (cells: CubeCell[]) => {
+      const orderCells = (
+        cells: CubeCell[],
+        memberOrder: Record<string, string[]>,
+      ) => {
         const axes = [...activeRowDimensions, ...activeColumnDimensions];
-        if (
-          axes.some(
-            (dimension) => explicitMemberIds(axisSelectorFor(dimension)).length,
-          )
-        ) {
-          const compare = gridMemberComparator(
-            axes,
-            resolvedMemberCatalog,
-            axisSelectorFor,
-          );
-          const members = (cell: CubeCell) =>
-            axes.map((dimension) => cell.members[dimension]);
-          cells.sort((left, right) => compare(members(left), members(right)));
-        }
+        const compare = gridMemberComparator(
+          axes,
+          resolvedMemberCatalog,
+          axisSelectorFor,
+          memberOrder,
+        );
+        const members = (cell: CubeCell) =>
+          axes.map((dimension) => cell.members[dimension]);
+        cells.sort((left, right) => compare(members(left), members(right)));
         return cells;
       };
       if (!cursor && plan.kind === "canonical") {
+        const arguments_ = {
+          ...(plan.savedView
+            ? {
+                format: "openepm-saved-view-read-v1",
+                gridId: plan.savedView.gridId,
+                expectedStateToken: plan.savedView.stateToken,
+              }
+            : { format: "openepm-cube-view-read-v1", view: plan.view }),
+          readPolicy: plan.readPolicy,
+          limits: { maxRows: 500, maxSourceRows: 100_000, timeoutMs: 30_000 },
+        };
+        const requestDigest = plan.savedView
+          ? await canonicalProgramDigest(arguments_, true)
+          : null;
+        if (!current()) return;
         const page = await readProgram<CubeViewReadPage>(
           scope,
           plan.function,
-          {
-            format: "openepm-cube-view-read-v1",
-            view: plan.view,
-            readPolicy: plan.readPolicy,
-            limits: { maxRows: 500, maxSourceRows: 100_000, timeoutMs: 30_000 },
-          },
+          arguments_,
           controller.signal,
         );
         if (!current()) return;
         if (
-          page.format !== "openepm-cube-view-read-v1" ||
+          page.format !== arguments_.format ||
+          (plan.savedView &&
+            (page.viewDigest !== plan.savedView.canonicalDigest ||
+              page.requestDigest !== requestDigest ||
+              page.savedView?.gridId !== plan.savedView.gridId ||
+              page.savedView?.stateToken !== plan.savedView.stateToken ||
+              page.savedView?.canonicalDigest !==
+                plan.savedView.canonicalDigest ||
+              !Number.isSafeInteger(page.snapshot.metadataRevision) ||
+              (page.snapshot.metadataRevision ?? 0) <
+                Math.max(
+                  metadataRevision ?? 0,
+                  plan.view.selection.metadataRevision,
+                ))) ||
           !page.complete ||
           page.dataSource.kind !== plan.view.dataSource.kind ||
           page.dataSource.resultKey !== plan.view.dataSource.resultKey ||
           page.readPolicy.semantics !== plan.readPolicy.semantics ||
-          page.presentation.rowCount !== page.rows.length
+          page.presentation.rowCount !== page.rows.length ||
+          !Number.isInteger(page.presentation.pageSize) ||
+          page.presentation.pageSize < 1 ||
+          page.presentation.pageSize > 500
         )
           throw new Error(
             "The returned read does not match the requested view and read policy.",
           );
-        const cells = orderCells(cubeViewRowsToCells(page));
+        if (plan.savedView) {
+          const readRevisions = [
+            ["metadata", page.snapshot.metadataRevision],
+            ["policy", page.snapshot.policyRevision],
+            ["security", page.snapshot.securityRevision],
+          ] as const;
+          if (
+            onRefreshCatalog &&
+            app &&
+            readRevisions.some(
+              ([key, revision]) =>
+                revision !== undefined &&
+                revision !==
+                  (key === "metadata"
+                    ? metadataRevision
+                    : catalog?.revisions[key]),
+            )
+          ) {
+            const intent = gridReadIntent;
+            const fresh = await onRefreshCatalog(controller.signal, true);
+            if (!mounted.current || currentGridReadIntent.current !== intent)
+              return;
+            const freshContext = dataViewNavigationOwner(app, fresh, subject);
+            if (
+              freshContext === catalogueContext ||
+              readRevisions.some(
+                ([key, revision]) =>
+                  revision !== undefined && fresh.revisions[key] < revision,
+              )
+            )
+              throw new Error(
+                "The model or access changed while reading this view. Refresh data to read its current values.",
+              );
+            // Re-enter through the ordinary metadata and read effects with the
+            // same object token. Values and labels must use the updated model
+            // and access context; a successful value read can precede discovery.
+            setPendingGridRead({
+              sequence: ++gridReadSequence.current,
+              kind: "open",
+              catalogueContext: freshContext,
+              gridId: plan.savedView.gridId,
+              digest: plan.savedView.canonicalDigest,
+              definition: JSON.stringify(plan.view),
+            });
+            return;
+          }
+          setOpenedGridReference((reference) =>
+            reference &&
+            reference.viewId === plan.savedView?.gridId &&
+            reference.stateToken === plan.savedView.stateToken &&
+            reference.authority !== catalogueContext
+              ? { ...reference, authority: catalogueContext }
+              : reference,
+          );
+        }
+        if (app && catalog && boundedMemberReads) {
+          const names = await readGridMemberNames(
+            app,
+            metadataRevision!,
+            plan.view.selection,
+            page.rows,
+            controller.signal,
+            catalog.metadataReadContext,
+          );
+          if (!current() || memberContextRef.current !== memberContext) return;
+          setMemberCache((cache) => ({
+            context: memberContext,
+            rows: cache?.context === memberContext ? cache.rows : {},
+            names,
+          }));
+        } else if (plan.savedView) {
+          await loadMemberLabels();
+          if (!current()) return;
+        }
+        const memberOrder = page.presentation.memberOrder;
+        const cells = orderCells(cubeViewRowsToCells(page), memberOrder);
         const pageSize = page.presentation.pageSize;
-        setResolvedPage({ cells, pageSize, offset: 0 });
-        setRows(resolvedPageCells(cells, pageSize, 0));
-        setNextCursor(null);
+        const offset = retainPage
+          ? Math.min(
+              targetPageIndex * pageSize,
+              Math.max(0, Math.ceil(cells.length / pageSize) - 1) * pageSize,
+            )
+          : 0;
+        setResolvedPage({ cells, pageSize, offset, memberOrder });
+        setRows(resolvedPageCells(cells, pageSize, offset));
+        setCursorPaging(null);
         setSource(
           canonicalGridReadLabel(page.dataSource, page.readPolicy.semantics),
         );
@@ -2989,6 +3379,7 @@ export function Analyze({
             : null,
         );
         setCompletedRead({ context, plan });
+        gridPageRetry.current = null;
         return;
       }
       if (!cursor && plan.kind === "resolved") {
@@ -3014,11 +3405,18 @@ export function Analyze({
           controller.signal,
         );
         if (!current()) return;
-        const cells = orderCells(resolvedRowsToCells(page));
+        const memberOrder = page.presentation.memberOrder;
+        const cells = orderCells(resolvedRowsToCells(page), memberOrder);
         const pageSize = page.presentation.pageSize;
-        setResolvedPage({ cells, pageSize, offset: 0 });
-        setRows(resolvedPageCells(cells, pageSize, 0));
-        setNextCursor(null);
+        const offset = retainPage
+          ? Math.min(
+              targetPageIndex * pageSize,
+              Math.max(0, Math.ceil(cells.length / pageSize) - 1) * pageSize,
+            )
+          : 0;
+        setResolvedPage({ cells, pageSize, offset, memberOrder });
+        setRows(resolvedPageCells(cells, pageSize, offset));
+        setCursorPaging(null);
         const readStatus = resolvedReadStatus(page);
         setResolvedStatus(readStatus);
         const origins = [...new Set(page.rows.map((row) => row.origin))].sort();
@@ -3032,13 +3430,14 @@ export function Analyze({
         );
         setCalculationContext(null);
         setCompletedRead({ context, plan });
+        gridPageRetry.current = null;
         return;
       }
       setResolvedStatus(null);
       setResolvedPage(null);
       const pageSize = openedGridDefinition?.pageSize || 100;
       if (plan.kind === "resolved" || plan.kind === "canonical") return;
-      const page = await readProgram<CubePage>(
+      let page = await readProgram<CubePage>(
         scope,
         plan.function,
         cursor
@@ -3059,14 +3458,60 @@ export function Analyze({
         controller.signal,
       );
       if (!current()) return;
+      let refreshedPaging: CursorPaging | null = null;
+      if (retainPage && !navigation) {
+        // A prior signed cursor belongs to the old fact snapshot. Rebuild only
+        // the visited prefix from this new first page, retaining one page of
+        // values and opaque addresses. Never decode/rebase a cursor or splice
+        // a new point value into an older grid snapshot.
+        refreshedPaging = acceptCursorPage(
+          null,
+          undefined,
+          page.nextCursor || null,
+        );
+        const snapshot = page.snapshotRevision;
+        const resultKey = page.resultKey;
+        const resultStateToken = page.resultStateToken;
+        while (
+          refreshedPaging.starts.length - 1 < targetPageIndex &&
+          refreshedPaging.nextCursor
+        ) {
+          const next = cursorPageRequest(refreshedPaging, 1)!;
+          page = await readProgram<CubePage>(
+            scope,
+            plan.function,
+            { cursor: next.cursor },
+            controller.signal,
+          );
+          if (!current()) return;
+          if (
+            page.snapshotRevision !== snapshot ||
+            (plan.kind === "calculated" &&
+              (page.resultKey !== resultKey ||
+                page.resultStateToken !== resultStateToken))
+          )
+            throw new Error(
+              "The refreshed grid pages did not share one snapshot.",
+            );
+          refreshedPaging = acceptCursorPage(
+            refreshedPaging,
+            next,
+            page.nextCursor || null,
+          );
+        }
+      }
       setRows(
         plan.kind === "calculated"
           ? page.rows.map((cell) => ({ ...cell, kind: "numeric" as const }))
           : page.rows,
       );
-      setNextCursor(page.nextCursor || null);
+      setCursorPaging(
+        refreshedPaging ??
+          acceptCursorPage(cursorPaging, navigation, page.nextCursor || null),
+      );
       setSource(plan.label);
       setCompletedRead({ context, plan });
+      gridPageRetry.current = null;
       setCalculationContext(
         plan.kind === "calculated"
           ? {
@@ -3084,25 +3529,105 @@ export function Analyze({
       // A failed authorization, stale pin or unavailable read invalidates the
       // displayed snapshot. Never leave values from an earlier authority cut
       // visible beside the new failure.
-      setRows([]);
-      setNextCursor(null);
-      setResolvedPage(null);
-      setSource("");
-      setResolvedStatus(null);
-      setCalculationContext(null);
-      setCompletedRead(null);
-      setSelectedCell(null);
-      setError(
-        reason instanceof Error ? reason.message : "Unable to read grid",
-      );
+      clearGridSnapshot();
+      if (retainPage && !navigation)
+        gridPageRetry.current = { context, index: targetPageIndex };
+      setErrorRecord({
+        context: catalogueContext,
+        readContext: context,
+        value: reason instanceof Error ? reason.message : "Unable to read grid",
+        code: reason instanceof ApiError ? reason.code : undefined,
+      });
     } finally {
       if (current()) {
         pending.pending = false;
-        setBusy(false);
-        gridFocus.finish(focusRequest);
+        setReadInProgress(false);
+        if (focusRequest) gridFocus.finish(focusRequest);
       }
     }
   }
+
+  function queueGridRead(kind: "apply" | "selection") {
+    setPendingGridRead({
+      sequence: ++gridReadSequence.current,
+      kind,
+      catalogueContext,
+    });
+  }
+
+  useEffect(() => {
+    if (
+      pendingGridRead?.kind === "access" &&
+      pendingGridRead.intent !== gridReadIntent
+    ) {
+      setPendingGridRead(null);
+      return;
+    }
+    if (
+      !pendingGridRead ||
+      consumedGridRead.current === pendingGridRead.sequence ||
+      pendingGridRead.catalogueContext !== catalogueContext
+    )
+      return;
+    if (readAccessUnavailable) {
+      consumedGridRead.current = pendingGridRead.sequence;
+      setPendingGridRead(null);
+      if (pendingGridRead.kind === "access")
+        setAccessCheckResult({
+          intent: gridReadIntent,
+          message:
+            "Access is still unavailable. Ask an application administrator to check your permissions.",
+        });
+      return;
+    }
+    if (
+      pendingGridRead.definition !== undefined &&
+      (savedGridTouched ||
+        JSON.stringify(openedGridDefinition) !== pendingGridRead.definition)
+    ) {
+      consumedGridRead.current = pendingGridRead.sequence;
+      setPendingGridRead(null);
+      return;
+    }
+    if (bindingReadPending || !metadataRevision || !dimensions.length) return;
+    if (
+      pendingGridRead.kind === "open" &&
+      (openedGridReference?.viewId !== pendingGridRead.gridId ||
+        openedGridReference?.viewDigest !== pendingGridRead.digest ||
+        !openedGridDefinition)
+    )
+      return;
+    if (
+      readUnavailable ||
+      !plannedRead ||
+      !catalog?.functions[plannedRead.function]
+    ) {
+      if (
+        readUnavailable &&
+        readUnavailable !== "Checking grid availability…"
+      ) {
+        consumedGridRead.current = pendingGridRead.sequence;
+        setPendingGridRead(null);
+        setError(readUnavailable);
+      }
+      return;
+    }
+    consumedGridRead.current = pendingGridRead.sequence;
+    setPendingGridRead(null);
+    void scan();
+  }, [
+    pendingGridRead,
+    savedGridTouched,
+    gridReadContext,
+    gridReadIntent,
+    readAccessUnavailable,
+    readUnavailable,
+    metadataRevision,
+    dimensions.length,
+    openedGridReference,
+    catalogueContext,
+    bindingReadPending,
+  ]);
 
   function withdrawGridSnapshot(message: string) {
     if (!mounted.current || activeGridReadContext.current !== gridReadContext)
@@ -3129,7 +3654,7 @@ export function Analyze({
         ].includes(reason.code));
     if (invalidated)
       withdrawGridSnapshot(
-        "Current access to this cell could not be confirmed. Read the grid again to check what is available.",
+        "Current access to this cell could not be confirmed. The grid has been cleared.",
       );
     return invalidated;
   }
@@ -3142,7 +3667,7 @@ export function Analyze({
   function applyCellEditability(editability: CellEditability) {
     if (editability.reasonCode === "CELL_UNAVAILABLE") {
       withdrawGridSnapshot(
-        "The selected cell is unavailable. Read the grid again to check what is available.",
+        "The selected cell is unavailable. Refresh data to check what is available.",
       );
       return false;
     }
@@ -3175,7 +3700,6 @@ export function Analyze({
     setResolvedChangeIds({ numeric: "", text: "" });
     setCellResolved(false);
     setCellEditability(null);
-    setWriteResult("");
     setCellReadBusy(true);
     setError("");
     try {
@@ -3256,8 +3780,7 @@ export function Analyze({
       activeGridReadContext.current === gridReadContext &&
       !controller.signal.aborted;
     setSelectedCell(cell);
-    setReviewed(false);
-    setWriteResult("");
+
     setResolvedChangeIds({ numeric: "", text: "" });
     setCellResolved(false);
     setCellEditability(null);
@@ -3331,6 +3854,10 @@ export function Analyze({
   const writeFunction =
     writeKind === "numeric" ? "facts.numeric.batch" : "facts.text.batch";
   const writeAuthorized = Boolean(catalog?.functions[writeFunction]);
+  const anyCellWriteAvailable = Boolean(
+    catalog?.functions["facts.numeric.batch"] ||
+      catalog?.functions["facts.text.batch"],
+  );
   const writeReady = Boolean(
     coordinateComplete &&
       cellResolved &&
@@ -3341,6 +3868,14 @@ export function Analyze({
         writeKind === "text" ||
         exactDecimal.test(writeValue)),
   );
+  const editHint =
+    writeOperation === "clear"
+      ? "Clear removes presence. It does not set numeric zero or empty text."
+      : writeOperation === "add"
+        ? "Add applies this exact decimal to the current numeric input once."
+        : writeKind === "text"
+          ? "Set replaces the text. An empty string remains a present text value."
+          : "Set replaces the numeric input. Zero remains a present value.";
   const exactWriteProgram =
     selectedCell && writeReady
       ? buildWritebackProgram(
@@ -3365,14 +3900,167 @@ export function Analyze({
     exactWriteProgram,
     JSON.stringify([catalog?.applicationAccess.issuer, subject]),
   );
+
+  const savedCellProgram = cellMutation.pending?.packet.body.program;
+  const savedCellArguments = savedCellProgram?.arguments as
+    | {
+        mutations?: {
+          coordinate: Record<string, string>;
+          expectedChangeId: string;
+        }[];
+      }
+    | undefined;
+  const savedCellMutation =
+    savedCellArguments?.mutations?.length === 1
+      ? savedCellArguments.mutations[0]
+      : undefined;
+  const savedCellCommitted =
+    !cellMutation.pending?.uncertain &&
+    cellMutation.pending?.outcome?.committedRevision != null;
+  const matchingCurrentSave = Boolean(
+    exactWriteProgram &&
+      savedCellProgram &&
+      canonicalJson(exactWriteProgram) === canonicalJson(savedCellProgram),
+  );
+  // A committed edit rereads its concurrency token. Recognize the untouched
+  // submitted intent for display only; the actual save still uses the current
+  // exact program and token. In particular, Add retains its delta, not its sum.
+  const displayingSavedIntent = Boolean(
+    savedCellCommitted &&
+      !writeTouched &&
+      selectedCell &&
+      savedCellMutation &&
+      canonicalJson(
+        buildWritebackProgram(
+          writeKind,
+          writeOperation,
+          selectedCell.members,
+          writeValue,
+          savedCellMutation.expectedChangeId,
+        ),
+      ) === canonicalJson(savedCellProgram),
+  );
+  // Core formatting can change a numeric literal. An untouched read of the same
+  // cell at the exact committed snapshot identifies it without parsing numbers
+  // or interpreting opaque change IDs in the browser.
+  const displayingCommittedCell = Boolean(
+    savedCellCommitted &&
+      !writeTouched &&
+      selectedCell &&
+      savedCellMutation &&
+      savedCellProgram?.function === writeFunction &&
+      canonicalJson(selectedCell.members) ===
+        canonicalJson(savedCellMutation.coordinate) &&
+      inspectorSnapshot === cellMutation.pending?.outcome?.committedRevision,
+  );
+  const previousCellSave = Boolean(
+    cellMutation.pending &&
+      !cellMutation.pending.uncertain &&
+      !cellMutation.frozen &&
+      !matchingCurrentSave &&
+      !displayingSavedIntent &&
+      !displayingCommittedCell,
+  );
+  // Use only labels available under the current metadata authority, never old
+  // packet IDs as a substitute for labels that are no longer available.
+  const previousCellLabels =
+    previousCellSave && savedCellMutation
+      ? dimensions.flatMap((dimension) => {
+          const member = savedCellMutation.coordinate[dimension.dimension_id];
+          const name = memberNames[dimension.dimension_id]?.[member];
+          return name
+            ? [{ dimension: dimension.name, name, id: dimension.dimension_id }]
+            : [];
+        })
+      : [];
+
+  const [publishedCopy, setPublishedCopy] = useState<{
+    owner: string;
+    sequence: number;
+  } | null>(null);
+  const refreshedCopy = useRef<typeof publishedCopy>(null);
   useEffect(() => {
-    if (!cellMutation.review) setReviewed(false);
-  }, [cellMutation.review]);
+    if (
+      !publishedCopy ||
+      publishedCopy === refreshedCopy.current ||
+      publishedCopy.owner !== catalogueContext ||
+      !loadedRead ||
+      busy ||
+      readInProgress ||
+      cellReadBusy ||
+      interactionBlocked ||
+      cellMutation.busy ||
+      writeTouched
+    )
+      return;
+    refreshedCopy.current = publishedCopy;
+    // Re-read through the existing authority and navigation fences. An edit
+    // already in progress keeps its original value and concurrency token until
+    // the user resolves it; publication never silently rebases that draft.
+    if (selectedCell && !calculatedGrid) void selectCell(selectedCell);
+    void scan(undefined, true, true);
+  }, [
+    publishedCopy,
+    catalogueContext,
+    loadedRead,
+    busy,
+    readInProgress,
+    cellReadBusy,
+    interactionBlocked,
+    cellMutation.busy,
+    writeTouched,
+    gridReadContext,
+  ]);
+
+  const refreshedSave = useRef("");
+  const committedSave =
+    !cellMutation.pending?.uncertain &&
+    cellMutation.pending?.outcome?.committedRevision != null
+      ? JSON.stringify([
+          activeScopeKey,
+          cellMutation.pending.outcome.jobId,
+          cellMutation.pending.outcome.committedRevision,
+        ])
+      : "";
+  useEffect(() => {
+    if (
+      !committedSave ||
+      refreshedSave.current === committedSave ||
+      !loadedRead ||
+      busy ||
+      readInProgress ||
+      interactionBlocked ||
+      cellMutation.busy
+    )
+      return;
+    // Refresh the current read plan once, regardless of its transport format,
+    // without changing its semantics, replaying an effect or moving focus.
+    // Only the exact saved edit becomes clean and gets a new cell snapshot;
+    // a later draft keeps its value and original concurrency fence.
+    refreshedSave.current = committedSave;
+    if (
+      selectedCell &&
+      exactWriteProgram &&
+      canonicalJson(cellMutation.pending?.packet.body.program) ===
+        canonicalJson(exactWriteProgram)
+    ) {
+      setWriteTouched(false);
+      void selectCell(selectedCell, true);
+    }
+    void scan(undefined, true, true);
+  }, [
+    committedSave,
+    loadedRead,
+    busy,
+    readInProgress,
+    interactionBlocked,
+    cellMutation.busy,
+    gridReadContext,
+  ]);
 
   async function submitWriteback() {
-    if (!writeReady || !reviewed || !cellMutation.review) return;
-    await runFocusedMutation(cellMutation.submit);
-    setReviewed(false);
+    if (!writeReady) return;
+    await runFocusedMutation(cellMutation.save);
   }
 
   async function runFocusedMutation(action: () => Promise<void>) {
@@ -3393,8 +4081,41 @@ export function Analyze({
             resolvedPage.pageSize,
             resolvedPage.offset,
           )
-        : nextCursor),
+        : cursorPaging?.nextCursor),
   );
+  const hasPreviousGridPage = Boolean(
+    loadedRead &&
+      (resolvedPage
+        ? resolvedPage.offset > 0
+        : cursorPaging && cursorPaging.starts.length > 1),
+  );
+  const hasGridPages = hasPreviousGridPage || hasMoreGridPages;
+  const gridPagePosition =
+    resolvedPage && hasGridPages
+      ? `Cells ${(resolvedPage.offset + 1).toLocaleString()}–${Math.min(
+          resolvedPage.offset + resolvedPage.pageSize,
+          resolvedPage.cells.length,
+        ).toLocaleString()} of ${resolvedPage.cells.length.toLocaleString()}`
+      : cursorPaging && hasGridPages
+        ? `Page ${cursorPaging.starts.length.toLocaleString()} · ${visibleRows.length} loaded cells`
+        : `${visibleRows.length} loaded cells`;
+
+  function changeGridPage(direction: -1 | 1) {
+    if (busy || readInProgress || !loadedRead) return;
+    if (resolvedPage) {
+      const offset = resolvedPage.offset + direction * resolvedPage.pageSize;
+      if (offset < 0 || offset >= resolvedPage.cells.length) return;
+      const focusRequest = gridFocus.begin();
+      setRows(
+        resolvedPageCells(resolvedPage.cells, resolvedPage.pageSize, offset),
+      );
+      setResolvedPage({ ...resolvedPage, offset });
+      gridFocus.finish(focusRequest);
+    } else {
+      const request = cursorPageRequest(cursorPaging, direction);
+      if (request) void scan(request);
+    }
+  }
   const matrix = useMemo(() => {
     if (!activeRowDimensions.length || !activeColumnDimensions.length)
       return null;
@@ -3402,11 +4123,13 @@ export function Analyze({
       activeRowDimensions,
       memberCatalog,
       axisSelectorFor,
+      resolvedPage?.memberOrder,
     );
     const compareColumns = gridMemberComparator(
       activeColumnDimensions,
       memberCatalog,
       axisSelectorFor,
+      resolvedPage?.memberOrder,
     );
     const key = (values: string[]) => JSON.stringify(values);
     const columnTuples = new Map<string, string[]>();
@@ -3446,6 +4169,7 @@ export function Analyze({
     memberCatalog,
     axisSelections,
     openedGridDefinition?.selection,
+    resolvedPage?.memberOrder,
   ]);
 
   const matrixCoordinate = (row: string[], column: string[]) => ({
@@ -3456,7 +4180,7 @@ export function Analyze({
     ),
   });
   const gridFocus = useGridFocus(
-    `${gridReadContext}:${presentation}`,
+    gridReadContext,
     matrix
       ? matrix.rowTuples.map(([rowKey, row]) =>
           matrix.columnTuples.map(([columnKey, column]) =>
@@ -3469,13 +4193,48 @@ export function Analyze({
           ),
         )
       : visibleRows.map((cell) => [gridCoordinateKey(cell.members, cell.kind)]),
-    busy || cellMutation.busy,
+    busy || readInProgress || cellMutation.busy,
     Boolean(cellMutation.pending),
     interactionBlocked,
   );
   const gridRoot = gridFocus.root;
   useLayoutEffect(() => {
-    if (interactionBlocked) cellReturn.current = null;
+    const pending = modelUpdateFocus.current;
+    if (!pending) return;
+    if (
+      pending.owner !== catalogueContext ||
+      pending.definition !== JSON.stringify(openedGridDefinition)
+    ) {
+      modelUpdateFocus.current = null;
+      return;
+    }
+    if (busy || interactionBlocked) return;
+    modelUpdateFocus.current = null;
+    if (
+      document.activeElement === document.body ||
+      document.activeElement === pending.trigger
+    )
+      gridRoot.current
+        ?.querySelector<HTMLElement>("[data-grid-focus-status]")
+        ?.focus();
+  }, [
+    openedGridDefinition,
+    catalogueContext,
+    busy,
+    interactionBlocked,
+    gridRoot,
+  ]);
+  useLayoutEffect(() => {
+    if (!selectedCell && copyReturn.current && !interactionBlocked) {
+      copyReturn.current = false;
+      gridRoot.current
+        ?.querySelector<HTMLElement>(".scenario-copy-workspace > summary")
+        ?.focus();
+    }
+    if (interactionBlocked) {
+      cellReturn.current = null;
+      copyReturn.current = false;
+    }
     if (selectedCell || busy || !cellReturn.current) return;
     const origin = cellReturn.current;
     cellReturn.current = null;
@@ -3489,113 +4248,14 @@ export function Analyze({
         ?.focus();
   }, [selectedCell, busy, interactionBlocked, gridRoot]);
 
-  const numericPresentationCells = useMemo(
-    () =>
-      visibleRows.filter(
-        (cell): cell is CubeCell & { amount: string } =>
-          cell.kind === "numeric" &&
-          typeof cell.amount === "string" &&
-          cell.amount !== "",
-      ),
-    [visibleRows],
-  );
-  const presentedNumericCells = numericPresentationCells.slice(0, 24);
-  const hasPresentText = visibleRows.some((cell) =>
-    cell.layerValues
-      ? Object.values(cell.layerValues).some((values) =>
-          values?.some((value) => value.present && value.unit === "text"),
-        )
-      : cell.kind === "text" && typeof cell.text === "string",
-  );
-  const hasSeparateValues = visibleRows.some(
-    (cell) => cellPresence(cell) === "Separate source values",
-  );
-  const presentationUnits = new Set(
-    visibleRows.flatMap((cell) =>
-      cell.layerValues
-        ? Object.values(cell.layerValues).flatMap((values) =>
-            (values || [])
-              .filter((value) => value.present && value.unit !== "text")
-              .map((value) =>
-                typeof value.unit === "object" && value.unit
-                  ? JSON.stringify(
-                      Object.entries(value.unit).sort(([left], [right]) =>
-                        left.localeCompare(right),
-                      ),
-                    )
-                  : JSON.stringify(value.unit),
-              ),
-          )
-        : cell.kind === "numeric" &&
-            typeof cell.amount === "string" &&
-            cell.amount !== ""
-          ? [JSON.stringify(cell.resultUnit || "amount")]
-          : [],
-    ),
-  );
-  const numericPresentationUnavailable =
-    openedGridDefinition?.dataSource.kind === "combined"
-      ? "KPI and chart presentations require a single source layer. Raw and calculated values remain separate in this view."
-      : !loadedRead
-        ? readingGrid
-          ? "Reading the grid. KPI and chart presentations will be available after a successful numeric read."
-          : "Read the grid to enable KPI and chart presentations."
-        : hasPresentText
-          ? "KPI and chart presentations require numeric values. The loaded page contains text, including any present empty text; these values remain in the grid."
-          : presentationUnits.size > 1
-            ? "KPI and chart presentations require compatible units. The loaded page contains different units."
-            : hasSeparateValues
-              ? "KPI and chart presentations require one value per coordinate. Separate source values remain in the grid."
-              : !numericPresentationCells.length
-                ? "KPI and chart presentations require a present numeric value. The loaded page has none; missing values are not treated as zero."
-                : "";
-  const numericPresentationNoteId = useId();
-  useEffect(() => {
-    if (
-      numericPresentationUnavailable &&
-      (presentation === "kpi" || presentation === "chart")
-    )
-      setPresentation("grid");
-  }, [numericPresentationUnavailable, presentation]);
-  const numericPresentationScope = `Showing ${presentedNumericCells.length} of ${numericPresentationCells.length} present numeric values on the loaded page.${visibleRows.length > numericPresentationCells.length ? " Missing values are omitted, not converted to zero." : ""}${hasMoreGridPages ? " More grid pages are available; this is not the complete selection." : ""}`;
-  const numericPresentationNote =
-    numericPresentationUnavailable ||
-    (presentation === "kpi" || presentation === "chart"
-      ? numericPresentationScope
-      : "");
-  const chartMaximum = useMemo(
-    () =>
-      Math.max(
-        0,
-        ...numericPresentationCells.slice(0, 24).map((cell) => {
-          const value = Math.abs(Number(cell.amount));
-          return Number.isFinite(value) ? value : 0;
-        }),
-      ),
-    [numericPresentationCells],
-  );
-
-  function presentationLabel(cell: CubeCell) {
-    return (
-      [...activeRowDimensions, ...activeColumnDimensions]
-        .map((dimension) => cell.members[dimension])
-        .filter(Boolean)
-        .join(" · ") || "Selected coordinate"
-    );
-  }
-
-  function presentationValue(cell: CubeCell & { amount: string }) {
-    const value = cell.layerValues && Object.values(cell.layerValues)[0]?.[0];
-    return value ? layerValueText(value) : cell.amount;
-  }
-
   function changeGridContext(action: () => void, replaceView = false) {
     const apply = () => {
       setWriteTouched(false);
-      setReviewed(false);
+
       if (replaceView && savedGridTouched) {
         setSavedGridId("");
         setSavedGridName("");
+        setSavedGridBaseline(null);
         setSavedGridTouched(false);
       }
       action();
@@ -3605,8 +4265,13 @@ export function Analyze({
     else apply();
   }
 
-  function openCellInspector(cell: CubeCell, trigger: HTMLButtonElement) {
+  function openCellInspector(
+    cell: CubeCell,
+    trigger: HTMLButtonElement,
+    accepted?: () => void,
+  ) {
     changeGridContext(() => {
+      accepted?.();
       cellTrigger.current = trigger;
       setCellInspectorOpening((opening) => opening + 1);
       if (calculatedGrid) void inspectCalculatedCell(cell);
@@ -3615,6 +4280,44 @@ export function Analyze({
   }
 
   const inspectorCloseBlocked = gridBusy || cellMutation.busy;
+  const detailOpen = detailTarget?.context === gridReadContext;
+  const canOpenSupportingDetail = Boolean(
+    !calculatedGrid &&
+      coordinateComplete &&
+      selectedCell?.kind === "numeric" &&
+      cellPresence(selectedCell) !== "Missing" &&
+      catalog?.functions["facts.export.page"] &&
+      catalog.functions["facts.cube.scan"],
+  );
+  function returnFromSupportingDetail(published: boolean) {
+    if (!detailTarget || detailTarget.context !== gridReadContext) return;
+    detailReturn.current = {
+      origin: detailTarget.origin,
+      from: document.activeElement,
+    };
+    setDetailTarget(null);
+    // A retained raw-cell proposal keeps its original optimistic concurrency
+    // identity. A detail save must never silently rebase that separate edit.
+    if (selectedCell && !writeTouched) void selectCell(selectedCell);
+    if (published) void scan(undefined, true, true);
+  }
+  useLayoutEffect(() => {
+    if (detailOpen || !detailReturn.current) return;
+    if (interactionBlocked) {
+      detailReturn.current = null;
+      return;
+    }
+    if (busy || readInProgress) return;
+    const { origin, from } = detailReturn.current;
+    detailReturn.current = null;
+    if (
+      document.activeElement !== document.body &&
+      document.activeElement !== from
+    )
+      return;
+    if (origin.isConnected && !origin.disabled) origin.focus();
+    else cellInspectorHeading.current?.focus();
+  }, [detailOpen, interactionBlocked, busy, readInProgress]);
   function closeCellInspector() {
     if (inspectorCloseBlocked) return;
     changeGridContext(() => {
@@ -3660,1331 +4363,1560 @@ export function Analyze({
         }
       : undefined;
 
-  return (
-    <div className="page analyze-page" ref={gridFocus.root}>
-      <div className="page-heading data-workspace-header">
-        <div>
-          <span>{app?.name || "Application"}</span>
-          <h1>Grid</h1>
-          <p>
-            Choose your view, read a snapshot and inspect or update exact cell
-            values.
-          </p>
-        </div>
-        <div className="data-stage-summary" aria-label="Grid snapshot status">
-          <span className={`task-state ${loadedRead ? "active" : "neutral"}`}>
-            {readingGrid
-              ? "Reading grid…"
-              : !loadedRead
-                ? "Ready to configure"
-                : resolvedStatus === "current-empty"
-                  ? "Current · Empty"
-                  : `${visibleRows.length} loaded cells`}
-          </span>
-          {calculatedGrid && (
-            <span className="task-state neutral">
-              {openedGridDefinition?.dataSource.kind === "combined"
-                ? "Combined"
-                : "Calculated"}{" "}
-              · read only
-            </span>
-          )}
-        </div>
-      </div>
-
-      {app && catalog && metadataRevision === catalog.revisions.metadata && (
-        <ScenarioPromotion
-          app={app}
-          catalog={catalog}
-          dimensions={dimensions}
-          memberCatalog={memberCatalog}
-          loadMembers={ensureMembers}
-          onRefreshCatalog={onRefreshCatalog}
-          comparisonControl={scenarioCopyControl}
-        />
-      )}
-      <section className="layout-summary" aria-label="Current grid layout">
-        {configuredLayout.map((axis) => (
-          <div key={axis.key}>
-            <small>{axis.label.toUpperCase()}</small>
-            <strong>{axis.text}</strong>
-          </div>
+  const primaryRowControl = (
+    <label className="layout-primary-control">
+      Rows
+      <select
+        aria-label="Rows"
+        value={rowDimension}
+        onChange={(event) => choosePrimaryAxis("rows", event.target.value)}
+      >
+        <option value="" disabled={Boolean(openedGridDefinition)}>
+          Choose dimension
+        </option>
+        {dimensions.map((dimension) => (
+          <option
+            key={dimension.dimension_id}
+            value={dimension.dimension_id}
+            disabled={
+              !openedGridDefinition &&
+              dimension.dimension_id === columnDimension
+            }
+          >
+            {dimension.name}
+          </option>
         ))}
-        <button
-          type="button"
-          aria-controls="grid-layout-drawer"
-          aria-expanded={layoutOpen}
-          onClick={() => setLayoutOpen((current) => !current)}
-        >
-          {layoutOpen ? "Close layout" : "Configure layout"}
-        </button>
-      </section>
-      <p className="context-note" aria-label="Configured grid source">
-        Configured source layer: {savedGridDefinition.dataSource.kind}.
-        Configuration does not mean a snapshot has been read.
-      </p>
-      {Boolean(catalog?.functions["facts.cube.resolved.read"]) && (
-        <section className="context-note" aria-label="Grid value semantics">
-          <label>
-            Value semantics
-            <select
-              value={readSemantics}
-              onChange={(event) => {
-                setReadSemantics(event.target.value as GridReadSemantics);
-                setRows([]);
-              }}
-            >
-              <option value="stored">Stored values</option>
-              <option value="own">Own input at each member</option>
-              <option value="effective">Effective governed value</option>
-            </select>
-          </label>
-          {readSemantics === "effective" && (
-            <>
-              <label>
-                Effective binding
-                <select
-                  value={`${resolvedBindingId}:${resolvedBindingStateToken}`}
-                  onChange={(event) => {
-                    const binding = resolvedBindings.find(
-                      (item) =>
-                        `${item.bindingId}:${item.stateToken}` ===
-                        event.target.value,
-                    );
-                    if (binding) {
-                      setResolvedBindingId(binding.bindingId);
-                      setResolvedBindingStateToken(binding.stateToken);
-                    }
-                  }}
-                >
-                  <option value=":">Choose an active binding</option>
-                  {resolvedBindings.map((binding) => (
-                    <option
-                      key={`${binding.bindingId}:${binding.stateToken}`}
-                      value={`${binding.bindingId}:${binding.stateToken}`}
-                    >
-                      {binding.bindingId} · {binding.stages.length} stages
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </>
-          )}
-          <p>
-            Own reads preserve direct parent input. Effective reads apply the
-            selected active calculation and hierarchy binding; they never write
-            or silently recalculate data. Saved definitions store the source
-            layer, not the read policy. Opening a view selects its displayed
-            supported default policy; an explicit view link restores its stated
-            supported read policy or refuses the read. Effective bindings are
-            session-only and are not restored by saved views or view links.
-          </p>
-        </section>
-      )}
-      {plannedRead && !readUnavailable && (
-        <p className="context-note" aria-label="Configured read policy">
-          Next read: {plannedRead.label}
-        </p>
-      )}
-      {readUnavailable && (
-        <p
+      </select>
+    </label>
+  );
+  const primaryColumnControl = (
+    <label className="layout-primary-control">
+      Columns
+      <select
+        aria-label="Columns"
+        value={columnDimension}
+        onChange={(event) => choosePrimaryAxis("columns", event.target.value)}
+      >
+        <option value="" disabled={Boolean(openedGridDefinition)}>
+          Choose dimension
+        </option>
+        {dimensions.map((dimension) => (
+          <option
+            key={dimension.dimension_id}
+            value={dimension.dimension_id}
+            disabled={
+              !openedGridDefinition && dimension.dimension_id === rowDimension
+            }
+          >
+            {dimension.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const rowMemberControl = rowDimension && (
+    <div className="axis-member-selection">
+      <span>Members of the first row axis</span>
+      <strong>{semanticAxisSummary(rowDimension)}</strong>
+      <button
+        type="button"
+        disabled={
+          calculatedGrid || !catalog?.functions["facts.cube.resolved.read"]
+        }
+        onClick={() => void openAxisSelector(rowDimension)}
+      >
+        Choose row members
+      </button>
+    </div>
+  );
+  const columnMemberControl = columnDimension && (
+    <div className="axis-member-selection">
+      <span>Members of the first column axis</span>
+      <strong>{semanticAxisSummary(columnDimension)}</strong>
+      <button
+        type="button"
+        disabled={
+          calculatedGrid || !catalog?.functions["facts.cube.resolved.read"]
+        }
+        onClick={() => void openAxisSelector(columnDimension)}
+      >
+        Choose column members
+      </button>
+    </div>
+  );
+
+  const gridStarted = Boolean(
+    openedGridDefinition ||
+      rowDimension ||
+      columnDimension ||
+      layoutOpen ||
+      savedGridId ||
+      savedGridTouched ||
+      selectedCell ||
+      loadedRead,
+  );
+
+  const viewLibraryVisible =
+    !gridStarted || viewLibraryOpen || Boolean(currentPendingViewSave);
+
+  const rawCellEntry =
+    app &&
+    catalog &&
+    metadataRevision !== null &&
+    loadedRead?.plan.kind === "stored" &&
+    writeAuthorized &&
+    catalog.functions["facts.cell.editability.read"] ? (
+      <RawCellEntry
+        key={gridReadContext}
+        app={app}
+        catalog={catalog}
+        dimensions={dimensions}
+        metadataRevision={metadataRevision}
+        fixedMembers={loadedRead.plan.members}
+        disabled={busy || interactionBlocked || cellMutation.frozen}
+        loadMembers={ensureMembers}
+        onOpen={(coordinate, trigger, accepted) =>
+          openCellInspector(
+            {
+              members: coordinate,
+              kind: "numeric",
+              amount: "",
+              changeId: "",
+            },
+            trigger,
+            accepted,
+          )
+        }
+      />
+    ) : null;
+
+  const valueSettingsAvailable =
+    Boolean(catalog?.functions["facts.cube.resolved.read"]) &&
+    !groupAssignedGrid;
+  const gridReadSummary = (
+    <>
+      {plannedRead && !readUnavailable && !loadedRead && (
+        <span
           className="context-note"
-          role="status"
-          aria-label="Grid read unavailable"
+          role="note"
+          aria-label="Configured read policy"
         >
-          {readUnavailable}
-        </p>
+          <strong>{readingGrid ? "Loading:" : "Selected:"}</strong>{" "}
+          {plannedRead.label}
+        </span>
       )}
       {loadedRead && (
-        <p className="context-note" aria-label="Loaded grid read">
-          {source}
+        <span
+          className="context-note"
+          role="note"
+          aria-label="Loaded grid read"
+        >
+          <strong>Showing:</strong> {source}
           {hasMoreGridPages && " · More pages available"}
-        </p>
+        </span>
       )}
-      {targetViewId && savedGridResult && (
-        <p className="context-note" role="status">
-          {savedGridResult}
-        </p>
+      {!loadedRead && (!plannedRead || readUnavailable) && (
+        <span>Value settings</span>
       )}
+    </>
+  );
 
-      <aside
-        id="grid-layout-drawer"
-        className={layoutOpen ? "layout-drawer open" : "layout-drawer"}
-        aria-label="Pages, rows, columns and filters"
-        hidden={!layoutOpen}
+  return (
+    <>
+      <div
+        className="page analyze-page"
+        hidden={detailOpen}
+        data-grid-stage={gridStarted ? "working" : "entry"}
+        data-cell-open={Boolean(loadedRead && selectedCell)}
+        ref={gridFocus.root}
       >
-        <div className="drawer-heading">
+        <div className="page-heading data-workspace-header">
           <div>
-            <span>Grid designer</span>
-            <h2>Pages, rows, columns and filters</h2>
+            <h1>{openedGridDefinition?.name || "Data views"}</h1>
           </div>
-          <button
-            type="button"
-            aria-label="Close grid layout"
-            onClick={() => setLayoutOpen(false)}
+          <div
+            className="data-stage-summary"
+            role="group"
+            aria-label="Grid snapshot status"
           >
-            ×
-          </button>
+            <span className={`task-state ${loadedRead ? "active" : "neutral"}`}>
+              {currentChangedLinkedView
+                ? "View changed"
+                : readingGrid
+                  ? "Reading grid…"
+                  : readFailure
+                    ? "Values unavailable"
+                    : !loadedRead
+                      ? activeRowDimensions.length &&
+                        activeColumnDimensions.length
+                        ? "Values not loaded"
+                        : "Ready to configure"
+                      : resolvedStatus === "current-empty"
+                        ? "Current · Empty"
+                        : `${visibleRows.length} loaded cells`}
+            </span>
+            {calculatedGrid && (
+              <span className="task-state neutral">
+                {openedGridDefinition?.dataSource.kind === "combined"
+                  ? "Combined"
+                  : "Calculated"}{" "}
+                · read only
+              </span>
+            )}
+          </div>
+          <div className="grid-heading-actions">
+            {(gridStarted || currentChangedLinkedView) &&
+              Boolean(
+                catalog?.functions["grid.definition.list"] ||
+                  catalog?.functions["grid.definition.save"],
+              ) && (
+                <button
+                  type="button"
+                  ref={viewLibraryButton}
+                  aria-controls="grid-view-library"
+                  aria-expanded={
+                    !currentChangedLinkedView && viewLibraryVisible
+                  }
+                  onClick={() => {
+                    if (currentChangedLinkedView) {
+                      setChangedLinkedView(null);
+                      setViewLibraryOpen(true);
+                    } else setViewLibraryOpen((current) => !current);
+                  }}
+                >
+                  Views
+                </button>
+              )}
+            {!currentChangedLinkedView &&
+              (gridStarted ? (
+                <button
+                  type="button"
+                  aria-controls="grid-layout-drawer"
+                  aria-expanded={layoutOpen}
+                  onClick={() => setLayoutOpen((current) => !current)}
+                >
+                  {layoutOpen ? "Close layout" : "Edit layout"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="saved-view-open"
+                  onClick={beginNewView}
+                  disabled={busy}
+                >
+                  New view
+                </button>
+              ))}
+          </div>
         </div>
-        <p>
-          {openedGridDefinition
-            ? "Rows and Columns choose the first axis by swapping its position with the selected dimension. Every dimension keeps its member selection and exclusions. Use the ordered layout below to move or reorder any axis; source layer, suppression and page size stay unchanged."
-            : "Choose the two initial axes here. The point of view below selects members for the remaining dimensions. Open a saved view to arrange all of its ordered axes."}
-        </p>
-        <section className="layout-builder" aria-label="Grid layout">
-          <label>
-            Rows
-            <select
-              aria-label="Rows"
-              value={rowDimension}
-              onChange={(event) =>
-                choosePrimaryAxis("rows", event.target.value)
-              }
-            >
-              <option value="" disabled={Boolean(openedGridDefinition)}>
-                Choose dimension
-              </option>
-              {dimensions.map((dimension) => (
-                <option
-                  key={dimension.dimension_id}
-                  value={dimension.dimension_id}
-                  disabled={
-                    !openedGridDefinition &&
-                    dimension.dimension_id === columnDimension
-                  }
-                >
-                  {dimension.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {rowDimension && (
-            <div className="axis-member-selection">
-              <span>Row members</span>
-              <strong>{semanticAxisSummary(rowDimension)}</strong>
-              <button
-                type="button"
-                disabled={
-                  calculatedGrid ||
-                  !catalog?.functions["facts.cube.resolved.read"]
-                }
-                onClick={() => void openAxisSelector(rowDimension)}
-              >
-                Choose row members
-              </button>
-            </div>
-          )}
-          <label>
-            Columns
-            <select
-              aria-label="Columns"
-              value={columnDimension}
-              onChange={(event) =>
-                choosePrimaryAxis("columns", event.target.value)
-              }
-            >
-              <option value="" disabled={Boolean(openedGridDefinition)}>
-                Choose dimension
-              </option>
-              {dimensions.map((dimension) => (
-                <option
-                  key={dimension.dimension_id}
-                  value={dimension.dimension_id}
-                  disabled={
-                    !openedGridDefinition &&
-                    dimension.dimension_id === rowDimension
-                  }
-                >
-                  {dimension.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          {columnDimension && (
-            <div className="axis-member-selection">
-              <span>Column members</span>
-              <strong>{semanticAxisSummary(columnDimension)}</strong>
-              <button
-                type="button"
-                disabled={
-                  calculatedGrid ||
-                  !catalog?.functions["facts.cube.resolved.read"]
-                }
-                onClick={() => void openAxisSelector(columnDimension)}
-              >
-                Choose column members
-              </button>
-            </div>
-          )}
-          <button
-            onClick={suggestLayout}
-            disabled={busy || dimensions.length < 2}
+
+        {currentChangedLinkedView && (
+          <div
+            className="inline-error"
+            role="alert"
+            tabIndex={-1}
+            data-grid-focus-error="read"
           >
-            Suggest layout
-          </button>
-        </section>
-        {openedGridDefinition && (
-          <section aria-label="Ordered view layout">
-            <h3>Ordered axes</h3>
-            <p>
-              Rows and Columns each require at least one axis. Moving an axis
-              appends it to its destination; use Earlier and Later to change its
-              order. Pages and Filters retain the exact existing member
-              selections, including sets and exclusions.
+            <strong>{currentChangedLinkedView.name}</strong>
+            <p>This saved view has changed since it was opened.</p>
+            <div className="actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={interactionBlocked || busy}
+                onClick={() =>
+                  openChosenView(currentChangedLinkedView, targetAnalyticalRead)
+                }
+              >
+                Open current view
+              </button>
+            </div>
+          </div>
+        )}
+        <div
+          className="grid-view-controls"
+          hidden={Boolean(currentChangedLinkedView)}
+        >
+          {!gridStarted && (
+            <p className="grid-entry-intro">
+              {canReadSavedGrids
+                ? "Open a saved view, or start a new view with your own layout."
+                : "Start a new view to choose dimensions and members."}
             </p>
-            {layoutRoles.map((role) => (
-              <fieldset key={role}>
-                <legend>{layoutRoleLabels[role]}</legend>
-                {openedGridDefinition.layout[role].length === 0 && (
-                  <p>No axes</p>
-                )}
-                {openedGridDefinition.layout[role].map(
-                  (dimensionId, position) => {
-                    const name =
-                      dimensions.find(
-                        (item) => item.dimension_id === dimensionId,
-                      )?.name || dimensionId;
-                    const requiredLast =
-                      (role === "rows" || role === "columns") &&
-                      openedGridDefinition.layout[role].length === 1;
-                    return (
-                      <div key={dimensionId}>
-                        <label>
-                          {position + 1}. {name}
-                          <select
-                            aria-label={`${name} axis location`}
-                            ref={(node) => {
-                              if (node)
-                                layoutControls.current.set(dimensionId, node);
-                              else layoutControls.current.delete(dimensionId);
-                            }}
-                            value={role}
-                            onChange={(event) =>
-                              moveCanonicalAxis(
-                                dimensionId,
-                                role,
-                                event.target.value as LayoutRole,
-                              )
-                            }
+          )}
+          <div
+            className="analysis-tools"
+            id="grid-view-library"
+            hidden={!viewLibraryVisible}
+          >
+            {Boolean(
+              catalog?.functions["grid.definition.list"] ||
+                catalog?.functions["grid.definition.save"],
+            ) && (
+              <section
+                className="shared-grid-definitions saved-grid-browser"
+                aria-label="Saved views"
+                aria-busy={readingSavedGrids}
+              >
+                {canReadSavedGrids && (
+                  <>
+                    <div className="shared-grid-row">
+                      <SavedViewLibrary
+                        key={savedGridReadKey}
+                        owner={catalogueContext}
+                        grids={currentSavedGrids}
+                        selected={selectedSavedGrid}
+                        onSelect={setSelectedSavedGrid}
+                        onOpen={openChosenView}
+                        openDisabled={busy || readingSavedGrids}
+                        disabled={readingSavedGrids}
+                        dimensions={dimensions}
+                        canOpen={canOpenSavedGrid}
+                      />
+                      <div className="saved-grid-selection" role="status">
+                        <span>Selected view</span>
+                        {selectedGrid ? (
+                          <>
+                            <strong>{selectedGrid.name}</strong>
+                            <code>{selectedGrid.gridId}</code>
+                          </>
+                        ) : (
+                          <span>None selected</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="saved-view-open"
+                        onClick={() =>
+                          selectedGrid && openChosenView(selectedGrid)
+                        }
+                        disabled={
+                          busy ||
+                          readingSavedGrids ||
+                          !selectedGrid ||
+                          !canOpenSavedGrid(selectedGrid)
+                        }
+                      >
+                        Open view
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void readSavedGrids()}
+                        disabled={readingSavedGrids}
+                      >
+                        Refresh list
+                      </button>
+                      {Boolean(catalog?.functions["grid.definition.save"]) && (
+                        <>
+                          {gridStarted && (
+                            <button
+                              type="button"
+                              onClick={beginNewView}
+                              disabled={busy}
+                            >
+                              New view
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={beginSaveAs}
+                            disabled={busy || !openedGridDefinition}
                           >
-                            {layoutRoles.map((target) => (
-                              <option
-                                key={target}
-                                value={target}
-                                disabled={requiredLast && target !== role}
+                            Save as
+                          </button>
+                        </>
+                      )}
+                      {Boolean(
+                        catalog?.functions["grid.definition.delete"],
+                      ) && (
+                        <button
+                          type="button"
+                          onClick={() => void deleteSharedGrid()}
+                          disabled={
+                            busy ||
+                            Boolean(currentPendingViewSave) ||
+                            viewDeleteRecovery.pending ||
+                            viewDeleteRecovery.busy ||
+                            readingSavedGrids ||
+                            !selectedGrid
+                          }
+                        >
+                          Delete view
+                        </button>
+                      )}
+                    </div>
+                    <p className="saved-grid-list-status" aria-live="polite">
+                      {readingSavedGrids
+                        ? "Loading saved views…"
+                        : currentSavedGridsError
+                          ? "Saved views could not be loaded. Refresh to retry."
+                          : currentSavedGridsRead
+                            ? `${currentSavedGrids.length} saved view${currentSavedGrids.length === 1 ? "" : "s"}`
+                            : "Saved views not loaded."}
+                    </p>
+                    {currentSavedGridsError && (
+                      <p role="alert">{currentSavedGridsError}</p>
+                    )}
+                  </>
+                )}
+                {openedGridDefinition && (
+                  <details className="saved-view-context">
+                    <summary>Opened view layout</summary>
+                    <dl
+                      className="saved-grid-open-context"
+                      aria-label="Opened grid layout"
+                    >
+                      {configuredLayout.map((axis) => (
+                        <div key={axis.key}>
+                          <dt>{axis.label}</dt>
+                          <dd>{axis.text}</dd>
+                        </div>
+                      ))}
+                      <div>
+                        <dt>Layer</dt>
+                        <dd>{openedGridDefinition.dataSource.kind}</dd>
+                      </div>
+                    </dl>
+                  </details>
+                )}
+              </section>
+            )}
+          </div>
+
+          {Boolean(catalog?.functions["grid.definition.save"]) && (
+            <details
+              className="saved-grid-save"
+              ref={saveViewDetails}
+              onToggle={(event) => {
+                const open = event.currentTarget.open;
+                if (
+                  !open &&
+                  savedGridBaseline &&
+                  !savedGridTouched &&
+                  !viewLibraryVisible &&
+                  !layoutOpen &&
+                  !currentPendingViewSave &&
+                  event.currentTarget.contains(document.activeElement)
+                )
+                  viewLibraryButton.current?.focus();
+                setViewNamingOpen(open);
+              }}
+              hidden={
+                !currentPendingViewSave &&
+                (!gridStarted ||
+                  Boolean(
+                    savedGridBaseline &&
+                      !savedGridTouched &&
+                      !viewLibraryVisible &&
+                      !layoutOpen &&
+                      !viewNamingOpen,
+                  ))
+              }
+            >
+              <summary>Name and save view</summary>
+              <div className="shared-grid-authoring">
+                <input
+                  type="hidden"
+                  data-testid="saved-view-id"
+                  value={savedGridId}
+                  readOnly
+                />
+                <label>
+                  Display name
+                  <input
+                    ref={saveViewNameInput}
+                    value={savedGridName}
+                    maxLength={200}
+                    onChange={(event) => {
+                      setSavedGridName(event.target.value);
+                      setSavedGridTouched(true);
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => void saveSharedGrid()}
+                  disabled={
+                    !savedGridReady ||
+                    busy ||
+                    Boolean(currentPendingViewSave) ||
+                    viewDeleteRecovery.pending ||
+                    viewDeleteRecovery.busy
+                  }
+                >
+                  Save view
+                </button>
+              </div>
+            </details>
+          )}
+          {currentPendingViewSave && (
+            <div className="saved-grid-recovery" role="status">
+              <p>
+                The save of {currentPendingViewSave.name} is unconfirmed. Check
+                the original request before saving or deleting a view.
+              </p>
+              <button
+                type="button"
+                disabled={busy || !viewSaveRecovery.lease}
+                onClick={() => void retryViewSave()}
+              >
+                Check original view save
+              </button>
+            </div>
+          )}
+
+          {savedGridResult && (
+            <p className="context-note" role="status">
+              {savedGridResult}
+            </p>
+          )}
+
+          {viewDeleteRecovery.message && (
+            <p role="alert" className="alert">
+              {viewDeleteRecovery.message}
+            </p>
+          )}
+          {viewDeleteRecovery.pending && (
+            <section
+              className="saved-grid-recovery"
+              aria-label="Unconfirmed view deletion"
+            >
+              <h3 ref={viewDeletionHeading} tabIndex={-1}>
+                Deletion not confirmed
+              </h3>
+              <p>
+                {viewDeleteRecovery.review
+                  ? `The deletion of ${viewDeleteRecovery.review.name} is unconfirmed. `
+                  : ""}
+                Check its outcome before saving or deleting another view.
+              </p>
+              <button
+                type="button"
+                disabled={
+                  viewDeleteRecovery.busy ||
+                  !(
+                    viewDeleteRecovery.canCheckReceipt ||
+                    viewDeleteRecovery.retryReady
+                  )
+                }
+                onClick={() =>
+                  void (viewDeleteRecovery.canCheckReceipt
+                    ? viewDeleteRecovery.checkReceipt()
+                    : viewDeleteRecovery.retry())
+                }
+              >
+                Check deletion outcome
+              </button>
+              {viewDeleteRecovery.canCheckReceipt &&
+                viewDeleteRecovery.retryReady && (
+                  <button
+                    type="button"
+                    disabled={viewDeleteRecovery.busy}
+                    onClick={() => void viewDeleteRecovery.retry()}
+                  >
+                    Retry original deletion
+                  </button>
+                )}
+              {viewDeleteRecovery.canCloseRecovery && (
+                <button
+                  type="button"
+                  disabled={viewDeleteRecovery.busy}
+                  onClick={() => {
+                    if (viewDeleteRecovery.closeRecovery())
+                      void readSavedGrids();
+                  }}
+                >
+                  Close unconfirmed deletion
+                </button>
+              )}
+            </section>
+          )}
+
+          <aside
+            id="grid-layout-drawer"
+            className={layoutOpen ? "layout-drawer open" : "layout-drawer"}
+            aria-label="Pages, rows, columns and filters"
+            hidden={!layoutOpen}
+          >
+            <div className="drawer-heading">
+              <div>
+                <span>View layout</span>
+                <h2 ref={layoutHeading} tabIndex={-1}>
+                  Pages, rows, columns and filters
+                </h2>
+              </div>
+              <button
+                type="button"
+                aria-label="Close grid layout"
+                onClick={() => setLayoutOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="layout-editor-toolbar">
+              <p>
+                {openedGridDefinition
+                  ? "Move dimensions between areas, or use Earlier and Later to change their order."
+                  : "Choose rows and columns, then select the remaining members below."}
+              </p>
+              <button
+                onClick={suggestLayout}
+                disabled={busy || dimensions.length < 2}
+              >
+                Suggest layout
+              </button>
+            </div>
+            <section
+              className="layout-axis-areas"
+              aria-label={
+                openedGridDefinition ? "Ordered view layout" : "Grid layout"
+              }
+            >
+              {layoutRoles
+                .filter(
+                  (role) =>
+                    openedGridDefinition ||
+                    role === "rows" ||
+                    role === "columns",
+                )
+                .map((role) => (
+                  <fieldset
+                    key={role}
+                    className="layout-axis-area"
+                    data-axis-role={role}
+                  >
+                    <legend>{layoutRoleLabels[role]}</legend>
+                    {openedGridDefinition ? (
+                      <>
+                        {openedGridDefinition.layout[role].length === 0 && (
+                          <p>No axes</p>
+                        )}
+                        {openedGridDefinition.layout[role].map(
+                          (dimensionId, position) => {
+                            const name =
+                              dimensions.find(
+                                (item) => item.dimension_id === dimensionId,
+                              )?.name || dimensionId;
+                            const requiredLast =
+                              (role === "rows" || role === "columns") &&
+                              openedGridDefinition.layout[role].length === 1;
+                            return (
+                              <div
+                                className="layout-axis-item"
+                                key={dimensionId}
                               >
-                                {layoutRoleLabels[target]}
+                                <label>
+                                  <span className="layout-axis-name">
+                                    {position + 1}. {name}
+                                  </span>
+                                  <select
+                                    aria-label={`${name} axis location`}
+                                    ref={(node) => {
+                                      if (node)
+                                        layoutControls.current.set(
+                                          dimensionId,
+                                          node,
+                                        );
+                                      else
+                                        layoutControls.current.delete(
+                                          dimensionId,
+                                        );
+                                    }}
+                                    value={role}
+                                    onChange={(event) =>
+                                      moveCanonicalAxis(
+                                        dimensionId,
+                                        role,
+                                        event.target.value as LayoutRole,
+                                      )
+                                    }
+                                  >
+                                    {layoutRoles.map((target) => (
+                                      <option
+                                        key={target}
+                                        value={target}
+                                        disabled={
+                                          requiredLast && target !== role
+                                        }
+                                      >
+                                        {layoutRoleLabels[target]}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  aria-label={`Move ${name} earlier in ${layoutRoleLabels[role]}`}
+                                  disabled={position === 0}
+                                  onClick={() =>
+                                    reorderCanonicalAxis(role, position, -1)
+                                  }
+                                >
+                                  Earlier
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Move ${name} later in ${layoutRoleLabels[role]}`}
+                                  disabled={
+                                    position ===
+                                    openedGridDefinition.layout[role].length - 1
+                                  }
+                                  onClick={() =>
+                                    reorderCanonicalAxis(role, position, 1)
+                                  }
+                                >
+                                  Later
+                                </button>
+                              </div>
+                            );
+                          },
+                        )}
+
+                        {(role === "rows" || role === "columns") && (
+                          <details className="layout-primary-swap">
+                            <summary>
+                              {role === "rows"
+                                ? "Swap first row axis"
+                                : "Swap first column axis"}
+                            </summary>
+                            <p>
+                              The chosen dimension exchanges places with the
+                              first axis.
+                            </p>
+                            {role === "rows"
+                              ? primaryRowControl
+                              : primaryColumnControl}
+                          </details>
+                        )}
+                      </>
+                    ) : role === "rows" ? (
+                      primaryRowControl
+                    ) : (
+                      primaryColumnControl
+                    )}
+                    {role === "rows" && rowMemberControl}
+                    {role === "columns" && columnMemberControl}
+                  </fieldset>
+                ))}
+            </section>
+          </aside>
+          <div
+            className="pov-bar"
+            role="group"
+            aria-label="Point of view"
+            hidden={Boolean(currentChangedLinkedView) || !gridStarted}
+          >
+            {povDimensions.map((dimension) => {
+              const savedDimension =
+                openedGridDefinition?.selection.dimensions.find(
+                  (item) => item.dimensionId === dimension.dimension_id,
+                );
+              const savedSelector = savedDimension?.include;
+              const selectedMemberId =
+                savedSelector?.kind === "member"
+                  ? savedSelector.memberId
+                  : pov[dimension.dimension_id] || "";
+              const memberLabels = memberNames[dimension.dimension_id] || {};
+              const summary: CubeSelector | null =
+                savedSelector ||
+                (selectedMemberId
+                  ? { kind: "member", memberId: selectedMemberId }
+                  : null);
+              const labels = { members: memberLabels };
+              const memberSummary = summary
+                ? `${selectorSummary(summary, labels)}${savedDimension?.exclude ? ` · excluding ${selectorSummary(savedDimension.exclude, labels)}` : ""}`
+                : readSemantics === "stored"
+                  ? "All members"
+                  : "All active members";
+              return (
+                <div
+                  className="pov-selector-control"
+                  key={dimension.dimension_id}
+                >
+                  <button
+                    type="button"
+                    aria-label={`${dimension.name} ${memberSummary}, point of view`}
+                    aria-haspopup="dialog"
+                    onClick={() => void openPovSelector(dimension.dimension_id)}
+                  >
+                    <span className="pov-dimension-name">{dimension.name}</span>{" "}
+                    <strong>{memberSummary}</strong>
+                    <span aria-hidden="true">▾</span>
+                  </button>
+                </div>
+              );
+            })}
+            <span className="pov-spacer" />
+            <button
+              hidden={layoutOpen || readFailure?.access || readFailure?.model}
+              onClick={() => scan(undefined, false, true)}
+              disabled={
+                busy ||
+                readInProgress ||
+                !dimensions.length ||
+                !activeRowDimensions.length ||
+                !activeColumnDimensions.length ||
+                Boolean(readUnavailable)
+              }
+            >
+              {busy || readInProgress ? "Refreshing…" : "Refresh data"}
+            </button>
+          </div>
+
+          <div className="grid-options">
+            {valueSettingsAvailable ? (
+              <details className="grid-value-settings">
+                <summary title="Value settings">{gridReadSummary}</summary>
+                <div
+                  className="grid-read-context"
+                  data-grid-stage={gridStarted ? "working" : "entry"}
+                >
+                  <section
+                    className="context-note"
+                    aria-label="Grid value semantics"
+                  >
+                    <label>
+                      Values to show
+                      <select
+                        value={readSemantics}
+                        onChange={(event) => {
+                          const semantics = event.target
+                            .value as GridReadSemantics;
+                          changeGridContext(() => {
+                            setReadSemantics(semantics);
+                            setBindingReadPending(
+                              Boolean(
+                                semantics === "effective" &&
+                                  !openedGridDefinition &&
+                                  catalog?.functions[
+                                    "facts.cube.resolved.binding.list"
+                                  ],
+                              ),
+                            );
+                            if (
+                              !layoutOpen &&
+                              activeRowDimensions.length &&
+                              activeColumnDimensions.length
+                            )
+                              queueGridRead("selection");
+                          });
+                        }}
+                      >
+                        <option value="stored">Stored values</option>
+                        <option value="own">Own input at each member</option>
+                        <option value="effective">Effective value</option>
+                      </select>
+                    </label>
+                    {readSemantics === "effective" && (
+                      <>
+                        <label>
+                          Effective binding
+                          <select
+                            value={`${resolvedBindingId}:${resolvedBindingStateToken}`}
+                            disabled={bindingReadPending}
+                            onChange={(event) => {
+                              const binding = resolvedBindings.find(
+                                (item) =>
+                                  `${item.bindingId}:${item.stateToken}` ===
+                                  event.target.value,
+                              );
+                              if (binding) {
+                                changeGridContext(() => {
+                                  setResolvedBindingId(binding.bindingId);
+                                  setResolvedBindingStateToken(
+                                    binding.stateToken,
+                                  );
+                                  if (
+                                    !layoutOpen &&
+                                    activeRowDimensions.length &&
+                                    activeColumnDimensions.length
+                                  )
+                                    queueGridRead("selection");
+                                });
+                              }
+                            }}
+                          >
+                            <option value=":">Choose an active binding</option>
+                            {resolvedBindings.map((binding) => (
+                              <option
+                                key={`${binding.bindingId}:${binding.stateToken}`}
+                                value={`${binding.bindingId}:${binding.stateToken}`}
+                              >
+                                {binding.bindingId} · {binding.stages.length}{" "}
+                                stages
                               </option>
                             ))}
                           </select>
                         </label>
-                        <button
-                          type="button"
-                          aria-label={`Move ${name} earlier in ${layoutRoleLabels[role]}`}
-                          disabled={position === 0}
-                          onClick={() =>
-                            reorderCanonicalAxis(role, position, -1)
-                          }
-                        >
-                          Earlier
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Move ${name} later in ${layoutRoleLabels[role]}`}
-                          disabled={
-                            position ===
-                            openedGridDefinition.layout[role].length - 1
-                          }
-                          onClick={() =>
-                            reorderCanonicalAxis(role, position, 1)
-                          }
-                        >
-                          Later
-                        </button>
+                      </>
+                    )}
+                  </section>
+                  <details className="grid-value-help">
+                    <summary>About these values</summary>
+                    <p
+                      className="context-note"
+                      role="note"
+                      aria-label="Configured grid source"
+                    >
+                      Source layer:{" "}
+                      {savedGridDefinition.dataSource.kind === "combined"
+                        ? "Raw and calculated"
+                        : savedGridDefinition.dataSource.kind === "calculated"
+                          ? "Calculated result"
+                          : "Raw"}
+                      .
+                    </p>
+                    <dl>
+                      <div>
+                        <dt>Stored values</dt>
+                        <dd>
+                          Read the stored raw values or the named calculation
+                          result. Combined views show raw and calculated values
+                          separately.
+                        </dd>
                       </div>
-                    );
-                  },
-                )}
-              </fieldset>
-            ))}
-          </section>
-        )}
-        {!openedGridDefinition && (
-          <dl className="layout-drawer-summary">
-            <div>
-              <dt>Pages</dt>
-              <dd>
-                {Object.keys(pov).length
-                  ? "Point of view"
-                  : "Choose axes first"}
-              </dd>
-            </div>
-            <div>
-              <dt>Filters</dt>
-              <dd>
-                {Object.entries(pov).length
-                  ? Object.entries(pov)
-                      .map(([dimension, member]) => `${dimension}: ${member}`)
-                      .join(" · ")
-                  : "No fixed members"}
-              </dd>
-            </div>
-          </dl>
-        )}
-      </aside>
-
-      <div className="analysis-tools">
-        {Boolean(
-          catalog?.functions["grid.definition.list"] ||
-            catalog?.functions["grid.definition.save"],
-        ) && (
-          <section
-            className="shared-grid-definitions saved-grid-browser"
-            aria-label="Saved views"
-            aria-busy={readingSavedGrids}
-          >
-            <h2>Saved views</h2>
-            <p>
-              Views shared with this application. Open one to use its saved
-              rows, columns and point of view.
-            </p>
-            {canReadSavedGrids && (
-              <>
-                <div className="shared-grid-row">
-                  <label>
-                    Saved view
-                    <select
-                      aria-label="Saved view"
-                      value={selectedSavedGrid}
-                      disabled={readingSavedGrids || !currentSavedGrids.length}
-                      onChange={(event) =>
-                        setSelectedSavedGrid(event.target.value)
-                      }
-                    >
-                      {!currentSavedGrids.length && (
-                        <option value="">
-                          {readingSavedGrids
-                            ? "Loading saved views…"
-                            : currentSavedGridsError
-                              ? "Unable to load saved views"
-                              : currentSavedGridsRead
-                                ? "No saved views"
-                                : "Saved views not loaded"}
-                        </option>
-                      )}
-                      {currentSavedGrids.map((grid) => (
-                        <option key={grid.gridId} value={grid.gridId}>
-                          {grid.name}
-                          {!canOpenSavedGrid(grid)
-                            ? " · unavailable in the current application"
-                            : ""}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      selectedGrid &&
-                      changeGridContext(() => openSavedGrid(selectedGrid), true)
-                    }
-                    disabled={
-                      busy ||
-                      readingSavedGrids ||
-                      !selectedGrid ||
-                      !canOpenSavedGrid(selectedGrid)
-                    }
-                  >
-                    Open view
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void readSavedGrids()}
-                    disabled={readingSavedGrids}
-                  >
-                    Refresh views
-                  </button>
-                  {Boolean(catalog?.functions["grid.definition.delete"]) && (
-                    <button
-                      type="button"
-                      onClick={() => void deleteSharedGrid()}
-                      disabled={busy || readingSavedGrids || !selectedGrid}
-                    >
-                      Delete view
-                    </button>
-                  )}
-                </div>
-                <p className="saved-grid-list-status" aria-live="polite">
-                  {readingSavedGrids
-                    ? "Loading saved views…"
-                    : currentSavedGridsError
-                      ? "Saved views could not be loaded. Refresh to retry."
-                      : currentSavedGridsRead
-                        ? `${currentSavedGrids.length} saved view${currentSavedGrids.length === 1 ? "" : "s"}`
-                        : "Saved views not loaded."}
-                </p>
-                {currentSavedGridsError && (
-                  <p role="alert">{currentSavedGridsError}</p>
-                )}
-              </>
-            )}
-            {Boolean(catalog?.functions["grid.definition.save"]) && (
-              <details className="saved-grid-save">
-                <summary>Save current view</summary>
-                <div className="shared-grid-authoring">
-                  <label>
-                    Stable grid ID
-                    <input
-                      value={savedGridId}
-                      maxLength={128}
-                      onChange={(event) => {
-                        setSavedGridId(event.target.value);
-                        setSavedGridTouched(true);
-                      }}
-                    />
-                  </label>
-                  <label>
-                    Display name
-                    <input
-                      value={savedGridName}
-                      maxLength={200}
-                      onChange={(event) => {
-                        setSavedGridName(event.target.value);
-                        setSavedGridTouched(true);
-                      }}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => void saveSharedGrid()}
-                    disabled={!savedGridReady || busy}
-                  >
-                    Save view
-                  </button>
+                      <div>
+                        <dt>Own input at each member</dt>
+                        <dd>
+                          Read direct input, including input entered at parent
+                          members.
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Effective value</dt>
+                        <dd>
+                          Read through the selected active calculation and
+                          hierarchy binding. This read does not publish values.
+                        </dd>
+                      </div>
+                    </dl>
+                    <p>
+                      Saved views retain their source layer. Opening a view uses
+                      its supported default read option. View links restore
+                      their stated read option or refuse the read.
+                    </p>
+                    <p>
+                      Effective bindings are session-only; saved views and links
+                      do not restore them.
+                    </p>
+                  </details>
                 </div>
               </details>
-            )}
-            {savedGridResult && <p role="status">{savedGridResult}</p>}
-            {openedGridDefinition && (
-              <dl
-                className="saved-grid-open-context"
-                aria-label="Opened grid layout"
+            ) : (
+              <div
+                className="grid-read-context"
+                data-grid-stage={gridStarted ? "working" : "entry"}
               >
-                {configuredLayout.map((axis) => (
-                  <div key={axis.key}>
-                    <dt>{axis.label}</dt>
-                    <dd>{axis.text}</dd>
-                  </div>
-                ))}
-                <div>
-                  <dt>Layer</dt>
-                  <dd>{openedGridDefinition.dataSource.kind}</dd>
-                </div>
-              </dl>
+                {gridReadSummary}
+                <p
+                  className="context-note"
+                  role="note"
+                  aria-label="Configured grid source"
+                >
+                  Source:{" "}
+                  {savedGridDefinition.dataSource.kind === "combined"
+                    ? "Raw and calculated"
+                    : savedGridDefinition.dataSource.kind === "calculated"
+                      ? "Calculated result"
+                      : "Raw"}
+                </p>
+              </div>
             )}
-          </section>
-        )}
-
-        {Boolean(
-          catalog?.functions["facts.cube.aggregate.request"] ||
-            catalog?.functions["facts.cube.aggregate.read"],
-        ) && (
-          <details className="aggregate-workspace">
-            <summary>Aggregate large cube selections</summary>
-            <p>
-              Reduce authorized raw numeric facts into durable exact result
-              pages. The current layout, point of view and measures define a new
-              query draft. An accepted query keeps its original intent when this
-              draft changes. The fixed core owns snapshots, execution,
-              authorization and the technical certificate.
-            </p>
-            <fieldset>
-              <legend>Measures</legend>
-              {(
-                [
-                  ["SumAmount", "Sum"],
-                  ["CountPresent", "Count present"],
-                  ["MinAmount", "Minimum"],
-                  ["MaxAmount", "Maximum"],
-                ] as Array<[AggregateMeasure, string]>
-              ).map(([kind, label]) => (
-                <label key={kind}>
-                  <input
-                    type="checkbox"
-                    checked={aggregateMeasures.includes(kind)}
-                    onChange={(event) =>
-                      setAggregateMeasures((current) =>
-                        event.target.checked
-                          ? [...current, kind]
-                          : current.filter((item) => item !== kind),
-                      )
-                    }
-                  />
-                  {label}
-                </label>
-              ))}
-            </fieldset>
-            <div className="aggregate-controls">
-              <label>
-                Result page size
-                <input
-                  aria-label="Aggregate result page size"
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={aggregatePageSize}
-                  disabled={busy}
-                  onChange={(event) =>
-                    setAggregatePageSize(Number(event.target.value))
-                  }
-                />
-              </label>
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  !aggregateQueryId ||
-                  !catalog?.functions["facts.cube.aggregate.read"]
-                }
-                onClick={() => void readAggregate()}
+            {readUnavailable && !readAccessUnavailable && (
+              <p
+                className="context-note"
+                role="status"
+                aria-label="Grid read unavailable"
               >
-                Refresh status and results
-              </button>
-            </div>
-            <p className={aggregateReady ? "ready-copy" : "muted-copy"}>
-              {!aggregatePageSizeValid
-                ? "Page size must be an integer from 1 to 500."
-                : aggregateIntentError ||
-                  "The exact aggregate intent is ready for review."}
-            </p>
-            <label className="review-check">
-              <input
-                type="checkbox"
-                checked={aggregateReviewed}
-                disabled={!aggregateReady || busy}
-                onChange={(event) =>
-                  setAggregateReviewed(
-                    event.target.checked ? aggregateReviewKey : null,
-                  )
-                }
-              />
-              I reviewed this exact aggregate query
-            </label>
-            <button
-              type="button"
-              disabled={!aggregateReady || !aggregateReviewed || busy}
-              onClick={() => void requestAggregate()}
-            >
-              Request durable aggregate
-            </button>
-            <p role="status">
-              {aggregateQueryId
-                ? `Aggregate request · ${aggregateStatus || "status not read"}`
-                : "No aggregate request has been made."}
-            </p>
-            {aggregateObservation?.status === "failed" &&
-              aggregateObservation.errorCode ===
-                "CUBE_AGGREGATE_AMOUNT_MEASURE_REQUIRED" && (
-                <p role="alert">
-                  This query includes ratios. Select Count present alone to
-                  count cells, or calculate the rate from its underlying
-                  quantities.
-                </p>
-              )}
-            {aggregateObservation && (
-              <section aria-label="Accepted aggregate query">
-                <h3>Accepted query</h3>
-                <p>
-                  These results belong to the accepted query below. Later layout
-                  or measure edits apply only to a new reviewed request.
-                </p>
-                <dl>
-                  <dt>Group by</dt>
-                  <dd>
-                    {aggregateObservation.query.grain.groupBy.join(" → ")}
-                  </dd>
-                  <dt>Fixed members</dt>
-                  <dd>
-                    {Object.entries(aggregateObservation.query.selectors)
-                      .map(
-                        ([dimension, selector]) =>
-                          `${dimension}: ${selector.memberIds.join(", ")}`,
-                      )
-                      .join(" · ") || "None"}
-                  </dd>
-                  <dt>Reduced dimensions</dt>
-                  <dd>
-                    {aggregateObservation.query.grain.reduceDimensions.join(
-                      ", ",
-                    ) || "None"}
-                  </dd>
-                  <dt>Measures</dt>
-                  <dd>
-                    {aggregateObservation.query.measures
-                      .map((measure) => aggregateMeasureLabels[measure.kind])
-                      .join(" · ")}
-                  </dd>
-                  <dt>Result page size</dt>
-                  <dd>{aggregateObservation.pageSize}</dd>
-                </dl>
-              </section>
-            )}
-            {aggregateQueryId && !aggregateObservation && (
-              <p>
-                A known aggregate request is retained. Refresh to inspect its
-                currently authorized state. Its prior intent and results are
-                hidden.
+                {readUnavailable}
               </p>
             )}
-            {aggregateRows.length > 0 && (
-              <div className="react-grid-scroll">
+            <div className="grid-apply-layout" hidden={!layoutOpen}>
+              <button
+                type="button"
+                className="primary"
+                onClick={() =>
+                  changeGridContext(() => {
+                    setLayoutOpen(false);
+                    queueGridRead("apply");
+                  })
+                }
+                disabled={
+                  busy ||
+                  !plannedRead ||
+                  Boolean(readUnavailable) ||
+                  !rowDimension ||
+                  !columnDimension ||
+                  rowDimension === columnDimension
+                }
+              >
+                Apply layout
+              </button>
+            </div>
+
+            {app &&
+              catalog &&
+              metadataRevision === catalog.revisions.metadata && (
+                <ScenarioPromotion
+                  app={app}
+                  catalog={catalog}
+                  dimensions={dimensions}
+                  memberCatalog={memberCatalog}
+                  loadMembers={ensureMembers}
+                  onRefreshCatalog={onRefreshCatalog}
+                  onPublished={() =>
+                    setPublishedCopy((previous) => ({
+                      owner: catalogueContext,
+                      sequence: (previous?.sequence ?? 0) + 1,
+                    }))
+                  }
+                  comparisonControl={scenarioCopyControl}
+                />
+              )}
+          </div>
+        </div>
+        {axisDialogDimensionId &&
+          app &&
+          catalog &&
+          metadataRevision !== null && (
+            <MemberSelectionDialog
+              app={app}
+              catalog={catalog}
+              request={{
+                dimensionId: axisDialogDimensionId,
+                dimensionName:
+                  dimensions.find(
+                    (dimension) =>
+                      dimension.dimension_id === axisDialogDimensionId,
+                  )?.name || axisDialogDimensionId,
+                metadataRevision,
+                title: `Choose ${
+                  axisDialogDimensionId === rowDimension ? "row" : "column"
+                } members`,
+                cardinality: { kind: "one-or-more", maximum: 10_000 },
+                capability: {
+                  allowExplicitMembers: true,
+                  allowHierarchySelector: true,
+                  allowNamedMemberList: true,
+                  allowAttributeSelector: false,
+                  allowInlineExpression: true,
+                  allowExclusion: false,
+                  orderMatters: true,
+                },
+                initial: axisDialogInitialSelection,
+                initialExclude:
+                  openedGridDefinition?.selection.dimensions.find(
+                    (dimension) =>
+                      dimension.dimensionId === axisDialogDimensionId,
+                  )?.exclude ?? null,
+              }}
+              members={memberCatalog[axisDialogDimensionId] || []}
+              onCancel={() => setAxisDialogDimensionId("")}
+              onApply={(result) =>
+                applyAxisSelection(
+                  axisDialogDimensionId,
+                  result.include,
+                  result.displaySummary,
+                )
+              }
+            />
+          )}
+
+        {povDialogDimensionId &&
+          app &&
+          catalog &&
+          metadataRevision !== null && (
+            <MemberSelectionDialog
+              app={app}
+              catalog={catalog}
+              request={{
+                dimensionId: povDialogDimensionId,
+                dimensionName:
+                  dimensions.find(
+                    (dimension) =>
+                      dimension.dimension_id === povDialogDimensionId,
+                  )?.name || povDialogDimensionId,
+                metadataRevision,
+                cardinality: { kind: "exactly-one" },
+                capability: {
+                  allowExplicitMembers: true,
+                  allowHierarchySelector: false,
+                  allowNamedMemberList: false,
+                  allowAttributeSelector: false,
+                  allowInlineExpression: false,
+                  allowExclusion: false,
+                  orderMatters: false,
+                },
+                initial: povDialogInitialMemberId
+                  ? { kind: "member", memberId: povDialogInitialMemberId }
+                  : null,
+              }}
+              members={memberCatalog[povDialogDimensionId] || []}
+              onCancel={() => setPovDialogDimensionId("")}
+              onApply={(result) => {
+                if (result.include.kind === "member")
+                  applyPovMember(povDialogDimensionId, result.include.memberId);
+              }}
+            />
+          )}
+
+        {error &&
+          !currentChangedLinkedView &&
+          (!readFailure || readFailure.model) &&
+          !errorRecord?.readContext && (
+            <div
+              className="inline-error"
+              role="alert"
+              tabIndex={-1}
+              data-grid-focus-error="read"
+            >
+              {error}
+            </div>
+          )}
+        <div
+          className={`analysis-data-layout${selectedCell ? " has-cell-inspector" : ""}`}
+          hidden={
+            currentChangedLinkedView
+              ? !cellMutation.pending || previousCellSave
+              : !gridStarted && !cellMutation.pending
+          }
+        >
+          <section
+            className={`grid-panel grid-density-${gridDensity}`}
+            aria-label="Grid results"
+            hidden={Boolean(currentChangedLinkedView) || !gridStarted}
+          >
+            <div className="grid-keyboard-announcement" role="status">
+              {gridFocus.keyboardAnnouncement}
+            </div>
+            <div className="grid-toolbar">
+              <div
+                className="grid-member-labels"
+                role="group"
+                aria-label="Member labels"
+              >
+                <span>Labels</span>
+                <button
+                  type="button"
+                  aria-pressed={memberLabelMode === "name"}
+                  onClick={() => setMemberLabelMode("name")}
+                >
+                  Names
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={memberLabelMode === "code"}
+                  onClick={() => setMemberLabelMode("code")}
+                >
+                  Codes
+                </button>
+              </div>
+              <div className="grid-toolbar-display">
+                <button
+                  type="button"
+                  aria-pressed={gridDensity === "compact"}
+                  onClick={toggleGridDensity}
+                >
+                  {gridDensity === "compact"
+                    ? "Use comfortable grid"
+                    : "Use compact grid"}
+                </button>
+              </div>
+            </div>
+            {visibleRows.length > 0 && rawCellEntry}
+            {matrix ? (
+              <div className="react-grid-scroll analytical-grid-scroll">
                 <table
-                  className="react-cube-grid aggregate-result-grid"
-                  aria-label="Aggregate results"
+                  className="react-cube-grid"
+                  data-member-labels={memberLabelMode}
+                  role="grid"
+                  aria-label="Pivot results"
                 >
                   <thead>
                     <tr>
-                      <th>Grouped members</th>
-                      <th>Sum</th>
-                      <th>Count present</th>
-                      <th>Minimum</th>
-                      <th>Maximum</th>
+                      {activeRowDimensions.map((dimension) => (
+                        <th
+                          key={dimension}
+                          scope="col"
+                          className="grid-row-dimension"
+                        >
+                          <span className="grid-axis-label">
+                            {dimensions.find(
+                              (item) => item.dimension_id === dimension,
+                            )?.name || dimension}
+                          </span>
+                        </th>
+                      ))}
+                      {matrix.columnTuples.map(([columnKey, values]) => (
+                        <th key={columnKey} scope="col">
+                          <span className="grid-axis-label">
+                            {values
+                              .map((value, index) =>
+                                gridMemberLabel(
+                                  activeColumnDimensions[index],
+                                  value,
+                                ),
+                              )
+                              .join(" / ")}
+                          </span>
+                          <small>
+                            {activeColumnDimensions
+                              .map(
+                                (id) =>
+                                  dimensions.find(
+                                    (item) => item.dimension_id === id,
+                                  )?.name || id,
+                              )
+                              .join(" / ")}
+                          </small>
+                        </th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {aggregateRows.map((row, rowIndex) => (
-                      <tr key={`${rowIndex}-${JSON.stringify(row.members)}`}>
-                        <th>
-                          {Object.entries(row.members)
-                            .map(
-                              ([dimension, member]) =>
-                                `${dimension}: ${member}`,
-                            )
-                            .join(" · ") || "Scalar result"}
-                        </th>
-                        <td>{row.sumAmount ?? "—"}</td>
-                        <td>{row.countPresent ?? "—"}</td>
-                        <td>{row.minAmount ?? "—"}</td>
-                        <td>{row.maxAmount ?? "—"}</td>
+                    {matrix.rowTuples.map(([rowKey, rowValues], rowIndex) => (
+                      <tr key={rowKey}>
+                        {rowValues.map((value, valueIndex) => (
+                          <th
+                            scope="row"
+                            className="grid-row-member"
+                            key={`${activeRowDimensions[valueIndex]}:${value}`}
+                          >
+                            <span
+                              className="grid-axis-label"
+                              title={`${gridMemberName(activeRowDimensions[valueIndex], value)} · ${value}`}
+                            >
+                              {gridMemberLabel(
+                                activeRowDimensions[valueIndex],
+                                value,
+                              )}
+                            </span>
+                          </th>
+                        ))}
+                        {matrix.columnTuples.map(
+                          ([columnKey, columnValues], columnIndex) => {
+                            const cell = matrix.cells.get(
+                              `${rowKey}\u0000${columnKey}`,
+                            );
+                            const coordinate = matrixCoordinate(
+                              rowValues,
+                              columnValues,
+                            );
+                            const selectable = cell || {
+                              members: coordinate,
+                              kind: "numeric" as const,
+                              amount: "",
+                              changeId: "",
+                            };
+                            return (
+                              <td
+                                className={`${cellClass(cell)}${isSelected(selectable) ? " selected-cell" : ""}`}
+                                key={columnKey}
+                                title={cell ? `${cell.kind} value` : "Missing"}
+                              >
+                                <button
+                                  className="cell-button"
+                                  disabled={busy}
+                                  data-grid-row={rowIndex}
+                                  data-grid-column={columnIndex}
+                                  aria-pressed={isSelected(selectable)}
+                                  tabIndex={gridFocus.tabIndex(
+                                    rowIndex,
+                                    columnIndex,
+                                  )}
+                                  onFocus={(event) =>
+                                    gridFocus.onCellFocus(
+                                      event.currentTarget,
+                                      rowIndex,
+                                      columnIndex,
+                                    )
+                                  }
+                                  aria-label={cellAccessibleName(
+                                    selectable.members,
+                                    cell,
+                                  )}
+                                  onKeyDown={(event) =>
+                                    moveGridFocus(
+                                      event,
+                                      rowIndex,
+                                      columnIndex,
+                                      matrix.rowTuples.length,
+                                      matrix.columnTuples.length,
+                                      gridFocus.announceKeyboardPosition,
+                                    )
+                                  }
+                                  onClick={(event) =>
+                                    openCellInspector(
+                                      selectable,
+                                      event.currentTarget,
+                                    )
+                                  }
+                                >
+                                  <GridCellValue cell={cell} />
+                                </button>
+                              </td>
+                            );
+                          },
+                        )}
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
-            <div className="aggregate-actions">
-              <button
-                type="button"
-                disabled={busy || !aggregateCursor}
-                onClick={() => void readAggregate(aggregateCursor)}
-              >
-                Next result page
-              </button>
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={aggregateCancelReviewed}
-                  disabled={!aggregateCanCancel || busy}
-                  onChange={(event) =>
-                    setAggregateCancelReviewed(event.target.checked)
-                  }
-                />
-                I reviewed cancellation of this exact query state
-              </label>
-              <button
-                type="button"
-                disabled={
-                  !aggregateCanCancel || !aggregateCancelReviewed || busy
-                }
-                onClick={() => void cancelAggregate()}
-              >
-                Request cancellation
-              </button>
-            </div>
-          </details>
-        )}
-      </div>
-
-      <div className="pov-bar" aria-label="Point of view">
-        {povDimensions.map((dimension) => {
-          const savedSelector = openedGridDefinition?.selection.dimensions.find(
-            (item) => item.dimensionId === dimension.dimension_id,
-          )?.include;
-          const selectedMemberId =
-            savedSelector?.kind === "member"
-              ? savedSelector.memberId
-              : pov[dimension.dimension_id] || "";
-          const memberLabels = Object.fromEntries(
-            (memberCatalog[dimension.dimension_id] || []).map((member) => [
-              member.member_id,
-              member.name,
-            ]),
-          );
-          const summary: CubeSelector | null =
-            savedSelector ||
-            (selectedMemberId
-              ? { kind: "member", memberId: selectedMemberId }
-              : null);
-          return (
-            <div className="pov-selector-control" key={dimension.dimension_id}>
-              <span>{dimension.name}</span>
-              <button
-                type="button"
-                aria-label={`${dimension.name} point of view`}
-                aria-haspopup="dialog"
-                onClick={() => void openPovSelector(dimension.dimension_id)}
-              >
-                <strong>
-                  {summary
-                    ? selectorSummary(summary, { members: memberLabels })
-                    : "Choose member"}
-                </strong>
-                <span aria-hidden="true">▾</span>
-              </button>
-            </div>
-          );
-        })}
-        <span className="pov-spacer" />
-        <button
-          onClick={() => scan()}
-          disabled={
-            busy ||
-            !dimensions.length ||
-            !activeRowDimensions.length ||
-            !activeColumnDimensions.length ||
-            Boolean(readUnavailable)
-          }
-        >
-          {busy ? "Reading…" : "Read grid"}
-        </button>
-      </div>
-
-      {axisDialogDimensionId && app && catalog && metadataRevision !== null && (
-        <MemberSelectionDialog
-          app={app}
-          catalog={catalog}
-          request={{
-            dimensionId: axisDialogDimensionId,
-            dimensionName:
-              dimensions.find(
-                (dimension) => dimension.dimension_id === axisDialogDimensionId,
-              )?.name || axisDialogDimensionId,
-            metadataRevision,
-            title: `Choose ${
-              axisDialogDimensionId === rowDimension ? "row" : "column"
-            } members`,
-            cardinality: { kind: "one-or-more", maximum: 10_000 },
-            capability: {
-              allowExplicitMembers: true,
-              allowHierarchySelector: true,
-              allowNamedMemberList: true,
-              allowAttributeSelector: false,
-              allowInlineExpression: true,
-              allowExclusion: false,
-              orderMatters: true,
-            },
-            initial: axisDialogInitialSelection,
-            initialExclude:
-              openedGridDefinition?.selection.dimensions.find(
-                (dimension) => dimension.dimensionId === axisDialogDimensionId,
-              )?.exclude ?? null,
-          }}
-          members={memberCatalog[axisDialogDimensionId] || []}
-          onCancel={() => setAxisDialogDimensionId("")}
-          onApply={(result) =>
-            applyAxisSelection(
-              axisDialogDimensionId,
-              result.include,
-              result.displaySummary,
-            )
-          }
-        />
-      )}
-
-      {povDialogDimensionId && app && catalog && metadataRevision !== null && (
-        <MemberSelectionDialog
-          app={app}
-          catalog={catalog}
-          request={{
-            dimensionId: povDialogDimensionId,
-            dimensionName:
-              dimensions.find(
-                (dimension) => dimension.dimension_id === povDialogDimensionId,
-              )?.name || povDialogDimensionId,
-            metadataRevision,
-            cardinality: { kind: "exactly-one" },
-            capability: {
-              allowExplicitMembers: true,
-              allowHierarchySelector: false,
-              allowNamedMemberList: false,
-              allowAttributeSelector: false,
-              allowInlineExpression: false,
-              allowExclusion: false,
-              orderMatters: false,
-            },
-            initial: povDialogInitialMemberId
-              ? { kind: "member", memberId: povDialogInitialMemberId }
-              : null,
-          }}
-          members={memberCatalog[povDialogDimensionId] || []}
-          onCancel={() => setPovDialogDimensionId("")}
-          onApply={(result) => {
-            if (result.include.kind === "member")
-              applyPovMember(povDialogDimensionId, result.include.memberId);
-          }}
-        />
-      )}
-
-      {error && (
-        <div
-          className="inline-error"
-          role="alert"
-          tabIndex={-1}
-          data-grid-focus-error="read"
-        >
-          {error}
-        </div>
-      )}
-      <div
-        className={`analysis-data-layout${selectedCell ? " has-cell-inspector" : ""}`}
-      >
-        <section
-          className={`grid-panel grid-density-${gridDensity}`}
-          aria-label="Grid results"
-        >
-          {presentation === "grid" && (
-            <div className="grid-keyboard-announcement" role="status">
-              {gridFocus.keyboardAnnouncement}
-            </div>
-          )}
-          <div className="grid-toolbar">
-            <div role="group" aria-label="Analyze presentation">
-              <button
-                aria-pressed={presentation === "grid"}
-                className={presentation === "grid" ? "selected" : ""}
-                onClick={() => choosePresentation("grid")}
-              >
-                Grid
-              </button>
-              <button
-                aria-pressed={presentation === "kpi"}
-                aria-describedby={
-                  numericPresentationNote
-                    ? numericPresentationNoteId
-                    : undefined
-                }
-                className={presentation === "kpi" ? "selected" : ""}
-                disabled={
-                  !numericPresentationCells.length ||
-                  Boolean(numericPresentationUnavailable)
-                }
-                onClick={() => choosePresentation("kpi")}
-              >
-                KPI
-              </button>
-              <button
-                aria-pressed={presentation === "chart"}
-                aria-describedby={
-                  numericPresentationNote
-                    ? numericPresentationNoteId
-                    : undefined
-                }
-                className={presentation === "chart" ? "selected" : ""}
-                disabled={
-                  !numericPresentationCells.length ||
-                  Boolean(numericPresentationUnavailable)
-                }
-                onClick={() => choosePresentation("chart")}
-              >
-                Chart
-              </button>
-              {Boolean(catalog?.functions["facts.generic.table.list"]) &&
-                Boolean(
-                  catalog?.functions["facts.generic.value.snapshot.scan"],
-                ) && (
-                  <button
-                    aria-pressed={presentation === "generic"}
-                    className={presentation === "generic" ? "selected" : ""}
-                    disabled={busy}
-                    onClick={() => void openGenericFacts()}
-                  >
-                    Generic facts
-                  </button>
-                )}
-            </div>
-            <div className="grid-toolbar-display">
-              <span>
-                <span className="legend numeric" /> Numeric{" "}
-                <span className="legend text" /> Text{" "}
-                <span className="legend empty-text" /> Empty text{" "}
-                <span className="legend zero" /> Present zero{" "}
-                <span className="legend missing" /> Missing
-              </span>
-              <button
-                type="button"
-                aria-pressed={gridDensity === "compact"}
-                onClick={toggleGridDensity}
-              >
-                {gridDensity === "compact"
-                  ? "Use comfortable grid"
-                  : "Use compact grid"}
-              </button>
-            </div>
-          </div>
-          {numericPresentationNote && (
-            <p
-              id={numericPresentationNoteId}
-              className="context-note"
-              role="status"
-            >
-              {numericPresentationNote}
-            </p>
-          )}
-          {presentation === "generic" ? (
-            <div className="snapshot-compare" aria-label="Generic facts">
-              <div className="snapshot-compare-controls">
-                <label>
-                  Fact table
-                  <select
-                    aria-label="Generic fact table"
-                    value={selectedGenericTable}
-                    onChange={(event) => {
-                      cancelGenericRead();
-                      const tableId = event.target.value;
-                      setGenericState((state) =>
-                        state?.context === catalogueContext
-                          ? {
-                              ...state,
-                              tableId,
-                              rows: [],
-                              cursor: null,
-                              snapshot: null,
+            ) : visibleRows.length ? (
+              <div className="react-grid-scroll analytical-grid-scroll">
+                <table
+                  className="react-cube-grid flat-grid"
+                  role="grid"
+                  aria-label="Coordinate results"
+                >
+                  <thead>
+                    <tr>
+                      <th scope="col">Coordinate</th>
+                      <th scope="col">Type</th>
+                      <th scope="col">Value</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleRows.map((cell, rowIndex) => (
+                      <tr key={`${rowIndex}-${cell.changeId || "cell"}`}>
+                        <th scope="row">
+                          <span className="grid-axis-label">
+                            {Object.entries(cell.members)
+                              .map(
+                                ([dimension, member]) =>
+                                  `${dimension}: ${member}`,
+                              )
+                              .join(" · ")}
+                          </span>
+                        </th>
+                        <td>{cell.kind}</td>
+                        <td
+                          className={`${cellClass(cell)}${isSelected(cell) ? " selected-cell" : ""}`}
+                        >
+                          <button
+                            className="cell-button"
+                            disabled={busy}
+                            data-grid-row={rowIndex}
+                            data-grid-column={0}
+                            tabIndex={gridFocus.tabIndex(rowIndex, 0)}
+                            onFocus={(event) =>
+                              gridFocus.onCellFocus(
+                                event.currentTarget,
+                                rowIndex,
+                                0,
+                              )
                             }
-                          : state,
-                      );
+                            aria-label={cellAccessibleName(cell.members, cell)}
+                            onKeyDown={(event) =>
+                              moveGridFocus(
+                                event,
+                                rowIndex,
+                                0,
+                                visibleRows.length,
+                                1,
+                                gridFocus.announceKeyboardPosition,
+                              )
+                            }
+                            aria-pressed={isSelected(cell)}
+                            onClick={(event) =>
+                              openCellInspector(cell, event.currentTarget)
+                            }
+                          >
+                            <GridCellValue cell={cell} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : readFailure ? (
+              <div
+                className="grid-placeholder grid-read-failure"
+                role={readFailure.access ? "status" : "alert"}
+                tabIndex={-1}
+                data-grid-focus-error="read"
+              >
+                <span aria-hidden="true">!</span>
+                <h2>{readFailure.title}</h2>
+                <p>
+                  {readFailure.access
+                    ? checkingAccess
+                      ? "Checking access…"
+                      : accessCheckMessage || readFailure.message
+                    : readFailure.message}
+                </p>
+                {readFailure.resource && (
+                  <button
+                    type="button"
+                    className="primary"
+                    aria-controls="grid-layout-drawer"
+                    disabled={interactionBlocked || busy || readInProgress}
+                    onClick={() => {
+                      if (layoutOpen) layoutHeading.current?.focus();
+                      else setLayoutOpen(true);
                     }}
                   >
-                    {!genericTables.length && (
-                      <option value="">
-                        {currentGenericState
-                          ? "No active tables"
-                          : "Choose Generic facts to reload tables"}
-                      </option>
-                    )}
-                    {genericTables.map((table) => (
-                      <option key={table.table_id} value={table.table_id}>
-                        {table.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button
-                  disabled={busy || !selectedGenericTable}
-                  onClick={() => void readGenericFacts()}
-                >
-                  {busy ? "Reading…" : "Read records"}
-                </button>
-              </div>
-              <p>
-                Application-owned, non-dimensional JSON facts. PostgreSQL row
-                security and the fixed core remain authoritative; these records
-                are not cube coordinates.
-              </p>
-              {genericRows.length ? (
-                <div
-                  className="react-grid-scroll"
-                  role="region"
-                  aria-label="Generic fact records"
-                  tabIndex={0}
-                >
-                  <table className="react-cube-grid generic-fact-grid">
-                    <thead>
-                      <tr>
-                        <th>Series key</th>
-                        <th>Value</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {genericRows.map((row) => (
-                        <tr key={`${row.series_key}-${row.change_id}`}>
-                          <th scope="row">{row.series_key}</th>
-                          <td>
-                            <code>{genericValueText(row.value)}</code>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : (
-                <div className="grid-placeholder compact">
-                  <h2>Browse authorized generic facts</h2>
-                  <p>
-                    Choose an active table, then read one stable server
-                    snapshot.
-                  </p>
-                </div>
-              )}
-              <footer className="grid-status" aria-live="polite">
-                <span>
-                  {genericSnapshot === null
-                    ? "No generic-fact snapshot read"
-                    : `${genericRows.length} current records`}
-                </span>
-                <button
-                  disabled={busy || !genericCursor}
-                  onClick={() => void readGenericFacts(genericCursor)}
-                >
-                  Next page
-                </button>
-              </footer>
-            </div>
-          ) : presentation === "kpi" &&
-            !numericPresentationUnavailable &&
-            numericPresentationCells.length ? (
-            <div className="snapshot-kpis" aria-label="Snapshot KPI cards">
-              {presentedNumericCells.map((cell, cellIndex) => (
-                <article key={`${cell.changeId || "cell"}-${cellIndex}`}>
-                  <span>{presentationLabel(cell)}</span>
-                  <strong>{presentationValue(cell)}</strong>
-                  <small>Exact snapshot value</small>
-                </article>
-              ))}
-            </div>
-          ) : presentation === "chart" &&
-            !numericPresentationUnavailable &&
-            numericPresentationCells.length ? (
-            <div className="snapshot-chart" aria-label="Snapshot value chart">
-              <p>
-                Bar lengths are a visual aid. Labels retain the exact values
-                from the current authorized read.
-              </p>
-              {presentedNumericCells.map((cell, cellIndex) => {
-                const numeric = Math.abs(Number(cell.amount));
-                const width =
-                  chartMaximum && Number.isFinite(numeric)
-                    ? Math.max(1, (numeric / chartMaximum) * 100)
-                    : 0;
-                return (
-                  <div
-                    className="snapshot-chart-row"
-                    key={`${cell.changeId || "cell"}-${cellIndex}`}
-                  >
-                    <span>{presentationLabel(cell)}</span>
-                    <div className="snapshot-chart-track" aria-hidden="true">
-                      <i style={{ width: `${width}%` }} />
-                    </div>
-                    <strong>{presentationValue(cell)}</strong>
-                  </div>
-                );
-              })}
-            </div>
-          ) : matrix ? (
-            <div className="react-grid-scroll analytical-grid-scroll">
-              <table
-                className="react-cube-grid"
-                role="grid"
-                aria-label="Pivot results"
-              >
-                <thead>
-                  <tr>
-                    {activeRowDimensions.map((dimension) => (
-                      <th key={dimension} scope="col">
-                        <span className="grid-axis-label">{dimension}</span>
-                      </th>
-                    ))}
-                    {matrix.columnTuples.map(([columnKey, values]) => (
-                      <th key={columnKey} scope="col">
-                        <span className="grid-axis-label">
-                          {values.join(" / ")}
-                        </span>
-                        <small>{activeColumnDimensions.join(" / ")}</small>
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {matrix.rowTuples.map(([rowKey, rowValues], rowIndex) => (
-                    <tr key={rowKey}>
-                      {rowValues.map((value, valueIndex) => (
-                        <th
-                          scope="row"
-                          key={`${activeRowDimensions[valueIndex]}:${value}`}
-                        >
-                          <span className="grid-axis-label">{value}</span>
-                        </th>
-                      ))}
-                      {matrix.columnTuples.map(
-                        ([columnKey, columnValues], columnIndex) => {
-                          const cell = matrix.cells.get(
-                            `${rowKey}\u0000${columnKey}`,
-                          );
-                          const coordinate = matrixCoordinate(
-                            rowValues,
-                            columnValues,
-                          );
-                          const selectable = cell || {
-                            members: coordinate,
-                            kind: "numeric" as const,
-                            amount: "",
-                            changeId: "",
-                          };
-                          return (
-                            <td
-                              className={`${cellClass(cell)}${isSelected(selectable) ? " selected-cell" : ""}`}
-                              key={columnKey}
-                              title={cell ? `${cell.kind} value` : "Missing"}
-                            >
-                              <button
-                                className="cell-button"
-                                disabled={busy}
-                                data-grid-row={rowIndex}
-                                data-grid-column={columnIndex}
-                                aria-pressed={isSelected(selectable)}
-                                tabIndex={gridFocus.tabIndex(
-                                  rowIndex,
-                                  columnIndex,
-                                )}
-                                onFocus={(event) =>
-                                  gridFocus.onCellFocus(
-                                    event.currentTarget,
-                                    rowIndex,
-                                    columnIndex,
-                                  )
-                                }
-                                aria-label={cellAccessibleName(
-                                  selectable.members,
-                                  cell,
-                                )}
-                                onKeyDown={(event) =>
-                                  moveGridFocus(
-                                    event,
-                                    rowIndex,
-                                    columnIndex,
-                                    matrix.rowTuples.length,
-                                    matrix.columnTuples.length,
-                                    gridFocus.announceKeyboardPosition,
-                                  )
-                                }
-                                onClick={(event) =>
-                                  openCellInspector(
-                                    selectable,
-                                    event.currentTarget,
-                                  )
-                                }
-                              >
-                                {cellValue(cell)}
-                              </button>
-                            </td>
-                          );
-                        },
-                      )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : visibleRows.length ? (
-            <div className="react-grid-scroll analytical-grid-scroll">
-              <table
-                className="react-cube-grid flat-grid"
-                role="grid"
-                aria-label="Coordinate results"
-              >
-                <thead>
-                  <tr>
-                    <th scope="col">Coordinate</th>
-                    <th scope="col">Type</th>
-                    <th scope="col">Value</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {visibleRows.map((cell, rowIndex) => (
-                    <tr key={`${rowIndex}-${cell.changeId || "cell"}`}>
-                      <th scope="row">
-                        <span className="grid-axis-label">
-                          {Object.entries(cell.members)
-                            .map(
-                              ([dimension, member]) =>
-                                `${dimension}: ${member}`,
-                            )
-                            .join(" · ")}
-                        </span>
-                      </th>
-                      <td>{cell.kind}</td>
-                      <td
-                        className={`${cellClass(cell)}${isSelected(cell) ? " selected-cell" : ""}`}
+                    Adjust selection
+                  </button>
+                )}
+                {readFailure.model &&
+                  openedGridDefinition &&
+                  (catalog?.functions["grid.definition.save"] ? (
+                    <>
+                      <button
+                        type="button"
+                        className="primary"
+                        disabled={
+                          !savedGridReady ||
+                          !saveBaselineToken ||
+                          !savedViewModelChanged ||
+                          interactionBlocked ||
+                          busy ||
+                          readInProgress ||
+                          Boolean(currentPendingViewSave)
+                        }
+                        onClick={() => void saveSharedGrid(true)}
                       >
+                        Update view to current model
+                      </button>
+                      {!savedViewModelChanged && (
+                        <p>
+                          Reload the application to load the current model
+                          first.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <p>
+                      A view author needs to update this saved view for the
+                      current model.
+                    </p>
+                  ))}
+                {readFailure.access && onRefreshCatalog && (
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={interactionBlocked}
+                    aria-disabled={
+                      interactionBlocked ||
+                      checkingAccess ||
+                      busy ||
+                      readInProgress
+                    }
+                    onClick={() => void retryViewAccess()}
+                  >
+                    {checkingAccess ? "Checking access…" : "Retry view"}
+                  </button>
+                )}
+                {readFailure.memberLists && (
+                  <>
+                    <p>
+                      {canOpenMemberLists
+                        ? "Check the member lists used here, then return to this data view."
+                        : "Ask a model administrator to check the member lists, then refresh this view."}
+                    </p>
+                    {canOpenMemberLists &&
+                    app &&
+                    catalog &&
+                    openedGridDefinition &&
+                    catalog.functions["metadata.member_list.read"] &&
+                    gridMemberListReferences(openedGridDefinition.selection)
+                      .length > 0 ? (
+                      <GridMemberListRecovery
+                        app={app}
+                        catalog={catalog}
+                        references={gridMemberListReferences(
+                          openedGridDefinition.selection,
+                        )}
+                        disabled={interactionBlocked}
+                        onOpen={(reference) =>
+                          onOpenMemberLists?.(
+                            reference,
+                            shareableViewContext || undefined,
+                          )
+                        }
+                      />
+                    ) : (
+                      canOpenMemberLists && (
                         <button
-                          className="cell-button"
-                          disabled={busy}
-                          data-grid-row={rowIndex}
-                          data-grid-column={0}
-                          tabIndex={gridFocus.tabIndex(rowIndex, 0)}
-                          onFocus={(event) =>
-                            gridFocus.onCellFocus(
-                              event.currentTarget,
-                              rowIndex,
-                              0,
+                          type="button"
+                          className="primary"
+                          disabled={interactionBlocked}
+                          onClick={() =>
+                            onOpenMemberLists?.(
+                              undefined,
+                              shareableViewContext || undefined,
                             )
-                          }
-                          aria-label={cellAccessibleName(cell.members, cell)}
-                          onKeyDown={(event) =>
-                            moveGridFocus(
-                              event,
-                              rowIndex,
-                              0,
-                              visibleRows.length,
-                              1,
-                              gridFocus.announceKeyboardPosition,
-                            )
-                          }
-                          aria-pressed={isSelected(cell)}
-                          onClick={(event) =>
-                            openCellInspector(cell, event.currentTarget)
                           }
                         >
-                          {cellValue(cell)}
+                          Open member lists
                         </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : resolvedStatus === "current-empty" ||
-            (loadedRead && !visibleRows.length) ? (
-            <div className="grid-placeholder" aria-label="Current empty result">
-              <span>∅</span>
-              <h2>
-                {resolvedStatus === "current-empty"
-                  ? "Current · Empty"
-                  : "Empty loaded page"}
-              </h2>
-              <p>
-                {loadedRead?.plan.kind === "resolved" &&
-                resolvedStatus === "current-empty"
-                  ? "The governed calculation completed successfully and certified that this selection currently contains no values."
-                  : hasMoreGridPages
-                    ? "The loaded page contains no values. More pages are available; continue to inspect the remaining results."
-                    : "The requested view was read successfully and returned no values for this selection."}
-              </p>
-            </div>
-          ) : (
-            <div className="grid-placeholder">
-              <span>▦</span>
-              <h2>Start with a view of your data</h2>
-              <p>
-                Choose row and column dimensions, set the remaining point of
-                view, then select Read grid. Open a cell to inspect its value
-                and review an update.
-              </p>
-              <button className="primary" onClick={() => setLayoutOpen(true)}>
-                Choose grid axes
-              </button>
-            </div>
-          )}
-          {presentation !== "generic" && (
+                      )
+                    )}
+                  </>
+                )}
+                {error &&
+                  errorRecord?.readContext === gridReadContext &&
+                  errorRecord.code && (
+                    <details>
+                      <summary>Technical details</summary>
+                      <code>{errorRecord.code}</code>
+                    </details>
+                  )}
+              </div>
+            ) : resolvedStatus === "current-empty" ||
+              (loadedRead && !visibleRows.length) ? (
+              <div
+                className="grid-placeholder"
+                aria-label="Current empty result"
+              >
+                <span>∅</span>
+                <h2>
+                  {resolvedStatus === "current-empty"
+                    ? "No values for this selection"
+                    : hasMoreGridPages
+                      ? "No values on this page"
+                      : "No values for this selection"}
+                </h2>
+                <p>
+                  {loadedRead?.plan.kind === "resolved" &&
+                  resolvedStatus === "current-empty"
+                    ? "The calculation completed. This selection currently contains no values."
+                    : hasMoreGridPages
+                      ? "The loaded page contains no values. More pages are available; continue to inspect the remaining results."
+                      : rawCellEntry
+                        ? "Enter a value for this selection, or change the layout and filters."
+                        : "Try a different layout or point of view."}
+                </p>
+                {rawCellEntry}
+              </div>
+            ) : (
+              <div className="grid-placeholder">
+                <span>▦</span>
+                <h2>
+                  {readingGrid
+                    ? "Loading values…"
+                    : activeRowDimensions.length &&
+                        activeColumnDimensions.length
+                      ? "Values not loaded"
+                      : "Start with a view of your data"}
+                </h2>
+                <p>
+                  {readingGrid
+                    ? "Loading the selected view."
+                    : activeRowDimensions.length &&
+                        activeColumnDimensions.length
+                      ? readUnavailable
+                        ? "Resolve the issue above to load this view."
+                        : layoutOpen
+                          ? "Apply the layout to load values."
+                          : "Use Refresh data to load the selected view."
+                      : "Choose rows, columns and the remaining members, then apply the layout. Open a cell for its details."}
+                </p>
+              </div>
+            )}
             <footer
               className="grid-status"
               aria-live="polite"
@@ -4995,479 +5927,614 @@ export function Analyze({
                 {readingGrid
                   ? "Reading grid…"
                   : !loadedRead
-                    ? "No snapshot read"
-                    : `${visibleRows.length} loaded cells${hasMoreGridPages ? " · more pages available" : ""}`}
+                    ? "No values loaded"
+                    : gridPagePosition}
               </span>
-              <button
-                onClick={() => {
-                  if (resolvedPage) {
-                    const focusRequest = gridFocus.begin();
-                    const offset = resolvedPage.offset + resolvedPage.pageSize;
-                    setRows(
-                      resolvedPageCells(
-                        resolvedPage.cells,
-                        resolvedPage.pageSize,
-                        offset,
-                      ),
-                    );
-                    setResolvedPage({ ...resolvedPage, offset });
-                    gridFocus.finish(focusRequest);
-                  } else void scan(nextCursor);
-                }}
-                disabled={
-                  busy ||
-                  !loadedRead ||
-                  (resolvedPage
-                    ? !hasResolvedNextPage(
-                        resolvedPage.cells,
-                        resolvedPage.pageSize,
-                        resolvedPage.offset,
-                      )
-                    : !nextCursor)
-                }
-              >
-                Next page
-              </button>
-            </footer>
-          )}
-          {loadedRead && calculationContext && (
-            <dl
-              className="calculation-read-context"
-              aria-label="Calculated result context"
-            >
-              <div>
-                <dt>Input freshness</dt>
-                <dd>
-                  {calculationContext.inputsMatch
-                    ? "Match"
-                    : "Changed or unavailable"}
-                </dd>
-              </div>
-              {calculationContext.accountingStatus && (
-                <div>
-                  <dt>Accounting status</dt>
-                  <dd>{calculationContext.accountingStatus}</dd>
+              {hasGridPages && (
+                <div
+                  className="grid-pagination-controls"
+                  role="group"
+                  aria-label="Grid pages"
+                >
+                  <button
+                    type="button"
+                    onClick={() => changeGridPage(-1)}
+                    disabled={busy || readInProgress || !hasPreviousGridPage}
+                  >
+                    Previous page
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => changeGridPage(1)}
+                    disabled={busy || readInProgress || !hasMoreGridPages}
+                  >
+                    Next page
+                  </button>
                 </div>
               )}
-            </dl>
-          )}
-        </section>
-        {cellMutation.error &&
-          (!loadedRead || !selectedCell || calculatedGrid) && (
-            <p role="alert" tabIndex={-1} data-grid-focus-error="mutation">
-              {cellMutation.error}
-            </p>
-          )}
-        {scope && cellMutation.pending && (
-          <div tabIndex={-1} data-grid-focus-outcome>
-            <ExactMutationOutcome
-              mutation={{
-                ...cellMutation,
-                retrySubmission: () =>
-                  runFocusedMutation(cellMutation.retrySubmission),
-                readOutcome: () => runFocusedMutation(cellMutation.readOutcome),
-              }}
-              scope={scope}
-              catalog={catalog}
-              refresh={
-                selectedCell
-                  ? () => void selectCell(selectedCell)
-                  : () => void scan()
-              }
-            />
-          </div>
-        )}
-        {loadedRead && selectedCell && (
-          <aside
-            className="writeback-drawer"
-            aria-label="Cell details and writeback"
-            onKeyDown={(event) => {
-              if (
-                event.key !== "Escape" ||
-                event.defaultPrevented ||
-                event.nativeEvent.isComposing
-              )
-                return;
-              event.preventDefault();
-              event.stopPropagation();
-              closeCellInspector();
-            }}
+            </footer>
+            {loadedRead && calculationContext && (
+              <dl
+                className="calculation-read-context"
+                aria-label="Calculated result context"
+              >
+                <div>
+                  <dt>Input freshness</dt>
+                  <dd>
+                    {calculationContext.inputsMatch
+                      ? "Match"
+                      : "Changed or unavailable"}
+                  </dd>
+                </div>
+                {calculationContext.accountingStatus && (
+                  <div>
+                    <dt>Accounting status</dt>
+                    <dd>{calculationContext.accountingStatus}</dd>
+                  </div>
+                )}
+              </dl>
+            )}
+          </section>
+          <div
+            className="cell-inspection-column"
+            hidden={
+              !selectedCell && !cellMutation.pending && !cellMutation.error
+            }
           >
-            <div className="drawer-heading">
-              <div>
-                <span>Selected cell</span>
-                <h2 ref={cellInspectorHeading} tabIndex={-1}>
-                  {calculatedGrid
-                    ? openedGridDefinition?.dataSource.kind === "combined"
-                      ? "Raw and calculated result details"
-                      : "Calculated result details"
-                    : "Details and exact writeback"}
-                </h2>
-              </div>
+            {loadedRead && selectedCell && (
               <button
-                aria-label="Close writeback"
+                type="button"
+                className="cell-back-to-grid"
                 disabled={inspectorCloseBlocked}
                 onClick={closeCellInspector}
               >
-                ×
+                ← Back to grid
               </button>
-            </div>
-            <dl className="coordinate-list">
-              {Object.entries(selectedCell.members)
-                .sort(([left], [right]) => left.localeCompare(right))
-                .map(([dimension, member]) => (
-                  <div key={dimension}>
-                    <dt>
-                      {dimensions.find(
-                        (candidate) => candidate.dimension_id === dimension,
-                      )?.name || dimension}
-                    </dt>
-                    <dd>
-                      {memberCatalog[dimension]?.find(
-                        (candidate) => candidate.member_id === member,
-                      )?.name || member}
-                    </dd>
-                  </div>
-                ))}
-            </dl>
-            <details>
-              <summary>Exact coordinate IDs</summary>
-              <dl>
-                {Object.entries(selectedCell.members).map(
-                  ([dimension, member]) => (
-                    <div key={dimension}>
-                      <dt>{dimension}</dt>
-                      <dd>{member}</dd>
-                    </div>
-                  ),
-                )}
-              </dl>
-            </details>
-            <section
-              className="cell-details"
-              aria-label="Authoritative cell details"
-            >
-              <h3>Current authoritative state</h3>
-              {!calculatedGrid && (
-                <p>
-                  {cellResolved
-                    ? `Raw input reread${inspectorSnapshot === null ? "" : ` at revision ${inspectorSnapshot}`}. This value and its concurrency identity were read together.`
-                    : "Reading the current input and editability policy…"}
+            )}
+            {cellMutation.error &&
+              (!loadedRead || !selectedCell || calculatedGrid) && (
+                <p role="alert" tabIndex={-1} data-grid-focus-error="mutation">
+                  {cellMutation.error}
                 </p>
               )}
-              <dl>
-                <div>
-                  <dt>Presence</dt>
-                  <dd>{cellPresence(selectedCell)}</dd>
-                </div>
-                <div>
-                  <dt>Exact value</dt>
-                  <dd>
-                    {cellPresence(selectedCell) === "Missing"
-                      ? "Missing"
-                      : selectedCell.kind === "text" && selectedCell.text === ""
-                        ? "Empty text"
-                        : cellValue(selectedCell)}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Source</dt>
-                  <dd>
-                    {!calculatedGrid && cellResolved
-                      ? "Stored raw input for this edit"
-                      : source || "Not available"}
-                  </dd>
-                </div>
-                {selectedCell.origin && (
-                  <div>
-                    <dt>Resolved origin</dt>
-                    <dd>{selectedCell.origin}</dd>
-                  </div>
-                )}
-                {selectedCell.currentness && (
-                  <div>
-                    <dt>Resolved currentness</dt>
-                    <dd>{selectedCell.currentness}</dd>
-                  </div>
-                )}
-                {selectedCell.resultUnit && (
-                  <div>
-                    <dt>Resolved unit</dt>
-                    <dd>{selectedCell.resultUnit}</dd>
-                  </div>
-                )}
-              </dl>
-              {selectedCell.layerValues && (
-                <dl aria-label="Separate source values">
-                  {Object.entries(selectedCell.layerValues).map(
-                    ([layer, values]) => (
-                      <div key={layer}>
-                        <dt>{layer === "raw" ? "Raw" : "Calculated"}</dt>
-                        <dd>{values?.map(layerValueText).join(" / ")}</dd>
+            {scope && cellMutation.pending && (
+              <details
+                className={`grid-save-outcome${previousCellSave ? " grid-save-history" : ""}`}
+                open={!previousCellSave}
+                tabIndex={-1}
+                data-grid-focus-outcome
+              >
+                <summary hidden={!previousCellSave}>Previous save</summary>
+                {previousCellLabels.length > 0 && (
+                  <dl className="detail-coordinate">
+                    {previousCellLabels.map((label) => (
+                      <div key={label.id}>
+                        <dt>{label.dimension}</dt>
+                        <dd>{label.name}</dd>
                       </div>
-                    ),
-                  )}
+                    ))}
+                  </dl>
+                )}
+                <ExactMutationOutcome
+                  mutation={{
+                    ...cellMutation,
+                    retrySubmission: () =>
+                      runFocusedMutation(cellMutation.retrySubmission),
+                    readOutcome: () =>
+                      runFocusedMutation(cellMutation.readOutcome),
+                  }}
+                  scope={scope}
+                  catalog={catalog}
+                />
+              </details>
+            )}
+            {loadedRead && selectedCell && (
+              <aside
+                className="writeback-drawer"
+                aria-label="Cell details"
+                onKeyDown={(event) => {
+                  if (
+                    event.key !== "Escape" ||
+                    event.defaultPrevented ||
+                    event.nativeEvent.isComposing
+                  )
+                    return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeCellInspector();
+                }}
+              >
+                <div className="drawer-heading">
+                  <div>
+                    <span>Selected cell</span>
+                    <h2 ref={cellInspectorHeading} tabIndex={-1}>
+                      {calculatedGrid
+                        ? openedGridDefinition?.dataSource.kind === "combined"
+                          ? "Raw and calculated result details"
+                          : "Calculated result details"
+                        : "Cell details"}
+                    </h2>
+                  </div>
+                  <button
+                    aria-label="Close cell details"
+                    disabled={inspectorCloseBlocked}
+                    onClick={closeCellInspector}
+                  >
+                    ×
+                  </button>
+                </div>
+                <dl className="coordinate-list">
+                  {Object.entries(selectedCell.members)
+                    .sort(([left], [right]) => {
+                      const axes = [
+                        ...activeRowDimensions,
+                        ...activeColumnDimensions,
+                      ];
+                      const rank = (id: string) =>
+                        axes.includes(id) ? axes.indexOf(id) : axes.length;
+                      return (
+                        rank(left) - rank(right) || left.localeCompare(right)
+                      );
+                    })
+                    .map(([dimension, member]) => (
+                      <div key={dimension}>
+                        <dt>
+                          {dimensions.find(
+                            (candidate) => candidate.dimension_id === dimension,
+                          )?.name || dimension}
+                        </dt>
+                        <dd>{gridMemberName(dimension, member)}</dd>
+                      </div>
+                    ))}
                 </dl>
-              )}
-              <p>
-                {calculatedGrid
-                  ? "This cell belongs to the governed current calculated result below. The browser displays only provenance supplied by the current result contract."
-                  : "This view shows the current authorized value and governed source information. Internal concurrency controls remain enforced without exposing backend identifiers."}
-              </p>
-            </section>
-            {app &&
-              catalog &&
-              (!calculatedGrid || publishedComparison) &&
-              metadataRevision === catalog.revisions.metadata &&
-              scenarioAxis &&
-              comparisonDialogHost &&
-              selectedCell.members[scenarioAxis.dimension_id] &&
-              Boolean(comparisonCapability) && (
-                <ScenarioComparison
-                  key={JSON.stringify([
-                    app.workspaceId,
-                    app.applicationId,
-                    catalog.applicationAccess,
-                    catalog.revisions,
-                    selectedCoordinate,
-                    publishedComparison,
-                  ])}
+                <CellAccessReview
                   app={app}
                   catalog={catalog}
-                  axis={scenarioAxis}
+                  dimensions={dimensions}
+                  metadataRevision={metadataRevision}
                   coordinate={selectedCell.members}
-                  baselineName={
-                    memberCatalog[scenarioAxis.dimension_id]?.find(
-                      (member) =>
-                        member.member_id ===
-                        selectedCell.members[scenarioAxis.dimension_id],
-                    )?.name
+                  numeric={
+                    !calculatedGrid &&
+                    selectedCell.kind === "numeric" &&
+                    writeKind === "numeric"
                   }
-                  dialogHost={comparisonDialogHost}
-                  published={publishedComparison}
-                  onGridAuthorityFailure={withdrawGridAfterAuthorityFailure}
-                  onStalePublication={withdrawGridSnapshot}
-                  offerCopySource={
-                    !writeTouched &&
-                    !inspectorCloseBlocked &&
-                    canCopyScenario(catalog) &&
-                    catalog.functions["metadata.member.list"]
-                      ? (source) =>
-                          scenarioCopyControl.current?.offerComparedSource(
-                            source,
-                          ) ?? false
-                      : undefined
-                  }
-                />
-              )}
-            {calculatedGrid && calculationContext && (
-              <section
-                className="cell-details calculated-details"
-                aria-label="Calculated result provenance"
-              >
-                <h3>Governed result provenance</h3>
-                <dl>
-                  <div>
-                    <dt>Input freshness</dt>
-                    <dd>
-                      {calculationContext.inputsMatch
-                        ? "Matches at read"
-                        : "Changed or unavailable"}
-                    </dd>
-                  </div>
-                  {calculationContext.accountingStatus && (
-                    <div>
-                      <dt>Accounting status</dt>
-                      <dd>{calculationContext.accountingStatus}</dd>
-                    </div>
+                  blocked={inspectorCloseBlocked || cellMutation.frozen}
+                >
+                  {canOpenSupportingDetail && (
+                    <button
+                      type="button"
+                      className="cell-supporting-detail"
+                      disabled={
+                        !cellResolved ||
+                        busy ||
+                        readInProgress ||
+                        cellMutation.busy ||
+                        cellMutation.frozen ||
+                        interactionBlocked
+                      }
+                      onClick={(event) =>
+                        setDetailTarget({
+                          context: gridReadContext,
+                          coordinate: { ...selectedCell.members },
+                          origin: event.currentTarget,
+                        })
+                      }
+                    >
+                      Supporting detail
+                    </button>
                   )}
-                </dl>
-              </section>
-            )}
-            {cellEditability && (
-              <section
-                className="cell-details"
-                aria-label="Authoritative editability decision"
-              >
-                <h3>{cellEditability.editable ? "Editable" : "Read only"}</h3>
-                <p>{cellEditability.message}</p>
-              </section>
-            )}
-            {!calculatedGrid && (
-              <>
-                <fieldset
-                  className="drawer-fields"
-                  disabled={
-                    busy ||
-                    cellMutation.busy ||
-                    cellMutation.frozen ||
-                    !cellResolved
-                  }
-                >
-                  <label>
-                    Cell type
-                    <select
-                      value={writeKind}
-                      onChange={(event) => {
-                        setWriteTouched(true);
-                        const kind = event.target.value as "numeric" | "text";
-                        setWriteKind(kind);
-                        const action =
-                          kind === "text" && writeOperation === "add"
-                            ? "set"
-                            : writeOperation;
-                        if (action !== writeOperation)
-                          setWriteOperation(action);
-                        void refreshRawCellEditability(
-                          selectedCell,
-                          action,
-                          kind,
-                        );
-                      }}
-                    >
-                      <option value="numeric">Numeric amount</option>
-                      <option value="text">Text</option>
-                    </select>
-                  </label>
-                  <label>
-                    Operation
-                    <select
-                      value={writeOperation}
-                      onChange={(event) => {
-                        setWriteTouched(true);
-                        const action = event.target.value as
-                          | "set"
-                          | "add"
-                          | "clear";
-                        setWriteOperation(action);
-                        void refreshRawCellEditability(selectedCell, action);
-                      }}
-                    >
-                      <option value="set">Set</option>
-                      <option value="add" disabled={writeKind === "text"}>
-                        Add
-                      </option>
-                      <option value="clear">Clear</option>
-                    </select>
-                  </label>
-                  <label>
-                    Value
-                    <input
-                      value={writeValue}
-                      disabled={writeOperation === "clear"}
-                      onChange={(event) => {
-                        setWriteValue(event.target.value);
-                        setWriteTouched(true);
-                      }}
-                    />
-                  </label>
-                </fieldset>
-                <p>
-                  {writeOperation === "clear"
-                    ? "Clear removes presence. It does not set numeric zero or empty text."
-                    : writeOperation === "add"
-                      ? "Add applies this exact decimal to the current numeric input once."
-                      : writeKind === "text"
-                        ? "Set replaces the text. An empty string remains a present text value."
-                        : "Set replaces the numeric input. Zero remains a present value."}
-                </p>
-                {cellMutation.error && (
-                  <p
-                    role="alert"
-                    tabIndex={-1}
-                    data-grid-focus-error="mutation"
+                  <section
+                    className="cell-details current-cell-value"
+                    aria-label="Current cell details"
                   >
-                    {cellMutation.error}
-                  </p>
-                )}
-                <button
-                  disabled={busy || cellMutation.busy || cellMutation.frozen}
-                  onClick={() => void selectCell(selectedCell, true)}
-                >
-                  Reread current cell and keep my edit
-                </button>
-                <button
-                  disabled={
-                    !writeReady ||
-                    busy ||
-                    cellMutation.busy ||
-                    cellMutation.frozen
-                  }
-                  onClick={() => {
-                    setReviewed(false);
-                    void cellMutation.preview();
-                  }}
-                >
-                  Preview exact mutation
-                </button>
-                {cellMutation.review && (
-                  <p role="status">
-                    The server preview matches this exact mutation. Review its
-                    coordinate, operation and value before submission.
-                  </p>
-                )}
-                <p
-                  className={
-                    writeReady ? "drawer-readiness ready" : "drawer-readiness"
-                  }
-                >
-                  {!writeAuthorized
-                    ? !catalog
-                      ? "Checking cell-write availability…"
-                      : "Writing this cell type is not available in the current application context."
-                    : !cellEditability
-                      ? "Resolve the current server editability policy before review."
-                      : !cellEditability.editable
-                        ? cellEditability.message
-                        : !coordinateComplete
-                          ? "The coordinate does not cover the complete active model."
-                          : !cellResolved
-                            ? "Resolve the current cell before review."
-                            : writeKind === "numeric" &&
-                                writeOperation !== "clear" &&
-                                !exactDecimal.test(writeValue)
-                              ? "Enter an exact decimal without exponent notation."
-                              : "Current cell identity and exact mutation are ready for review."}
-                </p>
-                <label className="review-check">
-                  <input
-                    type="checkbox"
-                    checked={reviewed}
-                    disabled={
-                      !writeReady ||
-                      !cellMutation.review ||
-                      busy ||
-                      cellMutation.busy ||
-                      cellMutation.frozen
-                    }
-                    onChange={(event) => setReviewed(event.target.checked)}
-                  />
-                  I reviewed this exact cell mutation
-                </label>
-                <button
-                  className="primary"
-                  disabled={
-                    !writeReady ||
-                    !reviewed ||
-                    !cellMutation.review ||
-                    busy ||
-                    cellMutation.busy ||
-                    cellMutation.frozen
-                  }
-                  onClick={() => void submitWriteback()}
-                >
-                  Submit durable writeback
-                </button>
-                {writeResult && (
-                  <p className="write-result" role="status">
-                    {writeResult}
-                  </p>
-                )}
-              </>
+                    <div className="current-cell-summary">
+                      <h3>Current value</h3>
+                      <div
+                        className="current-cell-exact-value"
+                        data-kind={selectedCell.kind}
+                        tabIndex={selectedCell.kind === "text" ? 0 : undefined}
+                        aria-label={
+                          selectedCell.kind === "text"
+                            ? "Current text value"
+                            : undefined
+                        }
+                      >
+                        {cellPresence(selectedCell) === "Missing"
+                          ? "No value"
+                          : selectedCell.kind === "text" &&
+                              selectedCell.text === ""
+                            ? "Empty text"
+                            : cellValue(selectedCell)}
+                      </div>
+                    </div>
+                    {!calculatedGrid && !cellResolved && (
+                      <p role="status">Reading the current value…</p>
+                    )}
+                    <details
+                      className="current-cell-information"
+                      open={calculatedGrid}
+                    >
+                      <summary>Value details</summary>
+                      {!calculatedGrid && (
+                        <p>
+                          {cellResolved
+                            ? `Current stored input${inspectorSnapshot === null ? "" : ` · revision ${inspectorSnapshot}`}.`
+                            : "Reading the current input and editability policy…"}
+                        </p>
+                      )}
+                      <dl>
+                        <div>
+                          <dt>Presence</dt>
+                          <dd>{cellPresence(selectedCell)}</dd>
+                        </div>
+                        <div>
+                          <dt>Exact value</dt>
+                          <dd>
+                            {cellPresence(selectedCell) === "Missing"
+                              ? "Missing"
+                              : selectedCell.kind === "text" &&
+                                  selectedCell.text === ""
+                                ? "Empty text"
+                                : cellValue(selectedCell)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt>Source</dt>
+                          <dd>
+                            {!calculatedGrid && cellResolved
+                              ? "Stored raw input for this edit"
+                              : source || "Not available"}
+                          </dd>
+                        </div>
+                        {selectedCell.origin && (
+                          <div>
+                            <dt>Resolved origin</dt>
+                            <dd>{selectedCell.origin}</dd>
+                          </div>
+                        )}
+                        {selectedCell.currentness && (
+                          <div>
+                            <dt>Resolved currentness</dt>
+                            <dd>{selectedCell.currentness}</dd>
+                          </div>
+                        )}
+                        {selectedCell.resultUnit && (
+                          <div>
+                            <dt>Resolved unit</dt>
+                            <dd>{selectedCell.resultUnit}</dd>
+                          </div>
+                        )}
+                      </dl>
+                      {selectedCell.layerValues && (
+                        <dl aria-label="Separate source values">
+                          {Object.entries(selectedCell.layerValues).map(
+                            ([layer, values]) => (
+                              <div key={layer}>
+                                <dt>
+                                  {layer === "raw" ? "Raw" : "Calculated"}
+                                </dt>
+                                <dd>
+                                  {values?.map(layerValueText).join(" / ")}
+                                </dd>
+                              </div>
+                            ),
+                          )}
+                        </dl>
+                      )}
+                    </details>
+                  </section>
+                  {calculatedGrid && calculationContext && (
+                    <section
+                      className="cell-details calculated-details"
+                      aria-label="Calculated result provenance"
+                    >
+                      <h3>Calculation result</h3>
+                      <dl>
+                        <div>
+                          <dt>Input freshness</dt>
+                          <dd>
+                            {calculationContext.inputsMatch
+                              ? "Matches at read"
+                              : "Changed or unavailable"}
+                          </dd>
+                        </div>
+                        {calculationContext.accountingStatus && (
+                          <div>
+                            <dt>Accounting status</dt>
+                            <dd>{calculationContext.accountingStatus}</dd>
+                          </div>
+                        )}
+                      </dl>
+                    </section>
+                  )}
+                  {cellEditability && !cellEditability.editable && (
+                    <section
+                      className="cell-details"
+                      aria-label="Cell editability"
+                    >
+                      <h3>Read only</h3>
+                      <p>{cellEditability.message}</p>
+                    </section>
+                  )}
+                  {!calculatedGrid && anyCellWriteAvailable && (
+                    <>
+                      <fieldset
+                        className="drawer-fields"
+                        disabled={
+                          busy ||
+                          cellMutation.busy ||
+                          cellMutation.frozen ||
+                          !cellResolved
+                        }
+                      >
+                        <label>
+                          Cell type
+                          <select
+                            value={writeKind}
+                            onChange={(event) => {
+                              setWriteTouched(true);
+                              const kind = event.target.value as
+                                | "numeric"
+                                | "text";
+                              setWriteKind(kind);
+                              const action =
+                                kind === "text" && writeOperation === "add"
+                                  ? "set"
+                                  : writeOperation;
+                              if (action !== writeOperation)
+                                setWriteOperation(action);
+                              void refreshRawCellEditability(
+                                selectedCell,
+                                action,
+                                kind,
+                              );
+                            }}
+                          >
+                            <option value="numeric">Numeric amount</option>
+                            <option value="text">Text</option>
+                          </select>
+                        </label>
+                        <label>
+                          Operation
+                          <select
+                            value={writeOperation}
+                            onChange={(event) => {
+                              setWriteTouched(true);
+                              const action = event.target.value as
+                                | "set"
+                                | "add"
+                                | "clear";
+                              setWriteOperation(action);
+                              void refreshRawCellEditability(
+                                selectedCell,
+                                action,
+                              );
+                            }}
+                          >
+                            <option value="set">Set</option>
+                            <option value="add" disabled={writeKind === "text"}>
+                              Add
+                            </option>
+                            <option value="clear">Clear</option>
+                          </select>
+                        </label>
+                        <label className="cell-value-field">
+                          Value
+                          {writeKind === "text" ? (
+                            <textarea
+                              aria-label="Value"
+                              rows={3}
+                              value={writeValue}
+                              disabled={writeOperation === "clear"}
+                              onChange={(event) => {
+                                setWriteValue(event.target.value);
+                                setWriteTouched(true);
+                              }}
+                            />
+                          ) : (
+                            <input
+                              value={writeValue}
+                              disabled={writeOperation === "clear"}
+                              onChange={(event) => {
+                                setWriteValue(event.target.value);
+                                setWriteTouched(true);
+                              }}
+                            />
+                          )}
+                        </label>
+                      </fieldset>
+                      {writeOperation !== "set" && (
+                        <p className="cell-edit-help">{editHint}</p>
+                      )}
+                      {cellMutation.error && (
+                        <>
+                          <p
+                            role="alert"
+                            tabIndex={-1}
+                            data-grid-focus-error="mutation"
+                          >
+                            {cellMutation.error}
+                          </p>
+                          <button
+                            disabled={
+                              busy || cellMutation.busy || cellMutation.frozen
+                            }
+                            title="Reload the saved value without changing your edit."
+                            onClick={() => void selectCell(selectedCell, true)}
+                          >
+                            Reload cell
+                          </button>
+                        </>
+                      )}
+                      <p
+                        hidden={
+                          writeReady || cellEditability?.editable === false
+                        }
+                        className={
+                          writeReady
+                            ? "drawer-readiness ready"
+                            : "drawer-readiness"
+                        }
+                      >
+                        {!writeAuthorized
+                          ? !catalog
+                            ? "Checking cell-write availability…"
+                            : "Writing this cell type is not available in the current application context."
+                          : !cellEditability
+                            ? "Checking whether this cell can be edited…"
+                            : !cellEditability.editable
+                              ? cellEditability.message
+                              : !coordinateComplete
+                                ? "The coordinate does not cover the complete active model."
+                                : !cellResolved
+                                  ? "Loading the current value…"
+                                  : writeKind === "numeric" &&
+                                      writeOperation !== "clear" &&
+                                      !exactDecimal.test(writeValue)
+                                    ? "Enter an exact decimal without exponent notation."
+                                    : ""}
+                      </p>
+
+                      <button
+                        className="primary"
+                        disabled={
+                          !writeReady ||
+                          busy ||
+                          cellMutation.busy ||
+                          cellMutation.frozen
+                        }
+                        onClick={() => void submitWriteback()}
+                      >
+                        {cellMutation.phase === "submit"
+                          ? "Saving…"
+                          : "Save changes"}
+                      </button>
+                      <details>
+                        <summary>More cell actions</summary>
+                        {writeOperation === "set" && (
+                          <p className="cell-edit-help">{editHint}</p>
+                        )}
+                        {!cellMutation.error && (
+                          <button
+                            disabled={
+                              busy || cellMutation.busy || cellMutation.frozen
+                            }
+                            title="Reload the saved value without changing your edit."
+                            onClick={() => void selectCell(selectedCell, true)}
+                          >
+                            Reload cell
+                          </button>
+                        )}
+                        <button
+                          disabled={
+                            !writeReady ||
+                            busy ||
+                            cellMutation.busy ||
+                            cellMutation.frozen
+                          }
+                          onClick={() => void cellMutation.preview()}
+                        >
+                          Preview change
+                        </button>
+                        {cellMutation.review && (
+                          <p role="status">Preview ready.</p>
+                        )}
+                      </details>
+                    </>
+                  )}
+                  {app &&
+                    catalog &&
+                    (!calculatedGrid || publishedComparison) &&
+                    metadataRevision === catalog.revisions.metadata &&
+                    scenarioAxis &&
+                    comparisonDialogHost &&
+                    selectedCell.members[scenarioAxis.dimension_id] &&
+                    Boolean(comparisonCapability) && (
+                      <ScenarioComparison
+                        key={JSON.stringify([
+                          app.workspaceId,
+                          app.applicationId,
+                          catalog.applicationAccess,
+                          catalog.revisions,
+                          publishedCopy?.sequence,
+                          selectedCoordinate,
+                          publishedComparison,
+                        ])}
+                        app={app}
+                        catalog={catalog}
+                        axis={scenarioAxis}
+                        coordinate={selectedCell.members}
+                        baselineName={
+                          memberNames[scenarioAxis.dimension_id]?.[
+                            selectedCell.members[scenarioAxis.dimension_id]
+                          ]
+                        }
+                        dialogHost={comparisonDialogHost}
+                        published={publishedComparison}
+                        onGridAuthorityFailure={
+                          withdrawGridAfterAuthorityFailure
+                        }
+                        onStalePublication={withdrawGridSnapshot}
+                        offerCopySource={
+                          !writeTouched &&
+                          !inspectorCloseBlocked &&
+                          canCopyScenario(catalog) &&
+                          catalog.functions["metadata.member.list"]
+                            ? (source) => {
+                                const accepted =
+                                  scenarioCopyControl.current?.offerComparedSource(
+                                    source,
+                                  ) ?? false;
+                                if (
+                                  accepted &&
+                                  window.matchMedia("(max-width: 1240px)")
+                                    .matches
+                                ) {
+                                  cancelCellRead();
+                                  cellReturn.current = null;
+                                  copyReturn.current = true;
+                                  setSelectedCell(null);
+                                }
+                                return accepted;
+                              }
+                            : undefined
+                        }
+                      />
+                    )}
+                </CellAccessReview>
+                <details className="cell-coordinate-ids">
+                  <summary>Exact coordinate IDs</summary>
+                  <dl>
+                    {Object.entries(selectedCell.members).map(
+                      ([dimension, member]) => (
+                        <div key={dimension}>
+                          <dt>{dimension}</dt>
+                          <dd>{member}</dd>
+                        </div>
+                      ),
+                    )}
+                  </dl>
+                </details>
+              </aside>
             )}
-          </aside>
-        )}
+          </div>
+        </div>
       </div>
-    </div>
+      {detailOpen && detailTarget && (
+        <div className="page grid-supporting-detail">
+          <SupportingDetail
+            key={JSON.stringify([
+              detailTarget.context,
+              detailTarget.coordinate,
+            ])}
+            app={app}
+            catalog={catalog}
+            coordinate={detailTarget.coordinate}
+            onReturnToCell={returnFromSupportingDetail}
+            onRequestTransition={onRequestTransition}
+          />
+        </div>
+      )}
+    </>
   );
 }

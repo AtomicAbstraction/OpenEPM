@@ -14,6 +14,8 @@ import json
 import re
 from typing import Iterable
 
+from openepm._hierarchy_identity import hierarchy_identifier
+
 from .current_object_contract import is_state_token, require_state_token
 from .selection_contract import canonical_selection
 
@@ -23,6 +25,29 @@ ORIGINS = frozenset({"input", "materialized", "dynamic", "hierarchy"})
 _UNIT = re.compile(r"[A-Za-z][A-Za-z0-9:._-]{0,199}\Z")
 FRESHNESS = frozenset({"current", "allow_stale"})
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+
+
+def resolved_member_order(rows: list[dict], *,
+        resolved_members: dict[str, list[str]],
+        output_grain: Iterable[str]) -> dict[str, list[str]]:
+    """Retain selection order only for members in the returned, authorized rows.
+
+    Call after authorization and suppression, using the selection resolved in
+    the same read cut. Sparse cells cannot establish each dimension's order by
+    first occurrence. Never expose the wider resolved selection in this field.
+    """
+    visible = {dimension: set() for dimension in output_grain}
+    for row in rows:
+        for dimension, values in visible.items():
+            values.add(row["members"][dimension])
+    result = {}
+    for dimension, values in visible.items():
+        order = [member for member in resolved_members[dimension]
+                 if member in values]
+        if len(order) != len(values) or len(set(order)) != len(order):
+            raise ValueError("RESOLVED_READ_MEMBER_ORDER_INVALID")
+        result[dimension] = order
+    return result
 
 
 def _canonical(value: object) -> bytes:
@@ -56,8 +81,8 @@ def _source(value: object, active: tuple[str, ...]) -> dict:
                 "dimensionId", "hierarchyId", "hierarchyStateToken",
                 "membershipSemantics"}
                 or item["dimensionId"] not in active
-                or not isinstance(item["hierarchyId"], str)
-                or _ID.fullmatch(item["hierarchyId"]) is None
+                or hierarchy_identifier(item["hierarchyId"], error="RESOLVED_READ_SOURCE_INVALID")
+                    != item["hierarchyId"]
                 or require_state_token(item["hierarchyStateToken"],
                     error="RESOLVED_READ_SOURCE_INVALID")
                     != item["hierarchyStateToken"]

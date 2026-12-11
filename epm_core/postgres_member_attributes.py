@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from .persistence_contract import ApplicationScope
@@ -16,6 +16,30 @@ class MemberAttributeSnapshot:
     values: dict[str, dict[str, dict[str, object]]]
     types: dict[str, dict[str, str]]
     definitions: dict[str, dict[str, dict[str, object]]]
+    legacy_aliases: dict[str, tuple[tuple[str, str], ...]] = field(default_factory=dict, repr=False)
+
+    def with_member_rows(self, member_rows: Iterable[Mapping[str, object]]) -> MemberAttributeSnapshot:
+        """Interpret new rows with these exact descriptors and legacy aliases."""
+        attributes: dict[str, dict[str, dict[str, object]]] = {
+            dimension: {} for dimension in self.types}
+        for member in member_rows:
+            dimension = cast(str, member['dimension_id'])
+            if dimension not in attributes:
+                continue
+            values: dict[str, object] = dict(member_custom_values(member))
+            for alias, slot in self.legacy_aliases.get(dimension, ()):
+                values[alias] = values.get(slot)
+            attributes[dimension][cast(str, member['member_id'])] = values
+        return replace(self, values=attributes)
+
+
+def member_custom_values(member: Mapping[str, object]) -> Mapping[str, object]:
+    values = member['custom_values']
+    if values is None:
+        return {}
+    if not isinstance(values, Mapping):
+        raise ValueError('MEMBER_ATTRIBUTE_VALUES_CORRUPT')
+    return cast(Mapping[str, object], values)
 
 
 def load_member_attribute_snapshot(
@@ -96,20 +120,9 @@ def load_member_attribute_snapshot(
             "origin": "AttributeDefinition",
         }
 
-    attributes: dict[str, dict[str, dict[str, object]]] = {
-        dimension: {} for dimension in dimension_ids}
-    for member in member_rows:
-        dimension = member["dimension_id"]
-        if dimension not in dimension_set:
-            continue
-        custom_values = member["custom_values"]
-        if custom_values is None:
-            custom_values = {}
-        if not isinstance(custom_values, Mapping):
-            raise ValueError("MEMBER_ATTRIBUTE_VALUES_CORRUPT")
-        values: dict[str, object] = dict(custom_values)
-        for column in columns_by_dimension[dimension]:
-            slot = f"Custom{column['slot']:02d}"
-            values[column["display_name"]] = values.get(slot)
-        attributes[dimension][cast(str, member["member_id"])] = values
-    return MemberAttributeSnapshot(attributes, attribute_types, descriptors)
+    aliases = {dimension: tuple((column['display_name'], f"Custom{column['slot']:02d}")
+                               for column in columns_by_dimension[dimension])
+               for dimension in dimension_ids}
+    schema = MemberAttributeSnapshot({dimension: {} for dimension in dimension_ids},
+                                    attribute_types, descriptors, aliases)
+    return schema.with_member_rows(member_rows)

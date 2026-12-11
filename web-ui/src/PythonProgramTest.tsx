@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { PythonBuildOutcome } from "./PythonBuildOutcome";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { request } from "./api";
 import {
   ParameterFields,
@@ -6,7 +7,7 @@ import {
   parameterInputError,
   parameterObject,
 } from "./ParameterFields";
-import { useUnsavedWork } from "./unsaved-work";
+import { usePreservedDraft } from "./unsaved-work";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import { usePythonEvidenceBuildRequest } from "./python-evidence-build-request";
 import {
@@ -17,6 +18,8 @@ import {
 import type { PythonBuildStatus } from "./python-authoring";
 import { PythonRuleEditor } from "./PythonRuleEditor";
 import { PythonImpactView } from "./PythonImpactView";
+import { parsePythonTestImpact, savedTestInputs } from "./python-test-impact";
+import { usePythonTestImpact } from "./usePythonTestImpact";
 import { usePythonBuildObserver } from "./usePythonBuildObserver";
 import type { PythonBuildObservation } from "./usePythonBuildObserver";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
@@ -38,6 +41,8 @@ export function PythonProgramTest({
   onSealedTest,
   definitionKind,
   definitionContextKey,
+  inputsUsedForRun = false,
+  suspended = false,
 }: {
   app: ApplicationSummary;
   catalog: ApplicationCatalog;
@@ -46,6 +51,7 @@ export function PythonProgramTest({
     sourceToken: string;
     sourceText: string;
     sourceDigest: string;
+    status?: string;
     parameterSchema?: unknown;
     validation?: PythonBuildStatus | null;
     latestImpactTest?: PythonBuildStatus | null;
@@ -55,6 +61,8 @@ export function PythonProgramTest({
   onSealedTest?: (value: SealedPythonTest | null) => void;
   definitionKind?: NonNullable<PythonBuildStatus["definition"]>["kind"];
   definitionContextKey?: string;
+  inputsUsedForRun?: boolean;
+  suspended?: boolean;
 }) {
   const contextKey = authoringContextKey(app, catalog);
   const testContextKey = JSON.stringify([
@@ -75,19 +83,13 @@ export function PythonProgramTest({
     program.validation?.definition?.kind ??
     program.latestImpactTest?.definition?.kind;
   const [definitionParameters, setDefinitionParameters] = useState("{}");
-  const compiled =
-    definitionContextKey === contextKey
-      ? [program.validation, program.latestImpactTest].find(
-          (build) =>
-            build?.status === "sealed" &&
-            build.current === true &&
-            build.definition,
-        )?.definition
-      : undefined;
-  const definitionSchema = definitionParameterSchema(compiled?.parameters);
   const parameterKey = JSON.stringify([parameters, definitionParameters]);
   const [sealedDefinition, setSealedDefinition] = useState<{
     buildId: string;
+    contextKey: string;
+    sourceDigest: string;
+    sourceParameters: string;
+    activationCurrent: boolean;
     definition: PythonBuildStatus["definition"];
   } | null>(null);
   const [parametersEdited, setParametersEdited] = useState(false);
@@ -106,18 +108,12 @@ export function PythonProgramTest({
     );
   const [observedOwner, setObservedOwner] = useState(ownerKey);
   const observation = observedOwner === ownerKey ? observedBuild : null;
-  const [readingImpact, setReadingImpact] = useState(false);
   const [error, setError] = useState("");
-  const [impact, setImpact] = useState("");
-  const [cursor, setCursor] = useState<string | null>(null);
-  const decoder = useRef<TextDecoder | null>(null);
-  const seenCursors = useRef(new Set<string>());
-  const bytesRead = useRef(0);
-  const generation = useRef(0);
   const contextFocus = useRef<HTMLHeadingElement>(null);
   const recoveryControls = useRef<HTMLDivElement>(null);
   const checkOriginal = useRef<HTMLButtonElement>(null);
   const retryOriginal = useRef<HTMLButtonElement>(null);
+  const impactResult = useRef<HTMLDivElement>(null);
   const mutationKey = useStableMutationIntentKey("python-test");
   const submission = usePythonEvidenceBuildRequest(
     app,
@@ -136,8 +132,20 @@ export function PythonProgramTest({
       setResolvedInContext(testContextKey);
     },
   );
-  const busy = readingImpact || submission.busy;
-  const canTest = Boolean(catalog.functions["python.program.test"]);
+  const busy = submission.busy;
+  const canTest =
+    Boolean(catalog.functions["python.program.test"]) &&
+    !(
+      catalog.applicationAccess.authorizationModel === "group_assignments" &&
+      program.status !== "Inactive"
+    );
+  const canUseRunInputs =
+    inputsUsedForRun &&
+    Boolean(
+      catalog.functions["python.program.build"] &&
+        catalog.functions["python.program.run"],
+    );
+  const canEditInputs = canTest || canUseRunInputs;
   const showResult =
     submission.canRead && (canTest || resolvedInContext === testContextKey);
   const observer = usePythonBuildObserver(
@@ -157,25 +165,104 @@ export function PythonProgramTest({
     (testedParameters === null
       ? !parametersEdited
       : testedParameters === parameterKey);
-  useUnsavedWork(
-    "python-test-parameters",
-    "Unsubmitted Python test parameters",
-    parametersEdited &&
-      parameterKey !== (testedParameters ?? JSON.stringify(["{}", "{}"])),
+  const validatedDefinition =
+    definitionContextKey === contextKey
+      ? [program.validation, program.latestImpactTest].find(
+          (build) =>
+            build?.status === "sealed" &&
+            build.current === true &&
+            build.ownedByCaller !== false &&
+            build.definition,
+        )?.definition
+      : undefined;
+  // Declaration fields are authoring help, independent of activation eligibility.
+  // Changing rule values keeps these controls; changing source inputs may produce
+  // a different definition. Never discard either parameter draft on that change.
+  const testedDefinition =
+    sealedDefinition?.contextKey === testContextKey &&
+    sealedDefinition.sourceDigest === program.sourceDigest &&
+    sealedDefinition.sourceParameters === parameters &&
+    sealedDefinition.buildId === observation?.build.buildId &&
+    observation?.contextKey === testContextKey &&
+    observation.build.status === "sealed" &&
+    observation.build.current !== false &&
+    (catalog.applicationAccess.authorizationModel !== "group_assignments" ||
+      testedDataRevision === null ||
+      testedDataRevision === catalog.revisions.data)
+      ? sealedDefinition.definition
+      : undefined;
+  const definitionSchema = definitionParameterSchema(
+    (testedDefinition ?? validatedDefinition)?.parameters,
   );
+  usePreservedDraft(
+    app.workspaceId,
+    app.applicationId,
+    `python-test-parameters:${testContextKey}`,
+    inputsUsedForRun ? "Program inputs" : "Unsubmitted Python test parameters",
+    // General-program values are shared by Test and Run. Accepting a Test
+    // does not finish the operator's work, and a failed test has no Impact
+    // artifact from which a returning operator could restore those inputs.
+    inputsUsedForRun
+      ? parameterKey !== JSON.stringify(["{}", "{}"])
+      : parametersEdited &&
+          parameterKey !== (testedParameters ?? JSON.stringify(["{}", "{}"])),
+    { parameters, definitionParameters },
+    (draft) => {
+      onParametersChange(draft.parameters);
+      setDefinitionParameters(draft.definitionParameters);
+      setParametersEdited(true);
+      setTestedParameters(null);
+      setTestedDataRevision(null);
+      setSealedDefinition(null);
+    },
+  );
+  const impact = usePythonTestImpact(
+    app,
+    testContextKey,
+    current && !suspended && observation?.build.status === "sealed"
+      ? observation.build.buildId
+      : null,
+    program.sourceDigest,
+  );
+  const impactDocument = useMemo(
+    () =>
+      impact.text
+        ? parsePythonTestImpact(impact.text, program.sourceDigest)
+        : undefined,
+    [impact.text, program.sourceDigest],
+  );
+  useEffect(() => {
+    // A returning author has no local submission baseline. Restore only the
+    // exact authorized artifact, and only while the form remains untouched.
+    const inputs = savedTestInputs(impactDocument);
+    if (!current || parametersEdited || testedParameters !== null || !inputs)
+      return;
+    const sourceValues = JSON.stringify(inputs.parameters);
+    const ruleValues = JSON.stringify(inputs.definitionParameters);
+    onParametersChange(sourceValues);
+    setDefinitionParameters(ruleValues);
+    setTestedParameters(JSON.stringify([sourceValues, ruleValues]));
+    setTestedDataRevision(inputs.dataRevision);
+  }, [
+    current,
+    parametersEdited,
+    testedParameters,
+    impactDocument,
+    onParametersChange,
+  ]);
   useLayoutEffect(() => {
-    generation.current += 1;
-    setReadingImpact(false);
     setError("");
-    setImpact("");
-    setCursor(null);
-    return () => {
-      generation.current += 1;
-    };
   }, [testContextKey, canTest]);
   useEffect(() => {
-    setSealedDefinition(null);
-    if (!typedKind || !current || observation?.build.status !== "sealed")
+    setSealedDefinition((value) =>
+      value ? { ...value, activationCurrent: false } : null,
+    );
+    if (
+      !typedKind ||
+      !current ||
+      testedParameters === null ||
+      observation?.build.status !== "sealed"
+    )
       return;
     const controller = new AbortController();
     const buildId = observation.build.buildId;
@@ -216,15 +303,24 @@ export function PythonProgramTest({
           throw new Error(
             "The exact tested definition is unavailable; refresh the saved source before activation.",
           );
-        setSealedDefinition({ buildId, definition: test.definition });
+        setSealedDefinition({
+          buildId,
+          contextKey: testContextKey,
+          sourceDigest: program.sourceDigest,
+          sourceParameters: parameters,
+          activationCurrent: true,
+          definition: test.definition,
+        });
       })
       .catch((reason) => {
-        if (!controller.signal.aborted)
+        if (!controller.signal.aborted) {
+          setSealedDefinition(null);
           setError(
             reason instanceof Error
               ? reason.message
               : "Unable to read tested definition.",
           );
+        }
       });
     return () => controller.abort();
   }, [
@@ -234,15 +330,21 @@ export function PythonProgramTest({
     observation?.build.buildId,
     program.programId,
     program.sourceToken,
+    program.sourceDigest,
     typedKind,
+    testedParameters,
   ]);
   useEffect(() => {
     const definition =
-      sealedDefinition?.buildId === observation?.build.buildId
-        ? sealedDefinition?.definition
+      sealedDefinition?.activationCurrent &&
+      sealedDefinition.contextKey === testContextKey &&
+      sealedDefinition.sourceDigest === program.sourceDigest &&
+      sealedDefinition.buildId === observation?.build.buildId
+        ? sealedDefinition.definition
         : undefined;
     onSealedTest?.(
       current &&
+        testedParameters !== null &&
         observation?.build.status === "sealed" &&
         (!typedKind || definition)
         ? {
@@ -263,7 +365,9 @@ export function PythonProgramTest({
     program.programId,
     program.sourceToken,
     onSealedTest,
+    testedParameters,
     sealedDefinition,
+    program.sourceDigest,
     typedKind,
   ]);
 
@@ -272,6 +376,7 @@ export function PythonProgramTest({
       busy ||
       submission.pending ||
       !canTest ||
+      suspended ||
       catalog.revisions.schemaEpoch === undefined
     )
       return;
@@ -313,114 +418,57 @@ export function PythonProgramTest({
       expectedSchemaEpoch: catalog.revisions.schemaEpoch,
     };
     setError("");
-    setImpact("");
-    setCursor(null);
-    decoder.current = null;
-    seenCursors.current.clear();
-    bytesRead.current = 0;
     await submission.submit(
       arguments_,
       mutationKey({
         arguments: arguments_,
         dataRevision: catalog.revisions.data,
-        expiredBuildId:
-          observation?.build.status === "expired"
-            ? observation.build.buildId
-            : null,
+        // A deliberate test after a known result is a new request. An
+        // interrupted request is recovered from its retained admitted packet.
+        previousBuildId: observation?.build.buildId ?? null,
       }),
       parameterKey,
     );
   }
 
-  async function readImpact(next: boolean) {
-    if (
-      !observation ||
-      !current ||
-      observation.build.status !== "sealed" ||
-      busy ||
-      (next && !cursor)
-    )
-      return;
-    const requestGeneration = ++generation.current;
-    setReadingImpact(true);
-    setError("");
-    try {
-      const response = await request<{
-        result: { chunkBase64: string; nextCursor: string | null };
-      }>("/api/python-build", {
-        workspaceId: app.workspaceId,
-        applicationId: app.applicationId,
-        action: "artifact",
-        buildId: observation.build.buildId,
-        section: "Impact",
-        cursor: next ? cursor : null,
-      });
-      if (requestGeneration !== generation.current) return;
-      const page = response.result;
-      if (
-        typeof page.chunkBase64 !== "string" ||
-        page.chunkBase64.length > 2_000_000 ||
-        (page.nextCursor !== null && typeof page.nextCursor !== "string")
-      )
-        throw new Error("Invalid impact page.");
-      if (!next) {
-        decoder.current = new TextDecoder("utf-8", { fatal: true });
-        seenCursors.current.clear();
-        bytesRead.current = 0;
-      }
-      if (page.nextCursor && seenCursors.current.has(page.nextCursor))
-        throw new Error("Impact paging repeated a cursor.");
-      const bytes = Uint8Array.from(atob(page.chunkBase64), (value) =>
-        value.charCodeAt(0),
-      );
-      // The browser is a bounded reader, not an unbounded artifact accumulator.
-      if (bytesRead.current + bytes.length > 16 * 1024 * 1024)
-        throw new Error(
-          "Impact exceeds the 16 MiB impact review limit. Read the artifact through the application API.",
-        );
-      const text = decoder.current!.decode(bytes, {
-        stream: page.nextCursor !== null,
-      });
-      bytesRead.current += bytes.length;
-      if (page.nextCursor) seenCursors.current.add(page.nextCursor);
-      setImpact((value) => (next ? value + text : text));
-      setCursor(page.nextCursor);
-    } catch (reason) {
-      if (requestGeneration === generation.current) {
-        setCursor(null);
-        decoder.current = null;
-        setError(
-          reason instanceof Error ? reason.message : "Unable to read impact.",
-        );
-      }
-    } finally {
-      if (requestGeneration === generation.current) setReadingImpact(false);
-    }
-  }
-
-  if (!showResult && !submission.canRecover) return null;
+  if (!showResult && !submission.canRecover && !canUseRunInputs) return null;
 
   return (
     <section
-      aria-label="Test saved Python source"
+      aria-label={
+        canUseRunInputs && !canTest
+          ? "Program inputs"
+          : "Test saved Python source"
+      }
       className="python-program-test"
     >
       <h4 ref={contextFocus} tabIndex={-1}>
-        Test this source
+        {inputsUsedForRun
+          ? canTest
+            ? "Program inputs and private test"
+            : "Program inputs"
+          : "Test this source"}
       </h4>
-      {canTest && (
+      {canEditInputs && (
         <p>
-          Run the saved source in isolation and inspect its private effects
-          before activation.
+          {canUseRunInputs
+            ? canTest
+              ? "These inputs are used for both private testing and running this program. A private test leaves application data unchanged."
+              : "These inputs are used when you run this program."
+            : "Run the saved source in isolation and inspect its private effects before activation."}
         </p>
       )}
-      {canTest && (
+      {canEditInputs && (
         <ParameterFields
-          label="Source parameters"
-          advancedLabel="Python test parameters"
+          label={inputsUsedForRun ? "Program parameters" : "Source parameters"}
+          advancedLabel={
+            inputsUsedForRun
+              ? "Program parameters (JSON)"
+              : "Python test parameters"
+          }
           value={parameters}
           schema={sourceSchema}
-          disabled={!canTest || busy || submission.pending}
+          disabled={busy || suspended || submission.pending}
           onChange={(value) => {
             onParametersChange(value);
             setParametersEdited(true);
@@ -433,7 +481,9 @@ export function PythonProgramTest({
           advancedLabel="Python rule test parameters"
           value={definitionParameters}
           schema={definitionSchema}
-          disabled={!canTest || busy || submission.pending}
+          allowFullObject
+          memberContext={{ app, catalog, ownerKey: testContextKey }}
+          disabled={!canTest || busy || suspended || submission.pending}
           onChange={(value) => {
             setDefinitionParameters(value);
             setParametersEdited(true);
@@ -444,6 +494,7 @@ export function PythonProgramTest({
         <button
           disabled={
             busy ||
+            suspended ||
             submission.pending ||
             Boolean(
               observer.current &&
@@ -517,15 +568,15 @@ export function PythonProgramTest({
         <p role="alert">{error || submission.error}</p>
       )}
       {showResult && !submission.pending && observation && (
-        <p role="status">
-          Test: {observation.build.status}
-          {observation.contextKey !== testContextKey || (canTest && !current)
-            ? " · source context or parameters changed"
-            : ""}
-          {observation.build.errorCode
-            ? ` · ${observation.build.errorCode}`
-            : ""}
-        </p>
+        <PythonBuildOutcome
+          build={observation.build}
+          label="Test"
+          contextNote={
+            observation.contextKey !== testContextKey || (canTest && !current)
+              ? "previous test result"
+              : undefined
+          }
+        />
       )}
       {canTest &&
         !submission.pending &&
@@ -535,10 +586,13 @@ export function PythonProgramTest({
       {canTest &&
         !submission.pending &&
         observation &&
+        observation.build.status === "sealed" &&
+        !parametersEdited &&
         testedParameters === null && (
           <p>
-            Latest saved test. Its parameters and data baseline are included in
-            the impact.
+            {impact.loading
+              ? "Loading saved test inputs…"
+              : "Saved test inputs are unavailable. Enter inputs to test again."}
           </p>
         )}
       {showResult &&
@@ -560,6 +614,7 @@ export function PythonProgramTest({
       {current && pythonDiagnostics(observation?.build.diagnostics) && (
         <PythonRuleEditor
           ariaLabel="Tested Python source"
+          sourceDisclosure="Inspect tested source"
           value={program.sourceText}
           onChange={() => undefined}
           readOnly
@@ -567,21 +622,30 @@ export function PythonProgramTest({
         />
       )}
       {current && observation?.build.status === "sealed" && (
-        <div>
-          <button disabled={busy} onClick={() => void readImpact(false)}>
-            Read test impact
-          </button>
-          <button
-            disabled={busy || !cursor}
-            onClick={() => void readImpact(true)}
-          >
-            Next impact page
-          </button>
-          {impact && (
+        <div
+          role="region"
+          aria-label="Test results"
+          tabIndex={-1}
+          ref={impactResult}
+        >
+          {impact.loading && <p role="status">Loading test results…</p>}
+          {impact.error && (
+            <div>
+              <p role="alert">{impact.error}</p>
+              <button
+                onClick={() => {
+                  impactResult.current?.focus();
+                  impact.retry();
+                }}
+              >
+                Retry loading test results
+              </button>
+            </div>
+          )}
+          {impact.text && (
             <PythonImpactView
-              text={impact}
-              complete={cursor === null}
-              sourceDigest={program.sourceDigest}
+              key={observation.build.buildId}
+              impact={impactDocument}
             />
           )}
         </div>

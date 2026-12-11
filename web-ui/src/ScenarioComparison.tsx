@@ -309,7 +309,7 @@ export function ScenarioComparison({
         ].includes(reason.code)
       ) {
         const message =
-          "The published calculation changed or is out of date. Read Grid again before comparing.";
+          "The published calculation changed or is out of date. Compare again when a current result is available.";
         if (calculation && onStalePublication) onStalePublication(message);
         else setError(message);
         return;

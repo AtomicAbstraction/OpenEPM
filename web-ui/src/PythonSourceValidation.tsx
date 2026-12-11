@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ParameterFields,
   parameterInputError,
@@ -21,6 +21,8 @@ type PythonSourceValidationProps = {
   };
   contextKey: string;
   suspended: boolean;
+  sidebar?: boolean;
+  feedback?: ReactNode;
   onAccepted: (build: PythonBuildStatus) => void;
 };
 
@@ -50,6 +52,8 @@ function ValidationSamples({
   suspended,
   onAccepted,
   draftScope,
+  sidebar = false,
+  feedback,
 }: PythonSourceValidationProps & { draftScope: string }) {
   const [values, setValues] = useState("{}");
   const [submittedValues, setSubmittedValues] = useState("{}");
@@ -108,9 +112,14 @@ function ValidationSamples({
     );
   }
 
-  if (!canValidate && !submission.canRecover) return null;
+  if (!canValidate && !submission.canRecover && !feedback) return null;
   return (
-    <section aria-label="Validate saved source">
+    <section
+      aria-label="Validate saved source"
+      className={sidebar ? "python-object-actions" : undefined}
+    >
+      {sidebar && <h3>Source validation</h3>}
+      {feedback}
       {canValidate && (
         <>
           <ParameterFields

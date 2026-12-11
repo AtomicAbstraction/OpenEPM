@@ -11,6 +11,7 @@ from .selection_contract import canonical_selection
 
 
 FORMAT = "openepm-cube-view-v1"
+SAVED_VIEW_ID_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{2,127}\Z')
 MAX_DIMENSIONS = 128
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9._-]{8,128}$")

@@ -1,3 +1,6 @@
+import { useState } from "react";
+import { MetadataTextValue } from "./metadata-text";
+import "./import-change-review.css";
 type Value = {
   present: boolean;
   amount?: string;
@@ -127,7 +130,7 @@ export function validateImportReview(
     )
   )
     throw new Error(
-      "A change example falls outside the reviewed destination scope.",
+      "A change example falls outside the selected destination scope.",
     );
   if (
     factDimensions &&
@@ -138,7 +141,7 @@ export function validateImportReview(
     )
   )
     throw new Error(
-      "A change example does not match the reviewed fact dimensions.",
+      "A change example does not match the selected fact dimensions.",
     );
   if (mode === "merge" && counts.clearCount !== 0)
     throw new Error("A merge preview cannot clear omitted values.");
@@ -186,10 +189,19 @@ function valueText(value: Value, kind: string): string {
   return value.amount!;
 }
 
-function ReviewedValue({ value, kind }: { value: Value; kind: string }) {
+function ReviewedValue({
+  value,
+  kind,
+  label,
+}: {
+  value: Value;
+  kind: string;
+  label: string;
+}) {
+  const text = valueText(value, kind);
   return (
     <>
-      {valueText(value, kind)}
+      {kind === "text" ? <MetadataTextValue text={text} label={label} /> : text}
       {value.present && kind === "detail" && (
         <details>
           <summary>Supporting detail items</summary>
@@ -215,10 +227,13 @@ function coordinateText(coordinate: Record<string, string>) {
 export function ImportChangeReview({
   review,
   scenarioSource,
+  showTarget = true,
 }: {
   review: ImportReview | null;
+  showTarget?: boolean;
   scenarioSource?: { dimensionId: string; memberId: string };
 }) {
+  const [fullCoordinates, setFullCoordinates] = useState(false);
   if (!review)
     return (
       <p role="status">
@@ -226,31 +241,43 @@ export function ImportChangeReview({
         Counts alone do not describe individual changes.
       </p>
     );
+  const sharedMembers =
+    review.examples.length > 1
+      ? Object.entries(review.examples[0].members).filter(
+          ([dimension, member]) =>
+            review.examples.every((item) => item.members[dimension] === member),
+        )
+      : [];
+  const sharedDimensions = new Set(
+    sharedMembers.map(([dimension]) => dimension),
+  );
   return (
     <section
+      className="import-change-review"
       aria-label={
         scenarioSource
           ? "Scenario copy change examples"
           : "Import change examples"
       }
     >
-      <p>
+      <p className="change-review-explanation">
         {review.mode === "replace"
-          ? "Replace clears omitted values only within the reviewed scope."
+          ? "Replace clears omitted values only within the selected scope."
           : "Merge preserves omitted values."}{" "}
-        Stored input values are shown exactly; zero, empty text and absence are
-        distinct.
+        Zero, empty text and absence are distinct.
       </p>
-      <p>
-        Target:{" "}
-        {review.scopeAll
-          ? "whole application"
-          : coordinateText(review.scopeMembers)}
-        .{" "}
-        {review.periodSelection != null
-          ? "An additional period selection applies to this intent."
-          : ""}
-      </p>
+      {showTarget && (
+        <p className="change-review-target">
+          Target:{" "}
+          {review.scopeAll
+            ? "whole application"
+            : coordinateText(review.scopeMembers)}
+          .{" "}
+          {review.periodSelection != null
+            ? "An additional period selection applies to this intent."
+            : ""}
+        </p>
+      )}
       <p>
         {review.setsComplete && review.clearsComplete
           ? "All changes are shown."
@@ -259,90 +286,166 @@ export function ImportChangeReview({
           ? "Some examples are withheld by current read permissions."
           : ""}
       </p>
+      {sharedMembers.length > 0 && (
+        <div className="change-shared-context">
+          <div className="change-coordinate-controls">
+            <strong>Shared by these examples</strong>
+            <button
+              type="button"
+              aria-pressed={fullCoordinates}
+              onClick={() => setFullCoordinates((current) => !current)}
+            >
+              {fullCoordinates
+                ? "Show differing members"
+                : "Show full coordinates"}
+            </button>
+          </div>
+          <dl aria-label="Members shared by displayed examples">
+            {sharedMembers.map(([dimension, member]) => (
+              <div key={dimension}>
+                <dt>{dimension}</dt>
+                <dd>{member}</dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
       <div className="react-grid-scroll">
-        <table className="react-cube-grid">
-          <caption>
-            Before and after at metadata revision {review.metadataRevision},
-            data revision {review.dataRevision}, commit revision{" "}
-            {review.commitRevision}
-          </caption>
-          <thead>
-            <tr>
-              <th scope="col">Action</th>
-              <th scope="col">
+        <table className="react-cube-grid" role="table">
+          <caption>Before and after</caption>
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col" role="columnheader">
                 {scenarioSource ? "Destination coordinate" : "Coordinate"}
               </th>
-              <th scope="col">Value kind</th>
-              <th scope="col">Before</th>
-              <th scope="col">After</th>
-              <th scope="col">
-                {scenarioSource ? "Source coordinate" : "Source reference"}
+              <th scope="col" role="columnheader">
+                Before
+              </th>
+              <th scope="col" role="columnheader">
+                After
               </th>
             </tr>
           </thead>
-          <tbody>
+          <tbody role="rowgroup">
             {review.examples.map((item, index) => (
-              <tr key={index}>
-                <td>
-                  {item.action === "clear"
-                    ? "Clear omitted value"
-                    : item.before.present
-                      ? "Replace supplied value"
-                      : "Add supplied value"}
-                </td>
-                <td>{coordinateText(item.members)}</td>
-                <td>{item.valueKind}</td>
-                <td>
-                  <ReviewedValue value={item.before} kind={item.valueKind} />
+              <tr key={index} role="row">
+                <th className="change-coordinate" scope="row" role="rowheader">
+                  <dl>
+                    {Object.entries(item.members)
+                      .filter(
+                        ([dimension]) =>
+                          fullCoordinates || !sharedDimensions.has(dimension),
+                      )
+                      .map(([dimension, member]) => (
+                        <div key={dimension}>
+                          <dt>{dimension}:</dt>
+                          <dd>{member}</dd>
+                        </div>
+                      ))}
+                  </dl>
+                  {!fullCoordinates &&
+                    Object.keys(item.members).every((dimension) =>
+                      sharedDimensions.has(dimension),
+                    ) && <span>Shared coordinate above</span>}
+                  <div className="change-action">
+                    <span>
+                      {item.action === "clear"
+                        ? "Clear omitted value"
+                        : item.before.present
+                          ? "Replace supplied value"
+                          : "Add supplied value"}
+                    </span>
+                    {" · "}
+                    {item.valueKind}
+                  </div>
+                  {item.action === "clear" ? (
+                    <div className="change-source-note">
+                      {scenarioSource
+                        ? "Omitted from source"
+                        : "Omitted from input"}
+                    </div>
+                  ) : (
+                    <details className="change-source">
+                      <summary>
+                        {scenarioSource
+                          ? "Source coordinate"
+                          : "Source reference"}
+                      </summary>
+                      {scenarioSource && (
+                        <p>
+                          {coordinateText({
+                            ...item.members,
+                            [scenarioSource.dimensionId]:
+                              scenarioSource.memberId,
+                          })}
+                        </p>
+                      )}
+                      {item.sourceRef && <code>{item.sourceRef}</code>}
+                    </details>
+                  )}
+                </th>
+                <td
+                  role="cell"
+                  className={
+                    item.valueKind === "text" ? "change-text" : "change-number"
+                  }
+                >
+                  <span className="change-value-label" aria-hidden="true">
+                    Before
+                  </span>
+                  <ReviewedValue
+                    value={item.before}
+                    kind={item.valueKind}
+                    label={`Before change · ${coordinateText(item.members)}`}
+                  />
                   {item.companionChanges?.map((change, i) => (
                     <div key={i}>
                       Linked {change.valueKind}:{" "}
                       <ReviewedValue
                         value={change.before}
                         kind={change.valueKind}
+                        label={`Before change · Linked ${change.valueKind} · ${coordinateText(item.members)}`}
                       />
                     </div>
                   ))}
                 </td>
-                <td>
-                  <ReviewedValue value={item.after} kind={item.valueKind} />
+                <td
+                  role="cell"
+                  className={
+                    item.valueKind === "text" ? "change-text" : "change-number"
+                  }
+                >
+                  <span className="change-value-label" aria-hidden="true">
+                    After
+                  </span>
+                  <ReviewedValue
+                    value={item.after}
+                    kind={item.valueKind}
+                    label={`After change · ${coordinateText(item.members)}`}
+                  />
                   {item.companionChanges?.map((change, i) => (
                     <div key={i}>
                       Linked {change.valueKind}:{" "}
                       <ReviewedValue
                         value={change.after}
                         kind={change.valueKind}
+                        label={`After change · Linked ${change.valueKind} · ${coordinateText(item.members)}`}
                       />
                     </div>
                   ))}
-                </td>
-                <td>
-                  {scenarioSource ? (
-                    item.action === "clear" ? (
-                      "Omitted from source"
-                    ) : (
-                      <>
-                        {coordinateText({
-                          ...item.members,
-                          [scenarioSource.dimensionId]: scenarioSource.memberId,
-                        })}
-                        {item.sourceRef && (
-                          <details>
-                            <summary>Source reference</summary>
-                            <code>{item.sourceRef}</code>
-                          </details>
-                        )}
-                      </>
-                    )
-                  ) : (
-                    (item.sourceRef ?? "Omitted from input")
-                  )}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
+      <details className="change-review-revisions">
+        <summary>Review revisions</summary>
+        <p>
+          Metadata {review.metadataRevision} · Data {review.dataRevision} ·
+          Commit {review.commitRevision}
+        </p>
+      </details>
     </section>
   );
 }

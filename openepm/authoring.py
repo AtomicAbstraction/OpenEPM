@@ -252,7 +252,10 @@ class Dimension:
         return Hierarchy(self, {"stateToken": self.descriptor.get("hierarchyStateToken")})
 
     def all_members(self) -> AxisSelection:
-        """All active dimension members, including members outside hierarchies."""
+        """All active dimension members for member lists, views and calculated members.
+        Includes members outside hierarchies. For cube.select(...).set(...),
+        use member(), children(), descendants() or leaves() instead.
+        """
         expression = MemberListExpression.navigation("all", scope="dimension")
         return AxisSelection(self.application, self.id, None,
             DimensionSelection.expression(self.id, expression).to_wire()["include"], expression)
@@ -663,11 +666,14 @@ class SelectedFacts:
         return NumericSequenceExpression.current_amount()
 
     def set(self, expression: NumericSequenceExpression, *, name="transform") -> Program:
-        """Return one server-resolved effect over existing selected numeric facts."""
+        """Update existing numeric facts selected by members or supported hierarchy selectors.
+        Use member(), children(), descendants() or leaves(); native navigation
+        and combined selections belong to member lists, views or calculated members.
+        """
         if not isinstance(expression, NumericSequenceExpression):
             raise TypeError("set requires an exact numeric expression")
         if any(axis.selector is None for axis in self.axes):
-            raise ValueError("NUMERIC_TRANSFORM_SELECTOR_UNSUPPORTED")
+            raise MetadataAuthoringError("NUMERIC_TRANSFORM_SELECTOR_UNSUPPORTED", "selection")
         return Program.one("facts.numeric.transform", {
             "selection": {"grain": {"mode": "full_coordinate",
                 "dimensions": list(self.grain)},

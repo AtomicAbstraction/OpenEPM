@@ -130,18 +130,29 @@ def read_verified_compose_configuration(args, command: list,
     return model, expected_images
 
 
-def configuration_file_digest(path: Path, label: str) -> str:
+def configuration_file_digest(path: Path, label: str, *, limit=MAX_INPUT_BYTES) -> str:
     try:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(path, flags), 'rb') as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                 raise UpgradeObservationError(label + ' must be a regular file')
-            contents = stream.read(MAX_INPUT_BYTES + 1)
+            contents = stream.read(limit + 1)
     except OSError as error:
         raise UpgradeObservationError(label + ' is unavailable') from error
-    if not contents or len(contents) > MAX_INPUT_BYTES:
+    if not contents or len(contents) > limit:
         raise UpgradeObservationError(label + ' must be nonempty and bounded')
     return sha256(contents).hexdigest()
+
+
+def authoring_catalog_digest(model: dict) -> str | None:
+    """Pin inert SDK guidance alongside the resolved deployment configuration."""
+    entry=model.get('secrets',{}).get('python_authoring_catalog')
+    if entry is None:
+        return None
+    path=entry.get('file') if isinstance(entry,dict) else None
+    if not isinstance(path,str) or not Path(path).is_absolute():
+        raise UpgradeObservationError('SDK authoring catalog file binding is invalid')
+    return configuration_file_digest(Path(path),'SDK authoring catalog',limit=16*(1_048_576+1024))
 
 
 def release_asset_digests(root: Path) -> dict[str, str]:
@@ -185,7 +196,8 @@ def candidate_configuration(args) -> tuple[str, dict[str, str], list]:
         verify_published_proxy_routes(routes, routes_digest)
 
     def configuration_fingerprint(model):
-        return fingerprint({'compose': model, 'releaseAssets': assets})
+        return fingerprint({'compose': model, 'releaseAssets': assets,
+                            'pythonAuthoringCatalog':authoring_catalog_digest(model)})
 
     model, expected_images = read_verified_compose_configuration(args, command,
         expected_digest=args.expected_configuration_sha256,

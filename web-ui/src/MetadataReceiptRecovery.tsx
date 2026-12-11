@@ -1,9 +1,12 @@
 import { useEffect, useRef } from "react";
+import type { GovernedEffectActivity } from "./governed-effect-recovery";
 
 type ReceiptRecovery = {
   pending: boolean;
   busy: boolean;
+  activity: GovernedEffectActivity | null;
   message: string;
+  supportsReceiptCheck: boolean;
   canCheckReceipt: boolean;
   retryReady: boolean;
   canCloseRecovery: boolean;
@@ -46,6 +49,7 @@ export function MetadataReceiptRecovery({
   recovery,
   onClose,
   copyReceiptCheck,
+  target,
 }: {
   object:
     | "planning policy"
@@ -55,7 +59,10 @@ export function MetadataReceiptRecovery({
     | "relationship"
     | "security string"
     | "security tag"
+    | "dimension creation"
+    | "member creation"
     | "metadata";
+  target?: { name: string; id: string } | null;
   recovery: ReceiptRecovery;
   onClose: () => void;
   copyReceiptCheck?: () => Promise<void>;
@@ -66,6 +73,23 @@ export function MetadataReceiptRecovery({
       return focusWhenInteractive(heading.current);
   }, [recovery.pending, recovery.busy]);
 
+  if (recovery.activity === "submitting")
+    return (
+      <p className="context-note" role="status">
+        {object === "dimension creation"
+          ? "Creating dimension…"
+          : object === "member creation"
+            ? "Creating member…"
+            : object === "hierarchy build"
+              ? "Building hierarchy…"
+              : object === "security string"
+                ? "Saving access tags…"
+                : object === "planning policy"
+                  ? "Applying policy change…"
+                  : "Saving changes…"}
+      </p>
+    );
+
   if (!recovery.pending)
     return recovery.message ? (
       <div className="inline-error" role="alert">
@@ -73,7 +97,10 @@ export function MetadataReceiptRecovery({
       </div>
     ) : null;
 
-  const subject = object === "hierarchy build" ? object : `${object} change`;
+  const subject =
+    object === "hierarchy build" || object.endsWith(" creation")
+      ? object
+      : `${object} change`;
   const label = subject[0].toUpperCase() + subject.slice(1);
   return (
     <section
@@ -83,20 +110,34 @@ export function MetadataReceiptRecovery({
       <h4 tabIndex={-1} ref={heading}>
         {label} awaiting confirmation
       </h4>
+      {target && (
+        <p className="metadata-creation-target">
+          <strong>{target.name}</strong>
+          <code>{target.id}</code>
+        </p>
+      )}
       <p role="status">
-        {recovery.message ||
-          (recovery.canCheckReceipt
-            ? `Check the original receipt to confirm whether the ${subject} was applied.`
-            : "Receipt checks require current application access.")}
+        {recovery.activity === "retrying"
+          ? `Retrying the original ${subject}…`
+          : recovery.activity === "checking"
+            ? `Checking the original ${object} receipt…`
+            : recovery.message ||
+              (recovery.canCheckReceipt
+                ? `Check the original receipt to confirm whether the ${subject} was applied.`
+                : recovery.retryReady
+                  ? "Retry the original request to recover its result."
+                  : "The original request is retained until its result can be confirmed.")}
       </p>
-      <button
-        type="button"
-        disabled={recovery.busy || !recovery.canCheckReceipt}
-        onClick={() => void recovery.checkReceipt()}
-      >
-        Check original {object} receipt
-      </button>
-      {copyReceiptCheck && (
+      {recovery.supportsReceiptCheck && (
+        <button
+          type="button"
+          disabled={recovery.busy || !recovery.canCheckReceipt}
+          onClick={() => void recovery.checkReceipt()}
+        >
+          Check original {object} receipt
+        </button>
+      )}
+      {copyReceiptCheck && recovery.supportsReceiptCheck && (
         <button
           type="button"
           disabled={recovery.busy || !recovery.canCheckReceipt}

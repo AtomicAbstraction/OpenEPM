@@ -91,7 +91,6 @@ it("shows an audit summary, then loads only its scoped receipt for the full gran
   });
   vi.stubGlobal("fetch", reads);
   render(<AdministrationSecurity app={app} view="audit" catalog={catalog} />);
-  fireEvent.click(screen.getByRole("button", { name: "Read audit" }));
   expect(
     await screen.findByText(
       "Additional grant with equivalent existing coverage.",
@@ -180,7 +179,6 @@ it("separates legacy staging and application entry from any claim of immediately
   };
   const view = render(
     <RequesterBenefitDetails
-      preview
       evidence={{ authorizationMode: "legacy", requesterBenefit: b }}
     />,
   );
@@ -190,7 +188,6 @@ it("separates legacy staging and application entry from any claim of immediately
   ).toBeVisible();
   view.rerender(
     <RequesterBenefitDetails
-      preview
       evidence={{
         authorizationMode: "group_assignments",
         requesterBenefit: {

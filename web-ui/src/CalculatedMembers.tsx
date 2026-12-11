@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { PythonDefinitionEditor } from "./PythonDefinitionEditor";
 import { pythonDefinitionTemplates } from "./python-definition-templates";
 import { ApiError, readProgram } from "./api";
@@ -12,10 +13,15 @@ import type {
   DefinitionSourceBinding,
 } from "./definition-lifecycle";
 import type { ApplicationCatalog, ApplicationSummary, Scope } from "./types";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
+import { useViewMemory } from "./view-memory";
+import "./rule-workspaces.css";
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 const RESULT_KEY = /^[A-Za-z0-9._-]{8,128}$/;
+const unavailableDefinition =
+  "This calculated member is no longer available. Choose a current definition from the list.";
 
 function object(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -154,6 +160,11 @@ type Target = {
   digest: string | null;
 };
 
+type InspectionReturn = {
+  definitionId: string;
+  tab: "definition" | "status";
+};
+
 type CalculationStatusRow = {
   bindingDigest: string;
   stage: string;
@@ -231,10 +242,38 @@ function exactSummary(value: unknown): value is Summary {
   );
 }
 
-export function exactCalculatedMemberDetail(
+function calculatedMemberDetail(
   value: unknown,
-  target: Target,
-): Detail {
+  target: Target | string,
+): Detail | null {
+  const definitionId =
+    typeof target === "string" ? target : target.definitionId;
+  // A remembered ID requests the current object. A row or handoff still
+  // requires its exact version. Both paths validate the same response shape.
+  if (
+    typeof target === "string" &&
+    object(value) &&
+    value.definitionId === definitionId &&
+    ID.test(definitionId) &&
+    value.defined === false &&
+    value.valid === false &&
+    value.active === false &&
+    value.sourceCurrent === false &&
+    value.executable === false &&
+    value.reason === "not_defined" &&
+    [
+      "stateToken",
+      "programDigest",
+      "program",
+      "source",
+      "definitionMetadataRevision",
+      "updatedOperationId",
+      "updatedAt",
+    ].every((key) => value[key] === null) &&
+    nonNegativeInteger(value.currentMetadataRevision) &&
+    nonNegativeInteger(value.policyRevision)
+  )
+    return null;
   if (!object(value) || !isDefinitionLifecycle(value))
     throw new Error("INVALID_CALCULATED_MEMBER_RESPONSE");
   const item = value;
@@ -243,9 +282,10 @@ export function exactCalculatedMemberDetail(
     !ID.test(item.definitionId) ||
     typeof item.stateToken !== "string" ||
     !DIGEST.test(item.stateToken) ||
-    item.definitionId !== target.definitionId ||
-    item.stateToken !== target.stateToken ||
-    item.programDigest !== target.digest ||
+    item.definitionId !== definitionId ||
+    (typeof target !== "string" &&
+      (item.stateToken !== target.stateToken ||
+        item.programDigest !== target.digest)) ||
     !(
       item.source === null ||
       (isDefinitionSourceBinding(item.source) &&
@@ -295,7 +335,7 @@ export function exactCalculatedMemberDetail(
         .sort()
         .join("\u0000") ||
     args.format !== "openepm-calculated-member-v1" ||
-    args.definitionId !== target.definitionId ||
+    args.definitionId !== definitionId ||
     typeof args.name !== "string" ||
     args.name.trim().length < 1 ||
     args.name.trim().length > 200 ||
@@ -316,6 +356,15 @@ export function exactCalculatedMemberDetail(
   )
     throw new Error("INVALID_CALCULATED_MEMBER_RESPONSE");
   return item as Detail;
+}
+
+export function exactCalculatedMemberDetail(
+  value: unknown,
+  target: Target,
+): Detail {
+  const detail = calculatedMemberDetail(value, target);
+  if (!detail) throw new Error("INVALID_CALCULATED_MEMBER_RESPONSE");
+  return detail;
 }
 
 async function allCurrent(
@@ -370,14 +419,18 @@ export function CalculatedMembers({
   target,
   onRequestTransition = (action) => action(),
   onRefreshCatalog,
+  headingActions,
 }: {
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   target?: Target;
   onRequestTransition?: (action: () => void) => void;
   onRefreshCatalog?: () => Promise<ApplicationCatalog>;
+  headingActions?: ReactNode;
 }) {
+  const Heading = headingActions ? "h1" : "h2";
   const [creating, setCreating] = useState(false);
+  const detailTabsId = useId();
   const [rows, setRows] = useState<Summary[]>([]);
   const [detail, setDetail] = useState<Detail | null>(null);
   const [listState, setListState] = useState<
@@ -391,21 +444,78 @@ export function CalculatedMembers({
     string,
     unknown
   > | null>(null);
-  const [readingTarget, setReadingTarget] = useState<Target | null>(null);
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
+  const [readingTarget, setReadingTarget] = useState<string | null>(null);
+  const viewOwner =
+    app && catalog
+      ? JSON.stringify([
+          outcomeAuthorityKey(app, catalog),
+          catalog.applicationAccess.authorizationModel,
+          [
+            "calculated.member.list",
+            "calculated.member.read",
+            "calculation.status.read",
+            "python.program.read",
+          ].map((functionId) => Boolean(catalog.functions[functionId])),
+        ])
+      : "";
+  const [view, setView] = useViewMemory(viewOwner, "calculated-members", {
+    query: "",
+    page: 0,
+    selectedId: "",
+    detailTab: "definition" as "definition" | "status",
+    dependencyTrail: "",
+  });
+  const { query, page, detailTab } = view;
+  // Tab-local navigation hints only: no definition payload, grant or operation.
+  const dependencyTrail: InspectionReturn[] = JSON.parse(
+    view.dependencyTrail || "[]",
+  );
+  const inspectionParent = dependencyTrail.at(-1);
+  function setQuery(query: string) {
+    setView((current) => ({ ...current, query }));
+  }
+  function setPage(page: number) {
+    setView((current) => ({ ...current, page }));
+  }
+  function setDetailTab(detailTab: "definition" | "status") {
+    setView((current) => ({ ...current, detailTab }));
+  }
   const listRequest = useRef<AbortController | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
   const impactRequest = useRef<AbortController | null>(null);
   const detailHeading = useRef<HTMLHeadingElement | null>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
+  const detailOpeningFocus = useRef<Element | null>(null);
+  const focusDetail = useRef(false);
+  const returnToInventory = useRef(false);
+  const inventoryReturnControl = useRef<Element | null>(null);
   const inventoryHeading = useRef<HTMLHeadingElement | null>(null);
+  const librarySearch = useRef<HTMLInputElement | null>(null);
   const canRead = Boolean(catalog?.functions["calculated.member.read"]);
   const canList = Boolean(catalog?.functions["calculated.member.list"]);
+  const canCreate = Boolean(
+    catalog?.functions["python.program.save"] &&
+      catalog.functions["python.environment.list"],
+  );
+  const ownerKey =
+    app && catalog
+      ? JSON.stringify([
+          app.workspaceId,
+          app.applicationId,
+          catalog.applicationAccess.issuer,
+          catalog.applicationAccess.subjectId,
+        ])
+      : "";
+  const previousOwner = useRef(ownerKey);
+  // Local source drafts survive this owner's context refresh. The editor
+  // rechecks its environment and validation; server results remain invalidated.
+  const newMemberVisible =
+    creating && previousOwner.current === ownerKey && canCreate;
   const scope = app
     ? { workspaceId: app.workspaceId, applicationId: app.applicationId }
     : null;
   const contextKey = JSON.stringify([
+    viewOwner,
     app?.workspaceId,
     app?.applicationId,
     catalog?.applicationAccess,
@@ -418,10 +528,11 @@ export function CalculatedMembers({
   const activeContext = useRef(contextKey);
   activeContext.current = contextKey;
   const [stateContext, setStateContext] = useState(contextKey);
+  const currentState = stateContext === contextKey;
   const isCurrent = (controller: AbortController) =>
     !controller.signal.aborted && activeContext.current === contextKey;
 
-  async function readList() {
+  async function readList(preservePage = false) {
     if (!scope || !canList) return;
     listRequest.current?.abort();
     const controller = new AbortController();
@@ -433,7 +544,7 @@ export function CalculatedMembers({
       if (!isCurrent(controller)) return;
       setRows(values);
       setListState("loaded");
-      setPage(0);
+      if (!preservePage) setPage(0);
       return values;
     } catch (reason) {
       if (!isCurrent(controller)) return;
@@ -453,8 +564,10 @@ export function CalculatedMembers({
     }
   }
 
-  async function readExact(next: Target) {
+  async function readDefinition(next: Target | string, returning = false) {
     if (!scope || !canRead) return;
+    const definitionId = typeof next === "string" ? next : next.definitionId;
+    returnToInventory.current = false;
     detailRequest.current?.abort();
     impactRequest.current?.abort();
     const controller = new AbortController();
@@ -464,24 +577,36 @@ export function CalculatedMembers({
     setImpactExplanation(null);
     setCreating(false);
     setDetailError("");
-    setReadingTarget(next);
+    setReadingTarget(definitionId);
+    detailOpeningFocus.current = document.activeElement;
     try {
       const value = await readProgram<unknown>(
         scope,
         "calculated.member.read",
-        { definitionId: next.definitionId },
+        { definitionId },
         controller.signal,
       );
-      const exact = exactCalculatedMemberDetail(value, next);
+      const exact = calculatedMemberDetail(value, next);
       if (isCurrent(controller)) {
+        if (!exact) {
+          setView((current) => ({ ...current, selectedId: "" }));
+          setDetailError(unavailableDefinition);
+          return { unavailable: true };
+        }
+        focusDetail.current = true;
+        setView((current) => ({
+          ...current,
+          selectedId: definitionId,
+          detailTab: returning ? current.detailTab : "definition",
+        }));
         setDetail(exact);
         if (catalog?.functions["calculation.status.read"]) {
           const status = await readProgram<CalculationStatus>(
             scope,
             "calculation.status.read",
             {
-              definitionId: next.definitionId,
-              definitionStateToken: next.stateToken,
+              definitionId,
+              definitionStateToken: exact.stateToken,
               limit: 500,
             },
             controller.signal,
@@ -490,32 +615,109 @@ export function CalculatedMembers({
         }
       }
     } catch (reason) {
-      if (isCurrent(controller))
+      if (isCurrent(controller)) {
+        if (
+          typeof next === "string" &&
+          reason instanceof ApiError &&
+          reason.code === "RULE_RUN_TARGET_UNAVAILABLE"
+        ) {
+          setView((current) => ({ ...current, selectedId: "" }));
+          setDetailError(unavailableDefinition);
+          return { unavailable: true };
+        }
         setDetailError(
           reason instanceof Error
             ? reason.message
             : "Unable to read calculated member.",
         );
+      }
     } finally {
       if (isCurrent(controller)) setReadingTarget(null);
     }
   }
 
-  function closeDetail(restoreFocus = false) {
+  function openDependency(definitionId: string) {
+    if (!detail || readingTarget) return;
+    const origin = { definitionId: detail.definitionId, tab: detailTab };
+    onRequestTransition(() => {
+      const earlier = dependencyTrail.findIndex(
+        (item) => item.definitionId === definitionId,
+      );
+      setView((current) => ({
+        ...current,
+        dependencyTrail: JSON.stringify(
+          earlier >= 0
+            ? dependencyTrail.slice(0, earlier)
+            : [...dependencyTrail, origin],
+        ),
+      }));
+      void readDefinition(definitionId);
+    });
+  }
+
+  function returnToCalculation() {
+    if (!inspectionParent) return;
+    onRequestTransition(() => {
+      setView((current) => ({
+        ...current,
+        dependencyTrail: JSON.stringify(dependencyTrail.slice(0, -1)),
+        detailTab: inspectionParent.tab,
+      }));
+      void readDefinition(inspectionParent.definitionId, true);
+    });
+  }
+
+  function clearDetailResult() {
     detailRequest.current?.abort();
     impactRequest.current?.abort();
     setDetail(null);
     setCalculationStatus(null);
     setImpactExplanation(null);
-    setCreating(false);
     setReadingTarget(null);
     setDetailError("");
-    if (restoreFocus) {
-      const trigger = detailTrigger.current;
-      if (trigger?.isConnected) trigger.focus();
-      else inventoryHeading.current?.focus();
-    }
   }
+
+  function closeDetail(restoreFocus = false, forgetSelection = true) {
+    focusDetail.current = false;
+    returnToInventory.current = restoreFocus;
+    inventoryReturnControl.current = document.activeElement;
+    if (forgetSelection)
+      setView((current) => ({
+        ...current,
+        selectedId: "",
+        dependencyTrail: "",
+      }));
+    clearDetailResult();
+    setCreating(false);
+    if (restoreFocus && (listState === "unread" || listState === "error"))
+      void readList(true);
+  }
+
+  useLayoutEffect(() => {
+    if (!detail && !creating && returnToInventory.current) {
+      const trigger = detailTrigger.current;
+      if (
+        document.activeElement !== document.body &&
+        document.activeElement !== inventoryReturnControl.current
+      ) {
+        returnToInventory.current = false;
+      } else if (trigger?.isConnected && !trigger.closest("[hidden]")) {
+        returnToInventory.current = false;
+        trigger.focus();
+      } else if (listState !== "loading") {
+        returnToInventory.current = false;
+        (librarySearch.current || inventoryHeading.current)?.focus();
+      }
+    }
+    if ((detail || creating) && focusDetail.current) {
+      focusDetail.current = false;
+      if (
+        document.activeElement === detailOpeningFocus.current ||
+        document.activeElement === document.body
+      )
+        detailHeading.current?.focus();
+    }
+  }, [detail, creating, listState]);
 
   async function explainImpact(bindingDigest: string) {
     if (!scope || !catalog?.functions["calculation.impact.explain"]) return;
@@ -542,18 +744,25 @@ export function CalculatedMembers({
   }
 
   useEffect(() => {
-    if (detail) detailHeading.current?.focus();
-  }, [detail]);
-
-  useEffect(() => {
     setStateContext(contextKey);
     setRows([]);
     setListState("unread");
     setListError("");
-    setQuery("");
-    setPage(0);
-    closeDetail();
-    if (canList) void readList();
+    focusDetail.current = false;
+    returnToInventory.current = false;
+    clearDetailResult();
+    if (previousOwner.current !== ownerKey || !canCreate) setCreating(false);
+    previousOwner.current = ownerKey;
+    if (!target && view.selectedId && canRead) {
+      void readDefinition(view.selectedId, true).then((result) => {
+        if (
+          result?.unavailable &&
+          !detailRequest.current?.signal.aborted &&
+          activeContext.current === contextKey
+        )
+          void readList(true);
+      });
+    } else if (canList) void readList(true);
     return () => {
       listRequest.current?.abort();
       detailRequest.current?.abort();
@@ -562,7 +771,10 @@ export function CalculatedMembers({
   }, [contextKey, canRead, canList]);
 
   useEffect(() => {
-    if (target) void readExact(target);
+    if (target) {
+      setView((current) => ({ ...current, dependencyTrail: "" }));
+      void readDefinition(target);
+    }
   }, [
     contextKey,
     target?.definitionId,
@@ -571,7 +783,7 @@ export function CalculatedMembers({
     canRead,
   ]);
 
-  const filtered = rows.filter((row) =>
+  const filtered = (currentState ? rows : []).filter((row) =>
     `${row.definitionId} ${row.evaluation ?? ""} ${row.target?.dimensionId ?? ""} ${row.target?.memberId ?? ""}`
       .toLocaleLowerCase()
       .includes(query.trim().toLocaleLowerCase()),
@@ -595,201 +807,260 @@ export function CalculatedMembers({
         context.
       </p>
     );
-  if (stateContext !== contextKey)
-    return <p role="status">Loading current calculated members…</p>;
+  if (!currentState && !newMemberVisible)
+    return (
+      <section className="panel calculated-members">
+        {headingActions && (
+          <div className="section-heading-row">
+            <Heading>Calculated members</Heading>
+            {headingActions}
+          </div>
+        )}
+        <p role="status">Loading current calculated members…</p>
+      </section>
+    );
   return (
     <section
-      className="panel capability-activity calculated-members"
-      aria-labelledby="calculated-member-heading"
+      className={`panel capability-activity calculated-members${detail || creating ? " has-calculation-detail" : ""}`}
+      aria-label="Calculated members"
     >
-      <div className="section-heading-row">
-        <div>
-          <small>CURRENT CALCULATION DEFINITIONS</small>
-          <h2
-            id="calculated-member-heading"
-            ref={inventoryHeading}
-            tabIndex={-1}
-          >
-            Calculated members
-          </h2>
-        </div>
-        <button
-          disabled={!canList || listState === "loading"}
-          onClick={() => onRequestTransition(() => void readList())}
+      {(inspectionParent || readingTarget) && (
+        <nav
+          className="calculation-inspection-return"
+          aria-label="Calculation inspection return"
         >
-          {listState === "loading"
-            ? "Refreshing…"
-            : "Refresh calculated members"}
-        </button>
-        {Boolean(
-          catalog?.functions["python.program.save"] &&
-            catalog.functions["python.environment.list"],
-        ) && (
-          <button
-            onClick={() =>
-              onRequestTransition(() => {
-                closeDetail();
-                setCreating(true);
-              })
-            }
-          >
-            New calculated member
-          </button>
-        )}
-      </div>
-      <p className="muted-copy">
-        Author a calculated member in Python and inspect its exact target and
-        dependencies.
-      </p>
-      {listError && (
-        <p className="inline-error" role="alert">
-          {listError}
-        </p>
-      )}
-      {listState === "loading" && (
-        <p role="status">Loading current calculated members…</p>
-      )}
-      {listState === "loaded" && !rows.length && (
-        <div className="workspace-empty">
-          <h3>No calculated members</h3>
-          <p>Current definitions will appear here for inspection.</p>
-        </div>
-      )}
-      {!canList && (
-        <p className="muted-copy">
-          The calculated-member inventory is not available in the current
-          application context.
-        </p>
-      )}
-      {listState === "loaded" && rows.length > 0 && (
-        <>
-          <div className="workspace-list-toolbar">
-            <label>
-              Find a calculated member
-              <input
-                aria-label="Find a calculated member"
-                value={query}
-                placeholder="Definition, target or evaluation"
-                onChange={(event) => {
-                  setQuery(event.target.value);
-                  setPage(0);
-                }}
-              />
-            </label>
-            <span>
-              {filtered.length} of {rows.length} definitions
-            </span>
-          </div>
-          <div
-            className="react-grid-scroll"
-            role="region"
-            aria-label="Calculated-member inventory"
-            tabIndex={0}
-          >
-            <table
-              className="react-cube-grid"
-              aria-label="Current calculated members"
+          {inspectionParent && (
+            <button type="button" onClick={returnToCalculation}>
+              Back to {inspectionParent.definitionId}
+            </button>
+          )}
+          {!detail && (
+            <button
+              type="button"
+              onClick={() => onRequestTransition(() => closeDetail(true))}
             >
-              <thead>
-                <tr>
-                  <th>Definition</th>
-                  <th>State</th>
-                  <th>Execution validity</th>
-                  <th>Evaluation</th>
-                  <th>Target</th>
-                  <th>Metadata</th>
-                </tr>
-              </thead>
-              <tbody>
-                {visible.map((row) => (
-                  <tr key={row.definitionId}>
-                    <th>
-                      <button
-                        aria-label={`Open current ${row.definitionId}`}
-                        aria-controls="calculated-member-inspector"
-                        aria-expanded={
-                          detail?.definitionId === row.definitionId &&
-                          detail.stateToken === row.stateToken
-                        }
-                        onClick={(event) => {
-                          detailTrigger.current = event.currentTarget;
-                          onRequestTransition(
-                            () =>
-                              void readExact({
+              All calculated members
+            </button>
+          )}
+        </nav>
+      )}
+      <div
+        className="calculated-member-library"
+        hidden={Boolean(
+          detail || creating || readingTarget || inspectionParent,
+        )}
+      >
+        <div className="section-heading-row">
+          <div>
+            <Heading
+              id="calculated-member-heading"
+              ref={inventoryHeading}
+              tabIndex={-1}
+            >
+              Calculated members
+            </Heading>
+          </div>
+          <button
+            disabled={!canList || listState === "loading"}
+            onClick={() => onRequestTransition(() => void readList())}
+          >
+            {listState === "loading"
+              ? "Refreshing…"
+              : "Refresh calculated members"}
+          </button>
+          {canCreate && (
+            <button
+              onClick={() =>
+                onRequestTransition(() => {
+                  closeDetail();
+                  detailOpeningFocus.current = document.activeElement;
+                  focusDetail.current = true;
+                  setCreating(true);
+                })
+              }
+            >
+              New calculated member
+            </button>
+          )}
+          {headingActions}
+        </div>
+        {listError && (
+          <p className="inline-error" role="alert">
+            {listError}
+          </p>
+        )}
+        {listState === "loading" && (
+          <p role="status">Loading current calculated members…</p>
+        )}
+        {listState === "loaded" && !rows.length && (
+          <div className="workspace-empty">
+            <h3>No calculated members</h3>
+            <p>Current definitions will appear here for inspection.</p>
+          </div>
+        )}
+        {!canList && (
+          <p className="muted-copy">
+            The calculated-member inventory is not available in the current
+            application context.
+          </p>
+        )}
+        {listState === "loaded" && rows.length > 0 && (
+          <>
+            <div className="workspace-list-toolbar">
+              <label>
+                Find a calculated member
+                <input
+                  ref={librarySearch}
+                  aria-label="Find a calculated member"
+                  value={query}
+                  placeholder="Definition, target or evaluation"
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setPage(0);
+                  }}
+                />
+              </label>
+              <span>
+                {filtered.length} of {rows.length} definitions
+              </span>
+            </div>
+            <div
+              className="react-grid-scroll"
+              role="region"
+              aria-label="Calculated-member inventory"
+              tabIndex={0}
+            >
+              <table
+                className="react-cube-grid"
+                aria-label="Current calculated members"
+              >
+                <thead>
+                  <tr>
+                    <th>Definition</th>
+                    <th>State</th>
+                    <th>Execution validity</th>
+                    <th>Evaluation</th>
+                    <th>Target</th>
+                    <th>Metadata</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visible.map((row) => (
+                    <tr key={row.definitionId}>
+                      <th>
+                        <button
+                          aria-label={`Open current ${row.definitionId}`}
+                          aria-controls="calculated-member-inspector"
+                          aria-expanded={
+                            detail?.definitionId === row.definitionId &&
+                            detail.stateToken === row.stateToken
+                          }
+                          onClick={(event) => {
+                            detailTrigger.current = event.currentTarget;
+                            onRequestTransition(() => {
+                              setView((current) => ({
+                                ...current,
+                                dependencyTrail: "",
+                              }));
+                              void readDefinition({
                                 definitionId: row.definitionId,
                                 stateToken: row.stateToken,
                                 digest: row.programDigest,
-                              }),
-                          );
-                        }}
-                      >
-                        {row.definitionId}
-                      </button>
-                    </th>
-                    <td>{row.status}</td>
-                    <td>{definitionAvailabilityLabel(row)}</td>
-                    <td>{row.evaluation ?? "Compiled details unavailable"}</td>
-                    <td>
-                      {row.target
-                        ? `${row.target.dimensionId} / ${row.target.memberId}`
-                        : "Compiled details unavailable"}
-                    </td>
-                    <td>{row.metadataCurrent ? "Current" : "Stale"}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          {!visible.length && (
-            <p className="muted-copy">No definitions match your search.</p>
-          )}
-          <div className="workspace-window-controls">
-            <span>
-              {filtered.length
-                ? `${start + 1}–${start + visible.length} of ${filtered.length}`
-                : "0 definitions"}
-            </span>
-            <button
-              disabled={start === 0}
-              onClick={() => setPage(start / 50 - 1)}
-            >
-              Previous definitions
-            </button>
-            <button
-              disabled={start + 50 >= filtered.length}
-              onClick={() => setPage(start / 50 + 1)}
-            >
-              Next definitions
-            </button>
-          </div>
-        </>
-      )}
-      {readingTarget && (
-        <p role="status">Loading current {readingTarget.definitionId}…</p>
-      )}
+                              });
+                            });
+                          }}
+                        >
+                          {row.definitionId}
+                        </button>
+                      </th>
+                      <td>{row.status}</td>
+                      <td>{definitionAvailabilityLabel(row)}</td>
+                      <td>
+                        {row.evaluation ?? "Compiled details unavailable"}
+                      </td>
+                      <td>
+                        {row.target
+                          ? `${row.target.dimensionId} / ${row.target.memberId}`
+                          : "Compiled details unavailable"}
+                      </td>
+                      <td>{row.metadataCurrent ? "Current" : "Stale"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            {!visible.length && (
+              <p className="muted-copy">No definitions match your search.</p>
+            )}
+            <div className="workspace-window-controls">
+              <span>
+                {filtered.length
+                  ? `${start + 1}–${start + visible.length} of ${filtered.length}`
+                  : "0 definitions"}
+              </span>
+              <button
+                disabled={start === 0}
+                onClick={() => setPage(start / 50 - 1)}
+              >
+                Previous definitions
+              </button>
+              <button
+                disabled={start + 50 >= filtered.length}
+                onClick={() => setPage(start / 50 + 1)}
+              >
+                Next definitions
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+      {readingTarget && <p role="status">Loading current {readingTarget}…</p>}
       {detailError && (
         <p className="inline-error" role="alert">
           {detailError}
         </p>
       )}
-      {creating && app && catalog && (
+      {newMemberVisible && app && catalog && (
         <article aria-label="New calculated member">
-          <button onClick={() => onRequestTransition(() => closeDetail())}>
-            Close definition
-          </button>
+          <div className="section-heading-row">
+            <Heading ref={detailHeading} tabIndex={-1}>
+              New calculated member
+            </Heading>
+            <button
+              onClick={() => onRequestTransition(() => closeDetail(true))}
+            >
+              All calculated members
+            </button>
+            {headingActions}
+          </div>
           <PythonDefinitionEditor
             app={app}
             catalog={catalog}
             kind="CalculatedMember"
+            sourceHeading="h3"
             template={pythonDefinitionTemplates.CalculatedMember}
             onRefreshCatalog={onRefreshCatalog}
             onChanged={async (definition) => {
+              if (
+                activeContext.current !== contextKey ||
+                !definition?.definitionId
+              )
+                return;
+              // The committed definition is the navigation destination. A
+              // catalogue refresh may cancel the reads below; its new context
+              // must still reopen this destination with current authority.
+              setView((current) => ({
+                ...current,
+                selectedId: definition.definitionId,
+                detailTab: "definition",
+                dependencyTrail: "",
+              }));
               const rows = await readList();
               const row = rows?.find(
                 (row) => row.definitionId === definition?.definitionId,
               );
               if (row)
-                await readExact({
+                await readDefinition({
                   definitionId: row.definitionId,
                   stateToken: row.stateToken,
                   digest: row.programDigest,
@@ -798,60 +1069,33 @@ export function CalculatedMembers({
           />
         </article>
       )}
-      {detail && (
+      {currentState && detail && (
         <article
           id="calculated-member-inspector"
           className="program-inspector calculated-member-inspector"
           aria-label="Calculated member detail"
         >
-          <p role="status">Calculated-member definition loaded.</p>
+          <p role="status" className="sr-only">
+            Calculated-member definition loaded.
+          </p>
           <div className="section-heading-row">
-            <h3 ref={detailHeading} tabIndex={-1}>
+            <Heading ref={detailHeading} tabIndex={-1}>
               {detail.definitionId}
-            </h3>
+            </Heading>
             <button
               onClick={() => onRequestTransition(() => closeDetail(true))}
             >
-              Close definition
+              All calculated members
             </button>
+            {headingActions}
           </div>
           <p>
-            {detail.status} · {definitionAvailabilityLabel(detail)}
-          </p>
-          <p>
+            {detail.status} · {definitionAvailabilityLabel(detail)} ·{" "}
             {detail.definitionMetadataRevision ===
             detail.currentMetadataRevision
               ? "Metadata current"
               : "Metadata changed"}
-            . Result freshness is inspected separately below.
           </p>
-          {detail.source && app && catalog ? (
-            <PythonDefinitionEditor
-              key={`${detail.definitionId}:${detail.stateToken}`}
-              app={app}
-              catalog={catalog}
-              kind="CalculatedMember"
-              binding={detail.source}
-              definitionId={detail.definitionId}
-              onRefreshCatalog={onRefreshCatalog}
-              onChanged={async (definition) => {
-                const rows = await readList();
-                const row = rows?.find(
-                  (row) =>
-                    row.definitionId ===
-                    (definition?.definitionId ?? detail.definitionId),
-                );
-                if (row)
-                  await readExact({
-                    definitionId: row.definitionId,
-                    stateToken: row.stateToken,
-                    digest: row.programDigest,
-                  });
-              }}
-            />
-          ) : (
-            <p>This calculation has no bound Python source.</p>
-          )}
           {detail.program ? (
             <>
               <dl className="calculated-member-facts">
@@ -877,18 +1121,31 @@ export function CalculatedMembers({
                   </dd>
                 </div>
               </dl>
-              <h4>Dependencies</h4>
-              {detail.program.arguments.dependencies.length ? (
-                <ul>
-                  {detail.program.arguments.dependencies.map((dependency) => (
-                    <li key={dependency.definitionId}>
-                      {dependency.definitionId}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <p>No calculated-member dependencies.</p>
-              )}
+              <details className="calculation-dependencies">
+                <summary>
+                  Dependencies · {detail.program.arguments.dependencies.length}
+                </summary>
+                {detail.program.arguments.dependencies.length ? (
+                  <ul>
+                    {detail.program.arguments.dependencies.map((dependency) => (
+                      <li key={dependency.definitionId}>
+                        <button
+                          type="button"
+                          disabled={Boolean(readingTarget)}
+                          aria-label={`Open current dependency ${dependency.definitionId}`}
+                          onClick={() =>
+                            openDependency(dependency.definitionId)
+                          }
+                        >
+                          {dependency.definitionId}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>No calculated-member dependencies.</p>
+                )}
+              </details>
             </>
           ) : (
             <p>
@@ -897,93 +1154,171 @@ export function CalculatedMembers({
               payload.
             </p>
           )}
-          <h4>Calculation status</h4>
-          {!catalog?.functions["calculation.status.read"] ? (
-            <p>Status inspection is not available to your current client.</p>
-          ) : calculationStatus === null ? (
-            <p role="status">
-              {readingTarget
-                ? "Loading calculation status…"
-                : "Calculation status has not been read successfully."}
-            </p>
-          ) : calculationStatus?.rows.length ? (
-            <div className="react-grid-scroll">
-              <table
-                className="react-cube-grid"
-                aria-label="Calculation status"
+          <div
+            className="calculation-detail-tabs"
+            role="tablist"
+            aria-label="Calculated member views"
+          >
+            {(["definition", "status"] as const).map((tab, index) => (
+              <button
+                key={tab}
+                type="button"
+                role="tab"
+                id={`${detailTabsId}-${tab}-tab`}
+                aria-controls={`${detailTabsId}-${tab}`}
+                aria-selected={detailTab === tab}
+                tabIndex={detailTab === tab ? 0 : -1}
+                onClick={() => setDetailTab(tab)}
+                onKeyDown={(event) => {
+                  const next =
+                    event.key === "ArrowRight" || event.key === "ArrowLeft"
+                      ? 1 - index
+                      : event.key === "Home"
+                        ? 0
+                        : event.key === "End"
+                          ? 1
+                          : null;
+                  if (next === null) return;
+                  event.preventDefault();
+                  setDetailTab(next === 0 ? "definition" : "status");
+                  event.currentTarget.parentElement
+                    ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                    [next]?.focus();
+                }}
               >
-                <thead>
-                  <tr>
-                    <th>Scope</th>
-                    <th>Freshness</th>
-                    <th>Reason</th>
-                    <th>Presence</th>
-                    <th>Impact</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {calculationStatus.rows.map((row) => (
-                    <tr
-                      key={`${row.bindingDigest}:${row.stage}:${row.partitionKey}`}
-                    >
-                      <th>{readableCalculationLabel(row.partitionKey)}</th>
-                      <td>
-                        {readableCalculationLabel(row.freshness)} ·{" "}
-                        {readableCalculationLabel(row.coverage)}
-                      </td>
-                      <td>
-                        {row.reasons.length
-                          ? row.reasons.map(readableCalculationLabel).join(", ")
-                          : "None"}
-                      </td>
-                      <td>{readableCalculationLabel(row.presence)}</td>
-                      <td>
-                        <button
-                          type="button"
-                          onClick={() => void explainImpact(row.bindingDigest)}
-                        >
-                          Explain affected work
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p>No materialized calculation scope exists for this definition.</p>
-          )}
-          {calculationStatus?.impactBarrier.pending && (
-            <p role="status">
-              Impact processing is pending; currentness is conservative.
-            </p>
-          )}
-          {impactExplanation && (
-            <section
-              className="calculation-impact-summary"
-              aria-label="Affected-work explanation"
-            >
-              <h4>Affected-work explanation</h4>
-              <p>
-                {impactCount(impactExplanation, "affectedUnitCount") === 0
-                  ? "No calculation work is currently affected."
-                  : `${impactCount(impactExplanation, "affectedUnitCount") ?? "Some"} calculation ${impactCount(impactExplanation, "affectedUnitCount") === 1 ? "scope is" : "scopes are"} affected.`}
+                {tab === "definition" ? "Definition" : "Calculation status"}
+              </button>
+            ))}
+          </div>
+          <section
+            role="tabpanel"
+            id={`${detailTabsId}-definition`}
+            aria-labelledby={`${detailTabsId}-definition-tab`}
+            hidden={detailTab !== "definition"}
+          >
+            {detail.source && app && catalog ? (
+              <PythonDefinitionEditor
+                key={`${detail.definitionId}:${detail.stateToken}`}
+                app={app}
+                catalog={catalog}
+                kind="CalculatedMember"
+                sourceHeading="h3"
+                binding={detail.source}
+                definitionId={detail.definitionId}
+                onRefreshCatalog={onRefreshCatalog}
+                onChanged={async (definition) => {
+                  const rows = await readList();
+                  const row = rows?.find(
+                    (row) =>
+                      row.definitionId ===
+                      (definition?.definitionId ?? detail.definitionId),
+                  );
+                  if (row)
+                    await readDefinition({
+                      definitionId: row.definitionId,
+                      stateToken: row.stateToken,
+                      digest: row.programDigest,
+                    });
+                }}
+              />
+            ) : (
+              <p>This calculation has no bound Python source.</p>
+            )}
+          </section>
+          <section
+            role="tabpanel"
+            id={`${detailTabsId}-status`}
+            aria-labelledby={`${detailTabsId}-status-tab`}
+            hidden={detailTab !== "status"}
+          >
+            <h3>Calculation status</h3>
+            {!catalog?.functions["calculation.status.read"] ? (
+              <p>Status inspection is not available to your current client.</p>
+            ) : calculationStatus === null ? (
+              <p role="status">
+                {readingTarget
+                  ? "Loading calculation status…"
+                  : "Calculation status has not been read successfully."}
               </p>
-              {impactWarnings(impactExplanation).length > 0 && (
-                <ul>
-                  {impactWarnings(impactExplanation).map((warning) => (
-                    <li key={warning}>{warning}</li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          )}
-          <p className="authority-note">
-            This view shows the definition, current calculation scope and a
-            bounded server explanation. Test and Run remain separate actions.
-            Execution also requires current actor authority, environment,
-            dependency and execution checks.
-          </p>
+            ) : calculationStatus?.rows.length ? (
+              <div className="react-grid-scroll">
+                <table
+                  className="react-cube-grid"
+                  aria-label="Calculation status"
+                >
+                  <thead>
+                    <tr>
+                      <th>Scope</th>
+                      <th>Freshness</th>
+                      <th>Reason</th>
+                      <th>Presence</th>
+                      <th>Impact</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {calculationStatus.rows.map((row) => (
+                      <tr
+                        key={`${row.bindingDigest}:${row.stage}:${row.partitionKey}`}
+                      >
+                        <th>{readableCalculationLabel(row.partitionKey)}</th>
+                        <td>
+                          {readableCalculationLabel(row.freshness)} ·{" "}
+                          {readableCalculationLabel(row.coverage)}
+                        </td>
+                        <td>
+                          {row.reasons.length
+                            ? row.reasons
+                                .map(readableCalculationLabel)
+                                .join(", ")
+                            : "None"}
+                        </td>
+                        <td>{readableCalculationLabel(row.presence)}</td>
+                        <td>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void explainImpact(row.bindingDigest)
+                            }
+                          >
+                            Explain affected work
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p>
+                No materialized calculation scope exists for this definition.
+              </p>
+            )}
+            {calculationStatus?.impactBarrier.pending && (
+              <p role="status">
+                Impact processing is pending; currentness is conservative.
+              </p>
+            )}
+            {impactExplanation && (
+              <section
+                className="calculation-impact-summary"
+                aria-label="Affected-work explanation"
+              >
+                <h4>Affected-work explanation</h4>
+                <p>
+                  {impactCount(impactExplanation, "affectedUnitCount") === 0
+                    ? "No calculation work is currently affected."
+                    : `${impactCount(impactExplanation, "affectedUnitCount") ?? "Some"} calculation ${impactCount(impactExplanation, "affectedUnitCount") === 1 ? "scope is" : "scopes are"} affected.`}
+                </p>
+                {impactWarnings(impactExplanation).length > 0 && (
+                  <ul>
+                    {impactWarnings(impactExplanation).map((warning) => (
+                      <li key={warning}>{warning}</li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+          </section>
         </article>
       )}
     </section>

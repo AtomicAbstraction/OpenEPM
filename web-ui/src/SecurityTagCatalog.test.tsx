@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -44,6 +45,62 @@ const catalog = {
   },
   revisions: { metadata: 6, data: 1, policy: 1, security: 1, commit: 6 },
 };
+
+it("returns to the catalogue while its original row is disabled by a refresh", async () => {
+  const result = {
+    rows: [
+      {
+        dimension_id: "Entity",
+        tag_id: "NorthRead",
+        display_name: "North read",
+        short_description: "",
+        semantic_description: "",
+        status: "Active",
+      },
+    ],
+    nextAfterTagId: null,
+    metadataRevision: 6,
+  };
+  let reads = 0;
+  let finishRead!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      ++reads === 1
+        ? Promise.resolve(Response.json({ result }))
+        : new Promise<Response>((resolve) => {
+            finishRead = resolve;
+          }),
+    ),
+  );
+  render(
+    <SecurityTagCatalog
+      app={app}
+      catalog={catalog}
+      dimensionId="Entity"
+      metadataRevision={6}
+      onChanged={async () => undefined}
+    />,
+  );
+  const row = await screen.findByRole("button", {
+    name: "North read (NorthRead)",
+  });
+  fireEvent.click(row);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh tags" }));
+  expect(row).toBeDisabled();
+  const catalogue = screen.getByRole("region", {
+    name: "Security tag catalogue",
+  });
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "All security tags" }));
+    expect(catalogue).toHaveFocus();
+  } finally {
+    await act(async () => {
+      finishRead(Response.json({ result }));
+    });
+  }
+  expect(catalogue).toHaveFocus();
+});
 
 it("preserves revision-pinned catalogue paging and governed mutation envelopes", () => {
   expect(securityTagListArguments("Entity")).toEqual({
@@ -185,7 +242,9 @@ it("renders the authoritative catalogue as an editable grid", async () => {
     />,
   );
   await waitFor(() =>
-    expect(screen.getByText("NorthRead")).toBeInTheDocument(),
+    expect(
+      screen.getByRole("article", { name: "Security tag NorthRead" }),
+    ).toBeInTheDocument(),
   );
   expect(screen.getByLabelText("NorthRead display name")).toHaveValue(
     "North read",
@@ -202,7 +261,7 @@ it("renders the authoritative catalogue as an editable grid", async () => {
   ]);
 });
 
-it("invalidates create review whenever the exact row changes", async () => {
+it("allows a valid tag directly and blocks an empty display name", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(
@@ -236,14 +295,14 @@ it("invalidates create review whenever the exact row changes", async () => {
   fireEvent.change(screen.getByLabelText("New Security Tag display name"), {
     target: { value: "North read" },
   });
-  const review = screen.getByLabelText("Review");
-  fireEvent.click(review);
-  expect(review).toBeChecked();
   expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
   fireEvent.change(screen.getByLabelText("New Security Tag display name"), {
     target: { value: "Northern read" },
   });
-  expect(review).not.toBeChecked();
+  expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("New Security Tag display name"), {
+    target: { value: "" },
+  });
   expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
 });
 
@@ -252,7 +311,7 @@ it("keeps a tag active and explains a definite dependency refusal", async () => 
   const paths: string[] = [];
   vi.stubGlobal(
     "confirm",
-    vi.fn(() => true),
+    vi.fn(() => false),
   );
   vi.stubGlobal(
     "fetch",
@@ -299,16 +358,16 @@ it("keeps a tag active and explains a definite dependency refusal", async () => 
     />,
   );
   fireEvent.click(await screen.findByRole("button", { name: "Inactivate" }));
-  fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "This tag is still assigned to a dimension, member, relationship, or access grant.",
   );
   expect(
-    screen.getByText("Active", { exact: true, selector: ".status-chip" }),
+    within(
+      screen.getByRole("article", { name: "Security tag NorthRead" }),
+    ).getByText("Active", { exact: true, selector: ".status-chip" }),
   ).toBeVisible();
-  expect(
-    screen.queryByText("The reviewed security-tag change was applied."),
-  ).toBeNull();
+  expect(screen.queryByText("The security-tag change was applied.")).toBeNull();
+  expect(window.confirm).not.toHaveBeenCalled();
   expect(onChanged).not.toHaveBeenCalled();
   expect(paths).toEqual([
     "/api/read",
@@ -394,13 +453,18 @@ it("checks a lost acknowledgement in its original dimension and preserves anothe
   const { rerender } = render(
     <SecurityTagCatalog {...props} dimensionId="Entity" />,
   );
-  const north = await screen.findByLabelText("North display name");
+  await screen.findByLabelText("North display name");
+  fireEvent.click(screen.getByRole("button", { name: "South" }));
   fireEvent.change(screen.getByLabelText("South short description"), {
     target: { value: "Unsaved southern scope" },
   });
+  fireEvent.click(screen.getByRole("button", { name: "North" }));
+  const north = screen.getByLabelText("North display name");
   fireEvent.change(north, { target: { value: "Northern entities" } });
-  const row = within(north.closest("tr")!);
-  fireEvent.click(row.getByLabelText("Review edit"));
+  const row = within(
+    screen.getByRole("article", { name: "Security tag North" }),
+  );
+
   fireEvent.click(row.getByRole("button", { name: "Save" }));
   const pending = await screen.findByRole("region", {
     name: "Security tag change status",
@@ -446,9 +510,8 @@ it("checks a lost acknowledgement in its original dimension and preserves anothe
   rerender(
     <SecurityTagCatalog {...props} catalog={otherActor} dimensionId="Entity" />,
   );
-  expect(await screen.findByLabelText("South short description")).toHaveValue(
-    "",
-  );
+  fireEvent.click(await screen.findByRole("button", { name: "South" }));
+  expect(screen.getByLabelText("South short description")).toHaveValue("");
   expect(
     screen.queryByRole("region", { name: "Security tag change status" }),
   ).toBeNull();
@@ -488,19 +551,23 @@ it("checks a lost acknowledgement in its original dimension and preserves anothe
       .every((button) => (button as HTMLButtonElement).disabled),
   ).toBe(true);
   withholdCurrentCatalogue = false;
-  fireEvent.click(
-    screen.getByRole("button", { name: "Read current Security Tags" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Refresh tags" }));
   await waitFor(() =>
-    expect(screen.getByLabelText("South short description")).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "South" })).toBeEnabled(),
   );
+  fireEvent.click(screen.getByRole("button", { name: "South" }));
+  expect(screen.getByLabelText("South short description")).toBeEnabled();
   expect(screen.getByLabelText("South short description")).toHaveValue(
     "Unsaved southern scope",
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Northern entities (North)" }),
   );
   expect(screen.getByLabelText("North display name")).toHaveValue(
     "Northern entities",
   );
-  expect(screen.getAllByLabelText("Review edit")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "South" }));
+  expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(1);
   expect(reads).toEqual([
     { workspaceId: "ws", applicationId: "app", program: receiptProgram },
   ]);
@@ -572,7 +639,6 @@ it("retries only the admitted Security Tag packet after an exact missing receipt
   fireEvent.change(screen.getByLabelText("New Security Tag display name"), {
     target: { value: "North" },
   });
-  fireEvent.click(screen.getByLabelText("Review"));
   fireEvent.click(screen.getByRole("button", { name: "Create" }));
   const check = await screen.findByRole("button", {
     name: "Check original security tag receipt",
@@ -597,7 +663,7 @@ it("retries only the admitted Security Tag packet after an exact missing receipt
   await waitFor(() => expect(retry).toBeEnabled());
   fireEvent.click(retry);
   expect(
-    await screen.findByText("The reviewed security-tag change was applied."),
+    await screen.findByText("The security-tag change was applied."),
   ).toBeVisible();
   await waitFor(() => expect(id).toBeEnabled());
   expect(id).toHaveValue("");

@@ -1,3 +1,4 @@
+import type { PythonBuildStatus } from "./python-authoring";
 import type { ApplicationSummary, ApplicationCatalog } from "./types";
 import type { AdmittedEffectPacket } from "./api";
 
@@ -66,4 +67,41 @@ export function pythonRunRequestBody(
       arguments: { buildId },
     },
   };
+}
+
+export type PythonPlanBuild = PythonBuildStatus & { planDigest?: string };
+export const planBuildStopped = (value: PythonPlanBuild) =>
+  ["expired", "failed", "cancelled"].includes(value.status);
+
+/** One Plan identity/status validator for execution and historical inspection. */
+export function exactPlanBuild(
+  value: PythonPlanBuild,
+  prior?: PythonPlanBuild,
+): PythonPlanBuild {
+  if (!value || value.purpose !== "Plan")
+    throw new Error("Run requires a Plan build.");
+  if (
+    typeof value.buildId !== "string" ||
+    !/^[a-f0-9]{32}$/.test(value.buildId) ||
+    ![
+      "accepted",
+      "ready",
+      "running",
+      "cancel_requested",
+      "sealed",
+      "expired",
+      "failed",
+      "cancelled",
+    ].includes(value.status) ||
+    (value.status === "sealed" &&
+      !/^[a-f0-9]{64}$/.test(value.planDigest || "")) ||
+    (prior &&
+      (value.buildId !== prior.buildId ||
+        (prior.planDigest && value.planDigest !== prior.planDigest) ||
+        (planBuildStopped(prior) && value.status !== prior.status)))
+  )
+    throw new Error(
+      "The worker returned an invalid or different build identity or purpose.",
+    );
+  return value;
 }

@@ -1,10 +1,20 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ApiError, readProgram, requestAdmittedEffect } from "./api";
+import { ApiError, readProgram } from "./api";
+import {
+  AttributeSaveRecovery,
+  useAttributeRecovery,
+  type AttributeAttempt,
+} from "./attribute-recovery";
 import { AttributeValueEditor } from "./AttributeValueEditor";
+import { AttributeConstraintsEditor } from "./AttributeConstraintsEditor";
+import { EditorActions, revealEditorFocus } from "./EditorActions";
+import { editTextareaText, textareaText } from "./metadata-text";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
-import { useUnsavedWork } from "./unsaved-work";
-import { useStableMutationIntentKey } from "./mutation-intent";
+import { usePreservedDraft } from "./unsaved-work";
 import { collectCapabilityAttributeDefinitions } from "./metadata-data";
+import { metadataViewOwner } from "./metadata-view-memory";
+import { useViewMemory } from "./view-memory";
+import "./metadata-catalogues.css";
 
 type AttributeScope = "Dimension" | "Member" | "Relationship";
 type AttributeStatus = "Active" | "Inactive";
@@ -37,11 +47,50 @@ type Usage = {
   sampleTruncated: boolean;
 };
 
-type ReviewedAction =
+type AttributeAction =
   | { kind: "create" }
   | { kind: "update"; attributeId: string }
-  | { kind: "status"; attributeId: string; status: AttributeStatus }
-  | null;
+  | { kind: "status"; attributeId: string; status: AttributeStatus };
+
+type AttributeEdit = {
+  baseline: AttributeDefinition;
+  metadataRevision: number;
+  changes: Partial<AttributeDraft>;
+};
+type DefinitionProposal = {
+  attributeId: string;
+  defaultName: string;
+  createDraft: AttributeDraft;
+  createRevision: number | null;
+  drafts: Record<string, AttributeEdit>;
+  selectedAttributeId: string;
+};
+type DefinitionAttempt = AttributeAttempt & {
+  action: AttributeAction;
+  proposal: DefinitionProposal;
+};
+const draftFields = [
+  "displayName",
+  "shortDescription",
+  "semanticDescription",
+  "valueType",
+  "constraintsText",
+] as const;
+const fieldLabels: Record<keyof AttributeDraft, string> = {
+  displayName: "Display name",
+  shortDescription: "Short description",
+  semanticDescription: "Semantic description",
+  valueType: "Type",
+  constraintsText: "Constraints",
+};
+function changedFields(draft: AttributeDraft, baseline: AttributeDefinition) {
+  const before = draftFrom(baseline);
+  return Object.fromEntries(
+    draftFields
+      .filter((field) => draft[field] !== before[field])
+      .map((field) => [field, draft[field]]),
+  ) as Partial<AttributeDraft>;
+}
 
 const VALUE_TYPES: AttributeValueType[] = [
   "Text",
@@ -49,6 +98,13 @@ const VALUE_TYPES: AttributeValueType[] = [
   "Boolean",
   "MemberReference",
 ];
+
+const valueTypeLabels: Record<AttributeValueType, string> = {
+  Text: "Text",
+  Decimal: "Decimal",
+  Boolean: "Boolean",
+  MemberReference: "Member reference",
+};
 
 const emptyDraft = (): AttributeDraft => ({
   displayName: "",
@@ -124,6 +180,79 @@ function validDraft(draft: AttributeDraft) {
   );
 }
 
+function AttributeDefinitionComparison({
+  row,
+  draft,
+  edit,
+  stale,
+}: {
+  row: AttributeDefinition;
+  draft: AttributeDraft;
+  edit: AttributeEdit;
+  stale: boolean;
+}) {
+  const [open, setOpen] = useState(stale);
+  useEffect(() => {
+    if (stale) setOpen(true);
+  }, [stale]);
+  const count = Object.keys(edit.changes).length;
+  return (
+    <section
+      className="attribute-definition-review"
+      aria-label={`Proposed changes to ${row.attribute_id}`}
+    >
+      <details
+        open={open}
+        onToggle={(event) => setOpen(event.currentTarget.open)}
+      >
+        <summary>
+          Compare {count} changed field{count === 1 ? "" : "s"}
+        </summary>
+        <div className="react-grid-scroll">
+          <table className="react-cube-grid attribute-definition-comparison">
+            <thead>
+              <tr>
+                <th>Field</th>
+                <th>Current</th>
+                <th>Proposed</th>
+              </tr>
+            </thead>
+            <tbody>
+              {draftFields
+                .filter((field) => field in edit.changes)
+                .map((field) => (
+                  <tr key={field}>
+                    <th scope="row">{fieldLabels[field]}</th>
+                    <td>
+                      <div
+                        className="attribute-definition-value"
+                        aria-label={`Current ${fieldLabels[field]}`}
+                        tabIndex={
+                          draftFrom(row)[field].length > 160 ? 0 : undefined
+                        }
+                      >
+                        {draftFrom(row)[field] || "Empty text"}
+                      </div>
+                    </td>
+                    <td>
+                      <div
+                        className="attribute-definition-value"
+                        aria-label={`Proposed ${fieldLabels[field]}`}
+                        tabIndex={draft[field].length > 160 ? 0 : undefined}
+                      >
+                        {draft[field] || "Empty text"}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+  );
+}
+
 type AttributeCatalogProps = {
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
@@ -133,7 +262,7 @@ type AttributeCatalogProps = {
   onChanged: () => Promise<void>;
   contextLocked?: boolean;
   initialScope?: AttributeScope;
-  onRequestTransition?: (action: () => void) => void;
+  onRequestTransition?: (action: () => void, preserveDrafts?: boolean) => void;
 };
 
 export function AttributeCatalog(props: AttributeCatalogProps) {
@@ -186,23 +315,99 @@ function AttributeCatalogWorkspace({
   initialScope = "Dimension",
   onRequestTransition = (action) => action(),
 }: AttributeCatalogProps) {
-  const mutationIntentKey = useStableMutationIntentKey("attribute-ui");
   const [scope, setScope] = useState<AttributeScope>(initialScope);
   const [contextDimension, setContextDimension] = useState(dimensionId);
-  const [queryDraft, setQueryDraft] = useState("");
-  const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<"All" | AttributeStatus>("All");
+  const effectiveDimension =
+    scope === "Dimension" ? "" : contextLocked ? dimensionId : contextDimension;
+  const [view, setView] = useViewMemory<{
+    queryDraft: string;
+    query: string;
+    status: "All" | AttributeStatus;
+    selectedAttributeId: string;
+    detailOpen: boolean;
+    createOpen: boolean;
+  }>(
+    metadataViewOwner(app, catalog, effectiveDimension),
+    `attribute-catalogue:${scope}`,
+    {
+      queryDraft: "",
+      query: "",
+      status: "All",
+      selectedAttributeId: "",
+      detailOpen: false,
+      createOpen: false,
+    },
+  );
+  const {
+    queryDraft,
+    query,
+    status,
+    selectedAttributeId,
+    detailOpen,
+    createOpen = false,
+  } = view;
+  const setQueryDraft = (queryDraft: string) =>
+    setView((current) => ({ ...current, queryDraft }));
+  const setQuery = (query: string) =>
+    setView((current) => ({ ...current, query }));
+  const setStatus = (status: "All" | AttributeStatus) =>
+    setView((current) => ({ ...current, status }));
+  const setSelectedAttributeId = (selectedAttributeId: string) =>
+    setView((current) => ({ ...current, selectedAttributeId }));
+  const setDetailOpen = (detailOpen: boolean) =>
+    setView((current) => ({ ...current, detailOpen }));
+  const setCreateOpen = (createOpen: boolean) =>
+    setView((current) => ({ ...current, createOpen }));
+  const [workView, setWorkView] = useState<"definitions" | "values">(
+    "definitions",
+  );
+  const showValues = scope === "Dimension" && workView === "values";
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const createHeading = useRef<HTMLHeadingElement>(null);
+  const createTrigger = useRef<HTMLButtonElement>(null);
+  const catalogueRegion = useRef<HTMLDivElement>(null);
+  const catalogueOrigin = useRef<HTMLButtonElement | null>(null);
+  const focusDestination = useRef<
+    "detail" | "list" | "create" | "create-trigger" | null
+  >(null);
+  useLayoutEffect(() => {
+    const destination = focusDestination.current;
+    focusDestination.current = null;
+    if (destination === "create") {
+      createHeading.current?.focus({ preventScroll: true });
+      createHeading.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (destination === "create-trigger") {
+      createTrigger.current?.focus({ preventScroll: true });
+      createTrigger.current?.scrollIntoView?.({ block: "nearest" });
+    } else if (destination === "detail") {
+      detailHeading.current?.focus({ preventScroll: true });
+      detailHeading.current?.scrollIntoView?.({ block: "start" });
+    } else if (destination === "list") {
+      const target =
+        catalogueOrigin.current?.isConnected &&
+        !catalogueOrigin.current.disabled
+          ? catalogueOrigin.current
+          : catalogueRegion.current;
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [selectedAttributeId, detailOpen, createOpen]);
   const [rows, setRows] = useState<AttributeDefinition[]>([]);
-  const [drafts, setDrafts] = useState<Record<string, AttributeDraft>>({});
+  const [drafts, setDrafts] = useState<Record<string, AttributeEdit>>({});
+  // Keep the confirmed input visible during the current-state read. This is
+  // presentation only: it neither replaces catalogue rows nor remains dirty.
+  const [confirmedEdit, setConfirmedEdit] = useState<{
+    attributeId: string;
+    draft: AttributeDraft;
+    metadataRevision: number;
+  } | null>(null);
   const [readRevision, setReadRevision] = useState<number | null>(null);
   const [attributeId, setAttributeId] = useState("");
   const [defaultName, setDefaultName] = useState("");
   const [createDraft, setCreateDraft] = useState(emptyDraft);
-  const [reviewedAction, setReviewedAction] = useState<ReviewedAction>(null);
+  const [createRevision, setCreateRevision] = useState<number | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
   const [reading, setReading] = useState(false);
-  const [mutating, setMutating] = useState(false);
-  const busy = reading || mutating;
   const [recheckRequired, setRecheckRequired] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
@@ -223,11 +428,18 @@ function AttributeCatalogWorkspace({
   const canReadUsage = Boolean(
     catalog?.functions["metadata.attribute-definition.usage.read"],
   );
-  const effectiveDimension =
-    scope === "Dimension" ? "" : contextLocked ? dimensionId : contextDimension;
   const visit = useMemo(
     () => ({ active: false }),
     [scope, effectiveDimension, query, status, canRead],
+  );
+  const definitionReadOwner = useMemo(
+    () => ({ visit, metadataRevision }),
+    [visit, metadataRevision],
+  );
+  const currentDefinitionReadOwner = useRef(definitionReadOwner);
+  currentDefinitionReadOwner.current = definitionReadOwner;
+  const startedDefinitionReadOwner = useRef<typeof definitionReadOwner | null>(
+    null,
   );
   const rowById = useMemo(
     () => new Map(rows.map((row) => [row.attribute_id, row])),
@@ -236,16 +448,129 @@ function AttributeCatalogWorkspace({
   const createChanged =
     Boolean(attributeId || defaultName) ||
     JSON.stringify(createDraft) !== JSON.stringify(emptyDraft());
-  const existingChanged = rows.some(
-    (row) =>
-      JSON.stringify(drafts[row.attribute_id] || draftFrom(row)) !==
-      JSON.stringify(draftFrom(row)),
+  const session = useMemo(
+    () => ({ active: false }),
+    [scope, effectiveDimension],
   );
-  useUnsavedWork(
-    `attribute-catalog:${app?.workspaceId || "none"}:${app?.applicationId || "none"}:${scope}:${effectiveDimension || "all"}`,
-    "Unsaved Attribute Catalog changes",
+  const [refreshAfterCommit, setRefreshAfterCommit] = useState<{
+    session: typeof session;
+    minimumRevision: number;
+  } | null>(null);
+  const refreshCurrent = useRef(readDefinitions);
+  refreshCurrent.current = readDefinitions;
+  const proposal: DefinitionProposal = {
+    attributeId,
+    defaultName,
+    createDraft,
+    createRevision,
+    drafts,
+    selectedAttributeId,
+  };
+  function restoreProposal(saved: DefinitionProposal) {
+    setAttributeId(saved.attributeId);
+    setDefaultName(saved.defaultName);
+    setCreateDraft(saved.createDraft);
+    setCreateRevision(saved.createRevision);
+    setDrafts(saved.drafts);
+    setSelectedAttributeId(saved.selectedAttributeId);
+  }
+  const recovery = useAttributeRecovery<DefinitionAttempt>(
+    app,
+    catalog,
+    JSON.stringify([scope, effectiveDimension]),
+    `attribute-definition-save:${scope}:${effectiveDimension}`,
+    ({ action, proposal, metadataRevision }) => {
+      if (!session.active) return;
+      currentRead.current?.abort();
+      if (action.kind === "create") {
+        setAttributeId("");
+        setDefaultName("");
+        setCreateDraft(emptyDraft());
+        setCreateRevision(null);
+      } else if (action.kind === "update") {
+        const edit = proposal.drafts[action.attributeId];
+        setConfirmedEdit({
+          attributeId: action.attributeId,
+          draft: { ...draftFrom(edit.baseline), ...edit.changes },
+          metadataRevision: metadataRevision + 1,
+        });
+        setDrafts((current) => {
+          const next = { ...current };
+          delete next[action.attributeId];
+          return next;
+        });
+      }
+      setResult("The attribute change was applied.");
+      setRefreshAfterCommit({ session, minimumRevision: metadataRevision + 1 });
+    },
+  );
+  const mutating = recovery.busy || recovery.pending;
+  const busy =
+    reading ||
+    mutating ||
+    confirmedEdit !== null ||
+    refreshAfterCommit?.session === session;
+  const existingChanged = Object.keys(drafts).length > 0;
+  const draftMemory = usePreservedDraft(
+    app?.workspaceId || "",
+    app?.applicationId || "",
+    `attribute-definition-drafts:${scope}:${effectiveDimension}`,
+    "Unsaved attribute definitions",
     createChanged || existingChanged,
+    proposal,
+    restoreProposal,
   );
+  useEffect(() => {
+    if (recovery.review) restoreProposal(recovery.review.proposal);
+  }, [recovery.review]);
+
+  // The draft owner publishes cleared/remaining proposals in its layout
+  // effect. Start parent publication only after that committed editor state.
+  useEffect(() => {
+    const pending = refreshAfterCommit;
+    if (!pending) return;
+    if (pending.session !== session || !session.active) {
+      setRefreshAfterCommit((current) =>
+        current === pending ? null : current,
+      );
+      return;
+    }
+    void (async () => {
+      try {
+        await onChanged();
+      } catch {
+        if (session.active)
+          setError(
+            "The save was confirmed. Read current definitions to refresh the catalogue.",
+          );
+      }
+      if (session.active)
+        await refreshCurrent.current(undefined, pending.minimumRevision);
+      if (session.active)
+        setRefreshAfterCommit((current) =>
+          current === pending ? null : current,
+        );
+    })();
+  }, [refreshAfterCommit, session]);
+
+  function updateDraft(row: AttributeDefinition, next: AttributeDraft) {
+    if (mutating || readRevision === null) return;
+    setDrafts((current) => {
+      const edit = current[row.attribute_id];
+      const baseline = edit?.baseline || row;
+      const changes = changedFields(next, baseline);
+      const result = { ...current };
+      if (Object.keys(changes).length)
+        result[row.attribute_id] = {
+          baseline,
+          metadataRevision: edit?.metadataRevision ?? readRevision,
+          changes,
+        };
+      else delete result[row.attribute_id];
+      return result;
+    });
+    invalidate();
+  }
 
   useEffect(() => {
     setContextDimension((current) =>
@@ -272,22 +597,27 @@ function AttributeCatalogWorkspace({
   }
 
   function clearDefinitionProjection() {
+    focusDestination.current = null;
+    catalogueOrigin.current = null;
     setRows([]);
-    setDrafts({});
     setReadRevision(null);
-    setReviewedAction(null);
     setUsage(null);
   }
 
-  async function readDefinitions() {
+  async function readDefinitions(
+    review?: string | true,
+    minimumRevision = confirmedEdit?.metadataRevision ?? 0,
+  ) {
     if (
       !visit.active ||
+      currentDefinitionReadOwner.current !== definitionReadOwner ||
       !app ||
       !canRead ||
       (scope !== "Dimension" && !effectiveDimension)
     )
       return;
     const read = beginRead();
+    startedDefinitionReadOwner.current = definitionReadOwner;
     try {
       const collected =
         await collectCapabilityAttributeDefinitions<AttributeDefinition>(
@@ -310,20 +640,68 @@ function AttributeCatalogWorkspace({
               read.signal,
             ),
         );
-      if (read.signal.aborted) return;
+      if (
+        read.signal.aborted ||
+        currentDefinitionReadOwner.current !== definitionReadOwner
+      )
+        return;
       const found = collected.rows;
       const revision = collected.finalPage.metadataRevision;
+      if (revision < Math.max(minimumRevision, metadataRevision ?? 0))
+        throw new Error(
+          "The definitions are behind the current model. Read definitions again.",
+        );
       setRows(found);
-      setDrafts(
-        Object.fromEntries(
-          found.map((row) => [row.attribute_id, draftFrom(row)]),
-        ),
+      setConfirmedEdit((current) =>
+        current && revision < current.metadataRevision ? current : null,
       );
+      // Keep navigation through a post-save remount, but render definitions
+      // only from this verified read. A vanished/filtered selection returns
+      // to the list; view memory never carries records or unsaved values.
+      setView((current) =>
+        current.selectedAttributeId &&
+        !found.some((row) => row.attribute_id === current.selectedAttributeId)
+          ? { ...current, selectedAttributeId: "", detailOpen: false }
+          : current,
+      );
+      if (review === true) setCreateRevision(revision);
+      else if (typeof review === "string") {
+        const current = found.find((row) => row.attribute_id === review);
+        if (!current)
+          setError(
+            "This definition is not in the current results. Your proposed changes are retained.",
+          );
+        else
+          setDrafts((previous) => {
+            const edit = previous[review];
+            if (!edit) return previous;
+            const changes = changedFields(
+              { ...draftFrom(current), ...edit.changes },
+              current,
+            );
+            const next = { ...previous };
+            if (Object.keys(changes).length)
+              next[review] = {
+                baseline: current,
+                metadataRevision: revision,
+                changes,
+              };
+            else delete next[review];
+            return next;
+          });
+      }
+      if (review)
+        setResult(
+          "Current definitions are loaded. Review your proposed fields before saving.",
+        );
       setReadRevision(revision);
-      setReviewedAction(null);
       setRecheckRequired(false);
     } catch (reason) {
-      if (read.signal.aborted) return;
+      if (
+        read.signal.aborted ||
+        currentDefinitionReadOwner.current !== definitionReadOwner
+      )
+        return;
       clearDefinitionProjection();
       setRecheckRequired(true);
       setError(
@@ -335,16 +713,26 @@ function AttributeCatalogWorkspace({
   }
 
   useLayoutEffect(() => {
-    visit.active = true;
-    clearDefinitionProjection();
+    session.active = true;
+    setDrafts({});
+    setConfirmedEdit(null);
     setAttributeId("");
     setDefaultName("");
     setCreateDraft(emptyDraft());
-    setReading(false);
-    setMutating(false);
-    setRecheckRequired(false);
+    setCreateRevision(null);
     setError("");
     setResult("");
+    return () => {
+      session.active = false;
+    };
+  }, [session]);
+
+  useLayoutEffect(() => {
+    visit.active = true;
+    clearDefinitionProjection();
+    setReading(false);
+    setRecheckRequired(false);
+    setError("");
     void readDefinitions();
     return () => {
       visit.active = false;
@@ -353,18 +741,21 @@ function AttributeCatalogWorkspace({
     };
   }, [visit]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (
-      metadataRevision !== null &&
-      readRevision !== null &&
-      metadataRevision !== readRevision
+      visit.active &&
+      startedDefinitionReadOwner.current !== definitionReadOwner
     )
       void readDefinitions();
-  }, [metadataRevision]);
+  }, [definitionReadOwner]);
 
   function invalidate() {
-    setReviewedAction(null);
     setResult("");
+    setError("");
+  }
+  function invalidateCreate() {
+    setCreateRevision((current) => current ?? readRevision);
+    invalidate();
   }
 
   function contextArguments() {
@@ -374,59 +765,49 @@ function AttributeCatalogWorkspace({
   }
 
   async function mutate(
-    action: Exclude<ReviewedAction, null>,
+    action: AttributeAction,
     functionName: string,
     args: Record<string, unknown>,
-    confirmation: string,
   ) {
     if (
       !visit.active ||
       !app ||
       readRevision === null ||
       busy ||
-      JSON.stringify(action) !== JSON.stringify(reviewedAction) ||
-      !window.confirm(confirmation)
+      (action.kind === "create" && !canCreate) ||
+      (action.kind === "update" && !canUpdate) ||
+      (action.kind === "status" && !canSetStatus)
     )
       return;
-    setMutating(true);
+    if (!draftMemory.ready || recovery.pending) return;
+    const edit = action.kind === "update" ? drafts[action.attributeId] : null;
+    const current =
+      action.kind !== "create" ? rowById.get(action.attributeId) : null;
+    if (
+      action.kind === "update" &&
+      (!edit ||
+        !current ||
+        edit.metadataRevision !== readRevision ||
+        edit.baseline.state_token !== current.state_token)
+    )
+      return;
+    if (action.kind === "create" && createRevision !== readRevision) return;
     setError("");
     setResult("");
-    try {
-      await requestAdmittedEffect<{
-        result?: { operationId?: string; receiptId?: string };
-        receiptId?: string;
-      }>(
-        "/api/metadata-action",
-        attributeMutationBody(
-          app,
-          functionName,
-          args,
-          mutationIntentKey({
-            workspaceId: app.workspaceId,
-            applicationId: app.applicationId,
-            functionName,
-            args,
-          }),
-        ),
-      );
-      if (!visit.active) return;
-      setResult("The reviewed attribute change was applied.");
-      setReviewedAction(null);
-      setAttributeId("");
-      setDefaultName("");
-      setCreateDraft(emptyDraft());
-      await onChanged();
-      await readDefinitions();
-    } catch (reason) {
-      if (!visit.active) return;
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to apply the Attribute Catalog change",
-      );
-    } finally {
-      if (visit.active) setMutating(false);
-    }
+    await recovery.submit(
+      attributeMutationBody(
+        app,
+        functionName,
+        args,
+        `attribute-definition-${crypto.randomUUID()}`,
+      ),
+      {
+        action,
+        proposal,
+        metadataRevision: readRevision,
+        commitRevision: catalog?.revisions.commit ?? readRevision,
+      },
+    );
   }
 
   async function readUsage(row: AttributeDefinition) {
@@ -443,10 +824,18 @@ function AttributeCatalogWorkspace({
         { ...contextArguments(), attributeId: row.attribute_id },
         read.signal,
       );
-      if (read.signal.aborted) return;
+      if (
+        read.signal.aborted ||
+        currentDefinitionReadOwner.current !== definitionReadOwner
+      )
+        return;
       setUsage({ attributeId: row.attribute_id, ...value });
     } catch (reason) {
-      if (read.signal.aborted) return;
+      if (
+        read.signal.aborted ||
+        currentDefinitionReadOwner.current !== definitionReadOwner
+      )
+        return;
       if (invalidatesAttributeDefinitionRead(reason)) {
         clearDefinitionProjection();
         setRecheckRequired(true);
@@ -469,23 +858,33 @@ function AttributeCatalogWorkspace({
     defaultName.length > 0 &&
     defaultName.length <= 200 &&
     defaultName === defaultName.trim() &&
-    validDraft(createDraft);
+    validDraft(createDraft) &&
+    createRevision === readRevision;
 
   return (
     <section
-      className="metadata-subsection"
+      className="metadata-subsection metadata-catalogue attribute-catalogue"
       aria-labelledby="attribute-catalog-heading"
+      data-create-open={createOpen}
     >
       <div className="metadata-sheet-heading">
         <div>
-          <small>APPLICATION ATTRIBUTE CATALOG</small>
-          <h2 id="attribute-catalog-heading">Attribute definitions</h2>
-          <p>
-            Search and govern stable attributes. Default names and IDs are
-            immutable; display labels and semantic guidance can evolve.
-          </p>
+          <h2 id="attribute-catalog-heading">
+            {showValues ? "Attribute values" : "Attribute definitions"}
+          </h2>
         </div>
-        {readRevision !== null && <span>{rows.length} current rows</span>}
+        <span className="attribute-catalogue-count">
+          {readRevision !== null && (
+            <span className="attribute-result-count">
+              {rows.length} {rows.length === 1 ? "attribute" : "attributes"}
+            </span>
+          )}
+          {existingChanged && (
+            <span role="status" aria-label="Attribute draft status">
+              {Object.keys(drafts).length} unsaved
+            </span>
+          )}
+        </span>
       </div>
       <div className="metadata-workbook-toolbar attribute-catalog-toolbar">
         <label>
@@ -495,7 +894,7 @@ function AttributeCatalogWorkspace({
             value={scope}
             onChange={(event) => {
               const value = event.target.value as AttributeScope;
-              onRequestTransition(() => setScope(value));
+              onRequestTransition(() => setScope(value), true);
             }}
           >
             <option>Dimension</option>
@@ -511,7 +910,7 @@ function AttributeCatalogWorkspace({
               value={contextDimension}
               onChange={(event) => {
                 const value = event.target.value;
-                onRequestTransition(() => setContextDimension(value));
+                onRequestTransition(() => setContextDimension(value), true);
               }}
             >
               {dimensions.map((item) => (
@@ -522,14 +921,14 @@ function AttributeCatalogWorkspace({
             </select>
           </label>
         )}
-        <label>
+        <label className="attribute-catalog-filter">
           Status
           <select
             aria-label="Attribute status filter"
             value={status}
             onChange={(event) => {
               const value = event.target.value as typeof status;
-              onRequestTransition(() => setStatus(value));
+              onRequestTransition(() => setStatus(value), true);
             }}
           >
             <option>All</option>
@@ -538,11 +937,11 @@ function AttributeCatalogWorkspace({
           </select>
         </label>
         <form
-          className="attribute-search"
+          className="attribute-search attribute-catalog-filter"
           onSubmit={(event) => {
             event.preventDefault();
             const value = queryDraft.trim();
-            onRequestTransition(() => setQuery(value));
+            onRequestTransition(() => setQuery(value), true);
           }}
         >
           <label>
@@ -558,22 +957,78 @@ function AttributeCatalogWorkspace({
             Search
           </button>
         </form>
+        {canCreate && !showValues && (
+          <button
+            ref={createTrigger}
+            type="button"
+            className={
+              createOpen
+                ? "attribute-create-action"
+                : "primary attribute-create-action"
+            }
+            aria-expanded={createOpen}
+            aria-controls="new-attribute-pane"
+            disabled={!draftMemory.ready}
+            onClick={() => {
+              focusDestination.current = createOpen
+                ? "create-trigger"
+                : "create";
+              setCreateOpen(!createOpen);
+            }}
+          >
+            New attribute
+          </button>
+        )}
       </div>
+      {scope === "Dimension" && (
+        <div
+          className="attribute-work-views"
+          role="group"
+          aria-label="Attribute work"
+        >
+          <button
+            type="button"
+            aria-pressed={!showValues}
+            onClick={() => setWorkView("definitions")}
+          >
+            Definitions
+          </button>
+          <button
+            type="button"
+            aria-pressed={showValues}
+            onClick={() => setWorkView("values")}
+          >
+            Dimension values
+          </button>
+        </div>
+      )}
       {error && (
         <div className="inline-error" role="alert">
           {error}
           {recheckRequired && (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => onRequestTransition(() => void readDefinitions())}
+              disabled={reading || mutating}
+              onClick={() => void readDefinitions()}
             >
               Recheck attribute definitions
             </button>
           )}
         </div>
       )}
-      {result && <p role="status">{result}</p>}
+      <AttributeSaveRecovery
+        recovery={recovery}
+        onClose={() => {
+          if (recovery.closeRecovery()) void readDefinitions();
+        }}
+      />
+      {result && (
+        <p role="status">
+          {confirmedEdit && !recheckRequired
+            ? "Saved. Loading the current definition…"
+            : result}
+        </p>
+      )}
       {usage && (
         <aside className="attribute-usage" aria-label="Attribute usage">
           <strong>{usage.attributeId}</strong> is populated on{" "}
@@ -589,318 +1044,505 @@ function AttributeCatalogWorkspace({
           <button onClick={() => setUsage(null)}>Close</button>
         </aside>
       )}
+
       <div
-        className="react-grid-scroll metadata-sheet"
-        tabIndex={0}
-        aria-label="Scrollable Attribute Catalog"
+        className="catalog-list-detail"
+        data-detail-open={detailOpen || createOpen}
+        hidden={showValues}
       >
-        <table className="react-cube-grid attribute-catalog-grid">
-          <thead>
-            <tr>
-              <th>Stable ID</th>
-              <th>Default name</th>
-              <th>Display name</th>
-              <th>Short description</th>
-              <th>Semantic description</th>
-              <th>Type</th>
-              <th>Constraints</th>
-              <th>Status / usage</th>
-              <th>Reviewed action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {canCreate && (
-              <tr className="creation-row">
-                <th>
-                  <input
-                    aria-label="New Attribute stable ID"
-                    value={attributeId}
-                    maxLength={200}
-                    onChange={(event) => {
-                      setAttributeId(event.target.value);
-                      invalidate();
-                    }}
-                  />
-                </th>
-                <td>
-                  <input
-                    aria-label="New Attribute default name"
-                    value={defaultName}
-                    maxLength={200}
-                    onChange={(event) => {
-                      setDefaultName(event.target.value);
-                      invalidate();
-                    }}
-                  />
-                </td>
-                <td>
-                  <input
-                    aria-label="New Attribute display name"
-                    value={createDraft.displayName}
-                    maxLength={200}
-                    onChange={(event) => {
-                      setCreateDraft((current) => ({
-                        ...current,
-                        displayName: event.target.value,
-                      }));
-                      invalidate();
-                    }}
-                  />
-                </td>
-                <td>
-                  <input
-                    aria-label="New Attribute short description"
-                    value={createDraft.shortDescription}
-                    maxLength={500}
-                    onChange={(event) => {
-                      setCreateDraft((current) => ({
-                        ...current,
-                        shortDescription: event.target.value,
-                      }));
-                      invalidate();
-                    }}
-                  />
-                </td>
-                <td>
-                  <input
-                    aria-label="New Attribute semantic description"
-                    value={createDraft.semanticDescription}
-                    maxLength={10000}
-                    onChange={(event) => {
-                      setCreateDraft((current) => ({
-                        ...current,
-                        semanticDescription: event.target.value,
-                      }));
-                      invalidate();
-                    }}
-                  />
-                </td>
-                <td>
-                  <select
-                    aria-label="New Attribute value type"
-                    value={createDraft.valueType}
-                    onChange={(event) => {
-                      setCreateDraft((current) => ({
-                        ...current,
-                        valueType: event.target.value as AttributeValueType,
-                      }));
-                      invalidate();
-                    }}
-                  >
-                    {VALUE_TYPES.map((value) => (
-                      <option key={value}>{value}</option>
-                    ))}
-                  </select>
-                </td>
-                <td>
-                  <input
-                    aria-label="New Attribute constraints"
-                    value={createDraft.constraintsText}
-                    onChange={(event) => {
-                      setCreateDraft((current) => ({
-                        ...current,
-                        constraintsText: event.target.value,
-                      }));
-                      invalidate();
-                    }}
-                  />
-                </td>
-                <td>Active</td>
-                <td>
-                  <label className="review-check compact-review">
-                    <input
-                      type="checkbox"
-                      checked={reviewedAction?.kind === "create"}
-                      disabled={!createValid}
-                      onChange={(event) =>
-                        setReviewedAction(
-                          event.target.checked ? { kind: "create" } : null,
-                        )
-                      }
-                    />
-                    Review
-                  </label>
-                  <button
-                    disabled={busy || reviewedAction?.kind !== "create"}
-                    onClick={() =>
-                      void mutate(
-                        { kind: "create" },
-                        "metadata.attribute-definition.create",
-                        {
-                          ...contextArguments(),
-                          attributeId,
-                          defaultName,
-                          displayName: createDraft.displayName,
-                          shortDescription: createDraft.shortDescription,
-                          semanticDescription: createDraft.semanticDescription,
-                          valueType: createDraft.valueType,
-                          validationConstraints: parseAttributeConstraints(
-                            createDraft.constraintsText,
-                          ),
-                          expectedMetadataRevision: readRevision,
-                        },
-                        `Create Attribute ${attributeId}?`,
-                      )
-                    }
-                  >
-                    Create
-                  </button>
-                </td>
+        <div
+          ref={catalogueRegion}
+          className="react-grid-scroll metadata-sheet"
+          role="region"
+          tabIndex={0}
+          aria-label="Attribute catalogue"
+        >
+          <table className="react-cube-grid">
+            <thead>
+              <tr>
+                <th>Attribute</th>
+                <th>Type</th>
+                <th>Status</th>
               </tr>
-            )}
-            {rows.map((row) => {
-              const draft = drafts[row.attribute_id] || draftFrom(row);
-              const changed =
-                JSON.stringify(draft) !== JSON.stringify(draftFrom(row));
-              const updateAction: Exclude<ReviewedAction, null> = {
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr
+                  key={row.attribute_id}
+                  className={
+                    !createOpen &&
+                    (selectedAttributeId || rows[0]?.attribute_id) ===
+                      row.attribute_id
+                      ? "selected-row"
+                      : undefined
+                  }
+                >
+                  <th scope="row">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-label={
+                        row.display_name === row.attribute_id
+                          ? row.display_name
+                          : `${row.display_name} (${row.attribute_id})`
+                      }
+                      aria-current={
+                        !createOpen &&
+                        (selectedAttributeId || rows[0]?.attribute_id) ===
+                          row.attribute_id
+                          ? "true"
+                          : undefined
+                      }
+                      onClick={(event) => {
+                        catalogueOrigin.current = event.currentTarget;
+                        setCreateOpen(false);
+                        if (
+                          detailOpen &&
+                          selectedAttributeId === row.attribute_id
+                        ) {
+                          detailHeading.current?.focus({ preventScroll: true });
+                          detailHeading.current?.scrollIntoView?.({
+                            block: "start",
+                          });
+                        } else {
+                          focusDestination.current = "detail";
+                        }
+                        setDetailOpen(true);
+                        setSelectedAttributeId(row.attribute_id);
+                      }}
+                    >
+                      <span>{row.display_name}</span>
+                      {row.display_name !== row.attribute_id && (
+                        <small> {row.attribute_id}</small>
+                      )}
+                    </button>
+                  </th>
+                  <td>{valueTypeLabels[row.value_type]}</td>
+                  <td>
+                    {row.status}
+                    {drafts[row.attribute_id] ? " · Unsaved" : ""}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {readRevision !== null && !rows.length && (
+            <p role="status">
+              No attribute definitions match the current scope and filters.
+            </p>
+          )}
+        </div>
+        {canCreate && createOpen && (
+          <article
+            id="new-attribute-pane"
+            className="catalog-record attribute-create-record"
+            aria-labelledby="new-attribute-heading"
+          >
+            <div className="catalog-record-heading">
+              <h3 id="new-attribute-heading" ref={createHeading} tabIndex={-1}>
+                New attribute
+              </h3>
+              <button
+                type="button"
+                aria-label="Close new attribute"
+                onClick={() => {
+                  focusDestination.current = "create-trigger";
+                  setCreateOpen(false);
+                }}
+              >
+                Close
+              </button>
+            </div>
+            {createChanged &&
+              createRevision !== readRevision &&
+              !recovery.pending && (
+                <p role="status">
+                  Definitions changed after this draft began. Your new
+                  definition is retained.
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void readDefinitions(true)}
+                  >
+                    Review current definitions
+                  </button>
+                </p>
+              )}
+            <div
+              className="attribute-definition-form editor-action-scope"
+              onFocusCapture={revealEditorFocus}
+            >
+              <dl className="catalog-fields attribute-definition-fields">
+                <div>
+                  <dt>Stable ID</dt>
+                  <dd>
+                    <input
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute stable ID"
+                      value={attributeId}
+                      maxLength={200}
+                      onChange={(event) => {
+                        setAttributeId(event.target.value);
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Default name</dt>
+                  <dd>
+                    <input
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute default name"
+                      value={defaultName}
+                      maxLength={200}
+                      onChange={(event) => {
+                        setDefaultName(event.target.value);
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Display name</dt>
+                  <dd>
+                    <input
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute display name"
+                      value={createDraft.displayName}
+                      maxLength={200}
+                      onChange={(event) => {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          displayName: event.target.value,
+                        }));
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Value type</dt>
+                  <dd>
+                    <select
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute value type"
+                      value={createDraft.valueType}
+                      onChange={(event) => {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          valueType: event.target.value as AttributeValueType,
+                        }));
+                        invalidateCreate();
+                      }}
+                    >
+                      {VALUE_TYPES.map((value) => (
+                        <option key={value} value={value}>
+                          {valueTypeLabels[value]}
+                        </option>
+                      ))}
+                    </select>
+                  </dd>
+                </div>
+                <div className="catalog-field-wide">
+                  <dt>Value constraints</dt>
+                  <dd>
+                    <AttributeConstraintsEditor
+                      label="New Attribute"
+                      viewOwner={JSON.stringify([
+                        metadataViewOwner(app, catalog, effectiveDimension),
+                        scope,
+                      ])}
+                      valueType={createDraft.valueType}
+                      dimensions={dimensions}
+                      disabled={busy || !draftMemory.ready}
+                      value={createDraft.constraintsText}
+                      onChange={(constraintsText) => {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          constraintsText,
+                        }));
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Short description</dt>
+                  <dd>
+                    <textarea
+                      rows={2}
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute short description"
+                      value={textareaText(createDraft.shortDescription)}
+                      maxLength={500}
+                      onChange={(event) => {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          shortDescription: editTextareaText(
+                            current.shortDescription,
+                            event.target.value,
+                          ),
+                        }));
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+                <div>
+                  <dt>Semantic description</dt>
+                  <dd>
+                    <textarea
+                      rows={2}
+                      disabled={busy || !draftMemory.ready}
+                      aria-label="New Attribute semantic description"
+                      value={textareaText(createDraft.semanticDescription)}
+                      maxLength={10000}
+                      onChange={(event) => {
+                        setCreateDraft((current) => ({
+                          ...current,
+                          semanticDescription: editTextareaText(
+                            current.semanticDescription,
+                            event.target.value,
+                          ),
+                        }));
+                        invalidateCreate();
+                      }}
+                    />
+                  </dd>
+                </div>
+              </dl>
+              <EditorActions>
+                <button
+                  disabled={busy || !createValid}
+                  onClick={() =>
+                    void mutate(
+                      { kind: "create" },
+                      "metadata.attribute-definition.create",
+                      {
+                        ...contextArguments(),
+                        attributeId,
+                        defaultName,
+                        displayName: createDraft.displayName,
+                        shortDescription: createDraft.shortDescription,
+                        semanticDescription: createDraft.semanticDescription,
+                        valueType: createDraft.valueType,
+                        validationConstraints: parseAttributeConstraints(
+                          createDraft.constraintsText,
+                        ),
+                        expectedMetadataRevision: readRevision,
+                      },
+                    )
+                  }
+                >
+                  Create
+                </button>
+                <span className="attribute-definition-status">
+                  Status <span className="status-chip active">Active</span>
+                </span>
+              </EditorActions>
+            </div>
+          </article>
+        )}
+        {!createOpen &&
+          rows
+            .filter(
+              (row) =>
+                row.attribute_id ===
+                (selectedAttributeId || rows[0]?.attribute_id),
+            )
+            .map((row) => {
+              const edit = drafts[row.attribute_id];
+              const draft =
+                confirmedEdit?.attributeId === row.attribute_id
+                  ? confirmedEdit.draft
+                  : {
+                      ...draftFrom(edit?.baseline || row),
+                      ...edit?.changes,
+                    };
+              const changed = Boolean(edit);
+              const stale = Boolean(
+                edit &&
+                  (edit.metadataRevision !== readRevision ||
+                    edit.baseline.state_token !== row.state_token),
+              );
+              const updateAction: AttributeAction = {
                 kind: "update",
                 attributeId: row.attribute_id,
               };
               const nextStatus: AttributeStatus =
                 row.status === "Active" ? "Inactive" : "Active";
-              const statusAction: Exclude<ReviewedAction, null> = {
+              const statusAction: AttributeAction = {
                 kind: "status",
                 attributeId: row.attribute_id,
                 status: nextStatus,
               };
               return (
-                <tr key={row.attribute_id}>
-                  <th>{row.attribute_id}</th>
-                  <td>{row.default_name}</td>
-                  <td>
-                    <input
-                      aria-label={`${row.attribute_id} display name`}
-                      value={draft.displayName}
-                      disabled={!canUpdate}
-                      onChange={(event) => {
-                        setDrafts((current) => ({
-                          ...current,
-                          [row.attribute_id]: {
-                            ...draft,
-                            displayName: event.target.value,
-                          },
-                        }));
-                        invalidate();
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`${row.attribute_id} short description`}
-                      value={draft.shortDescription}
-                      disabled={!canUpdate}
-                      onChange={(event) => {
-                        setDrafts((current) => ({
-                          ...current,
-                          [row.attribute_id]: {
-                            ...draft,
-                            shortDescription: event.target.value,
-                          },
-                        }));
-                        invalidate();
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`${row.attribute_id} semantic description`}
-                      value={draft.semanticDescription}
-                      disabled={!canUpdate}
-                      onChange={(event) => {
-                        setDrafts((current) => ({
-                          ...current,
-                          [row.attribute_id]: {
-                            ...draft,
-                            semanticDescription: event.target.value,
-                          },
-                        }));
-                        invalidate();
-                      }}
-                    />
-                  </td>
-                  <td>
-                    <select
-                      aria-label={`${row.attribute_id} value type`}
-                      value={draft.valueType}
-                      disabled={!canUpdate}
-                      onChange={(event) => {
-                        setDrafts((current) => ({
-                          ...current,
-                          [row.attribute_id]: {
-                            ...draft,
-                            valueType: event.target.value as AttributeValueType,
-                          },
-                        }));
-                        invalidate();
+                <article
+                  key={row.attribute_id}
+                  aria-label={`Attribute ${row.attribute_id}`}
+                  className="catalog-record attribute-definition-form editor-action-scope"
+                  onFocusCapture={revealEditorFocus}
+                >
+                  <div className="catalog-record-heading">
+                    <h3 ref={detailHeading} tabIndex={-1}>
+                      {row.display_name}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (detailOpen) {
+                          focusDestination.current = "list";
+                          setDetailOpen(false);
+                        } else {
+                          catalogueRegion.current?.focus();
+                        }
                       }}
                     >
-                      {VALUE_TYPES.map((value) => (
-                        <option key={value}>{value}</option>
-                      ))}
-                    </select>
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`${row.attribute_id} constraints`}
-                      value={draft.constraintsText}
-                      disabled={!canUpdate}
-                      onChange={(event) => {
-                        setDrafts((current) => ({
-                          ...current,
-                          [row.attribute_id]: {
-                            ...draft,
-                            constraintsText: event.target.value,
-                          },
-                        }));
-                        invalidate();
-                      }}
+                      All attributes
+                    </button>
+                  </div>
+                  {stale && !recovery.pending && (
+                    <div className="attribute-definition-stale" role="status">
+                      <p>
+                        Definitions changed after this edit began. Your proposed
+                        fields are retained.
+                      </p>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void readDefinitions(row.attribute_id)}
+                      >
+                        Review current definition
+                      </button>
+                    </div>
+                  )}
+                  <dl className="catalog-fields attribute-definition-fields">
+                    <div>
+                      <dt>Stable ID</dt>
+                      <dd>{row.attribute_id}</dd>
+                    </div>
+                    <div>
+                      <dt>Default name</dt>
+                      <dd>{row.default_name}</dd>
+                    </div>
+                    <div>
+                      <dt>Display name</dt>
+                      <dd>
+                        <input
+                          aria-label={`${row.attribute_id} display name`}
+                          value={draft.displayName}
+                          disabled={!canUpdate || busy || !draftMemory.ready}
+                          onChange={(event) => {
+                            updateDraft(row, {
+                              ...draft,
+                              displayName: event.target.value,
+                            });
+                          }}
+                        />
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Value type</dt>
+                      <dd>
+                        <select
+                          aria-label={`${row.attribute_id} value type`}
+                          value={draft.valueType}
+                          disabled={!canUpdate || busy || !draftMemory.ready}
+                          onChange={(event) => {
+                            updateDraft(row, {
+                              ...draft,
+                              valueType: event.target
+                                .value as AttributeValueType,
+                            });
+                          }}
+                        >
+                          {VALUE_TYPES.map((value) => (
+                            <option key={value} value={value}>
+                              {valueTypeLabels[value]}
+                            </option>
+                          ))}
+                        </select>
+                      </dd>
+                    </div>
+                    <div className="catalog-field-wide">
+                      <dt>Value constraints</dt>
+                      <dd>
+                        <AttributeConstraintsEditor
+                          key={row.attribute_id}
+                          label={row.attribute_id}
+                          viewOwner={JSON.stringify([
+                            metadataViewOwner(app, catalog, effectiveDimension),
+                            scope,
+                          ])}
+                          valueType={draft.valueType}
+                          dimensions={dimensions}
+                          value={draft.constraintsText}
+                          readOnly={!canUpdate}
+                          disabled={busy || !draftMemory.ready}
+                          onChange={(constraintsText) => {
+                            updateDraft(row, {
+                              ...draft,
+                              constraintsText,
+                            });
+                          }}
+                        />
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Short description</dt>
+                      <dd>
+                        <textarea
+                          rows={2}
+                          aria-label={`${row.attribute_id} short description`}
+                          value={textareaText(draft.shortDescription)}
+                          disabled={!canUpdate || busy || !draftMemory.ready}
+                          onChange={(event) => {
+                            updateDraft(row, {
+                              ...draft,
+                              shortDescription: editTextareaText(
+                                draft.shortDescription,
+                                event.target.value,
+                              ),
+                            });
+                          }}
+                        />
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>Semantic description</dt>
+                      <dd>
+                        <textarea
+                          rows={2}
+                          aria-label={`${row.attribute_id} semantic description`}
+                          value={textareaText(draft.semanticDescription)}
+                          disabled={!canUpdate || busy || !draftMemory.ready}
+                          onChange={(event) => {
+                            updateDraft(row, {
+                              ...draft,
+                              semanticDescription: editTextareaText(
+                                draft.semanticDescription,
+                                event.target.value,
+                              ),
+                            });
+                          }}
+                        />
+                      </dd>
+                    </div>
+                  </dl>
+                  {edit && (
+                    <AttributeDefinitionComparison
+                      row={row}
+                      draft={draft}
+                      edit={edit}
+                      stale={stale}
                     />
-                  </td>
-                  <td>
-                    <span className={`status-chip ${row.status.toLowerCase()}`}>
-                      {row.status}
-                    </span>
-                    {canReadUsage && (
-                      <button
-                        className="table-link"
-                        onClick={() => void readUsage(row)}
-                      >
-                        Usage
-                      </button>
-                    )}
-                    {canSetStatus && (
-                      <button
-                        className="table-link"
-                        onClick={() => setReviewedAction(statusAction)}
-                      >
-                        {nextStatus === "Active" ? "Reactivate" : "Inactivate"}
-                      </button>
-                    )}
-                  </td>
-                  <td>
+                  )}
+                  <EditorActions>
                     {canUpdate && changed && validDraft(draft) && (
                       <>
-                        <label className="review-check compact-review">
-                          <input
-                            type="checkbox"
-                            checked={
-                              reviewedAction?.kind === "update" &&
-                              reviewedAction.attributeId === row.attribute_id
-                            }
-                            onChange={(event) =>
-                              setReviewedAction(
-                                event.target.checked ? updateAction : null,
-                              )
-                            }
-                          />
-                          Review edit
-                        </label>
                         <button
-                          disabled={
-                            busy ||
-                            reviewedAction?.kind !== "update" ||
-                            reviewedAction.attributeId !== row.attribute_id
-                          }
+                          disabled={busy || stale || !draftMemory.ready}
                           onClick={() =>
                             void mutate(
                               updateAction,
@@ -919,7 +1561,6 @@ function AttributeCatalogWorkspace({
                                 expectedStateToken: row.state_token,
                                 expectedMetadataRevision: readRevision,
                               },
-                              `Save the reviewed definition for ${row.attribute_id}?`,
                             )
                           }
                         >
@@ -927,57 +1568,84 @@ function AttributeCatalogWorkspace({
                         </button>
                       </>
                     )}
-                    {reviewedAction?.kind === "status" &&
-                      reviewedAction.attributeId === row.attribute_id && (
-                        <div className="status-review-action">
-                          <span>Review {nextStatus}</span>
-                          <button
-                            disabled={busy}
-                            onClick={() =>
-                              void mutate(
-                                statusAction,
-                                "metadata.attribute-definition.status.set",
-                                {
-                                  ...contextArguments(),
-                                  attributeId: row.attribute_id,
-                                  status: nextStatus,
-                                  expectedStateToken: row.state_token,
-                                  expectedMetadataRevision: readRevision,
-                                },
-                                `${nextStatus} Attribute ${row.attribute_id}?`,
-                              )
-                            }
-                          >
-                            Confirm
-                          </button>
-                          <button onClick={() => setReviewedAction(null)}>
-                            Cancel
-                          </button>
-                        </div>
+                    {edit && (
+                      <button
+                        type="button"
+                        disabled={mutating}
+                        onClick={() =>
+                          setDrafts((current) => {
+                            const next = { ...current };
+                            delete next[row.attribute_id];
+                            return next;
+                          })
+                        }
+                      >
+                        Discard edit
+                      </button>
+                    )}
+                    <span className="attribute-definition-status">
+                      <span
+                        className={`status-chip ${row.status.toLowerCase()}`}
+                      >
+                        {row.status}
+                      </span>
+                      {canReadUsage && (
+                        <button
+                          className="table-link"
+                          disabled={busy}
+                          onClick={() => void readUsage(row)}
+                        >
+                          Usage
+                        </button>
                       )}
-                  </td>
-                </tr>
+                      {canSetStatus && (
+                        <button
+                          className="table-link"
+                          disabled={busy}
+                          onClick={() =>
+                            void mutate(
+                              statusAction,
+                              "metadata.attribute-definition.status.set",
+                              {
+                                ...contextArguments(),
+                                attributeId: row.attribute_id,
+                                status: nextStatus,
+                                expectedStateToken: row.state_token,
+                                expectedMetadataRevision: readRevision,
+                              },
+                            )
+                          }
+                        >
+                          {nextStatus === "Active"
+                            ? "Reactivate"
+                            : "Inactivate"}
+                        </button>
+                      )}
+                    </span>
+                  </EditorActions>
+                </article>
               );
             })}
-          </tbody>
-        </table>
       </div>
       {scope === "Dimension" ? (
         readRevision !== null && (
-          <AttributeValueEditor
-            app={app}
-            catalog={catalog}
-            scope={scope}
-            dimensionId={effectiveDimension}
-            definitions={rows}
-            dimensions={dimensions}
-            definitionRevision={readRevision}
-            onChanged={async () => {
-              if (!visit.active) return;
-              await onChanged();
-              await readDefinitions();
-            }}
-          />
+          <div hidden={!showValues}>
+            <AttributeValueEditor
+              showEditor={showValues}
+              app={app}
+              catalog={catalog}
+              scope={scope}
+              dimensionId={effectiveDimension}
+              definitions={rows}
+              dimensions={dimensions}
+              definitionRevision={readRevision}
+              onChanged={async () => {
+                if (!visit.active) return;
+                await onChanged();
+                await readDefinitions();
+              }}
+            />
+          </div>
         )
       ) : (
         <p className="authority-note" role="status">
@@ -986,10 +1654,6 @@ function AttributeCatalogWorkspace({
           remain visible.
         </p>
       )}
-      <p className="authority-note">
-        The browser stores no definition authority. Every accepted edit is
-        revalidated by the fixed core and recorded as a governed change.
-      </p>
     </section>
   );
 }

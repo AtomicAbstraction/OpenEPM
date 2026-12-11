@@ -590,7 +590,7 @@ class PythonBuildCoordinator:
                 and source_map.get('format') == SOURCE_MAP_FORMAT else None)
         validate_build_artifacts(plan, source_map=source_map, build_log=build_log)
         from .postgres_python_definitions import descriptor
-        descriptor(plan.canonical_plan)
+        definition = descriptor(plan.canonical_plan)
         artifacts = {'source_map': source_map, 'build_log': build_log}
         if current.purpose == 'ImpactTest':
             if self.impact_evaluator is None:
@@ -598,7 +598,23 @@ class PythonBuildCoordinator:
             if (type(source_map) is not dict
                     or source_map.get('format') != SOURCE_MAP_FORMAT):
                 raise ValueError('PYTHON_IMPACT_SOURCE_MAP_REQUIRED')
-            impact = self.impact_evaluator(current.scope, plan)
+            try:
+                impact = self.impact_evaluator(current.scope, plan)
+            except ValueError as error:
+                from .calculated_member_contract import calculated_member_publication_failure
+                failure = (calculated_member_publication_failure(error)
+                    if definition is not None and definition['kind'] == 'CalculatedMember'
+                    else None)
+                if failure is None:
+                    raise
+                code, message, hint = failure
+                path = '/units/0/operations/0'
+                span = next((entry['span'] for entry in source_map['entries']
+                             if entry['path'] == path), None)
+                raise SourceValidationError(diagnostic_payload(source_map['sourceDigest'],
+                    (Diagnostic(code, message, 'test',
+                        tuple(span[key] for key in ('startLine', 'startColumn', 'endLine', 'endColumn'))
+                        if span else None, path=path, hint=hint),))) from None
             impact = {**impact, 'sourceDigest': source_map['sourceDigest']}
             from .postgres_python_impact import validate_impact_size
             validate_impact_size(impact)

@@ -200,7 +200,23 @@ it.each(["definition", "program"] as const)(
       );
     } else {
       await waitFor(() =>
-        expect(contract().definitionContextKey).toBeUndefined(),
+        expect(
+          screen.queryByLabelText("Forwarded Test contract"),
+        ).not.toBeInTheDocument(),
+      );
+      // The program library reloads on access changes. Reopen the source
+      // through its current read before forwarding any Test declarations.
+      fireEvent.click(
+        await screen.findByRole("button", { name: "View code for Rule" }),
+      );
+      await waitFor(() => expect(finishRecheck).toBeDefined());
+      await act(async () =>
+        finishRecheck!(
+          response({ ...source, validation: { ...sealed, current: false } }),
+        ),
+      );
+      expect(contract().definitionContextKey).toBe(
+        authoringContextKey(app, changedCatalog),
       );
     }
     expect(contract().program.validation).toBeNull();

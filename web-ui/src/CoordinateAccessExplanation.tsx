@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { canonicalJson, readProgram, readSecurityProgram } from "./api";
+import { canonicalJson, readProgram } from "./api";
 import {
   activeFactDimensions,
   collectCapabilityDimensions,
@@ -7,35 +7,9 @@ import {
 } from "./metadata-data";
 import type { MetadataDimension, MetadataMember } from "./metadata-data";
 import type { ApplicationSummary } from "./types";
-
 import { ResourceAccessRoster } from "./ResourceAccessRoster";
-import { validWorkflowDuties } from "./authorization-config";
-
-export const explainAccess = "security.application.access.explain";
-type Source = {
-  assignmentId: string;
-  groupId: string;
-  roleId: string;
-  scopeId: string;
-  action: string;
-  assignmentRevision: number;
-  scopeRevision: number;
-  workflowDuties?: string[];
-};
-type Decision = {
-  workspaceId: string;
-  applicationId: string;
-  subjectId: string;
-  coordinate: Record<string, string>;
-  action: string;
-  asOf: string;
-  entitlement: "granted" | "denied" | "unknown";
-  operation: "allowed" | "blocked" | "unknown";
-  businessState: string;
-  reason: string;
-  origins: Source[];
-  originsComplete: boolean;
-};
+import { CoordinateAccessDecision } from "./CoordinateAccessDecision";
+export { explainAccess } from "./CoordinateAccessDecision";
 type Person = {
   subjectId: string;
   displayName: string | null;
@@ -47,72 +21,67 @@ type MemberPage = {
   metadataRevision: number;
   nextPageToken?: string | null;
 };
-const businessState: Record<string, string> = {
-  open: "Open for a numeric Set",
-  locked: "Locked by the planning workflow",
-  planning_policy_blocked: "Active planning policy blocks Set",
-  workflow_role_unbound: "No matching assignment supplies a planning duty",
-  not_applicable: "Read access is independent of the write lock",
-  unknown: "Unverified",
-};
-const reasonText: Record<string, string> = {
-  unavailable_or_outside_review_scope:
-    "The subject or coordinate is unavailable in your review scope.",
-  unsupported_authorization_model: "This model does not use group assignments.",
-  application_entry_required:
-    "The person's groups do not grant entry to this application.",
-  no_complete_assignment:
-    "No single assignment covers the requested action and coordinate.",
-  scope_allows_read: "A complete assignment covers this read.",
-  application_or_workspace_not_writable:
-    "The application or workspace currently prevents writes.",
-  intersection_locked: "The coordinate is covered by an active planning lock.",
-  planning_policy_blocks_set:
-    "The current planning rules block setting the numeric input.",
-  planning_state_unavailable:
-    "The current planning state could not be confirmed.",
-  workflow_role_binding_unavailable:
-    "The assigned privileges cover the coordinate. The active planning policy needs a verified workflow role on the same assignment before this person can write.",
-  scope_and_planning_allow_set:
-    "A complete assignment and the current planning state allow setting a numeric input.",
-};
-
-export function CoordinateAccessExplanation({
-  app,
-  revision,
-  people,
-  activePerson,
-  canReviewResource = false,
-  canExplainPerson = true,
-}: {
+type Props = {
   app: ApplicationSummary;
   revision: number;
   people: Person[];
   activePerson?: string;
   canReviewResource?: boolean;
   canExplainPerson?: boolean;
-}) {
-  const [open, setOpen] = useState(false);
+};
+export function CoordinateAccessExplanation(props: Props) {
+  return (
+    <CurrentCoordinateAccess
+      key={canonicalJson([
+        props.app.workspaceId,
+        props.app.applicationId,
+        props.revision,
+      ])}
+      {...props}
+    />
+  );
+}
+function CurrentCoordinateAccess({
+  app,
+  revision,
+  people,
+  activePerson,
+  canReviewResource = false,
+  canExplainPerson = true,
+}: Props) {
   const [dimensions, setDimensions] = useState<MetadataDimension[]>([]);
   const [coordinate, setCoordinate] = useState<Record<string, string>>({});
+  const [memberNames, setMemberNames] = useState<Record<string, string>>({});
   const [axis, setAxis] = useState("");
   const [members, setMembers] = useState<MemberPage | null>(null);
-  const [subject, setSubject] = useState("");
+  const [subjectChoice, setSubjectChoice] = useState({
+    owner: activePerson,
+    subject: activePerson || "",
+  });
+  const chosenSubject =
+    subjectChoice.owner === activePerson
+      ? subjectChoice.subject
+      : activePerson || "";
+  const person =
+    canExplainPerson && people.some((p) => p.subjectId === chosenSubject)
+      ? chosenSubject
+      : "";
+  const personName =
+    people.find((p) => p.subjectId === person)?.displayName ||
+    people.find((p) => p.subjectId === person)?.username ||
+    person;
   const [action, setAction] = useState("facts.write");
-  const [decision, setDecision] = useState<Decision | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController | null>(null);
-  const person =
-    activePerson ||
-    (people.some((p) => p.subjectId === subject) ? subject : "");
-  const visibleDecision = decision?.subjectId === person ? decision : null;
-  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    void showDimensions();
+    return () => request.current?.abort();
+  }, []);
   function reset() {
     request.current?.abort();
     setBusy(false);
     setError("");
-    setDecision(null);
   }
   function begin() {
     reset();
@@ -125,6 +94,7 @@ export function CoordinateAccessExplanation({
     const current = begin();
     setDimensions([]);
     setCoordinate({});
+    setMemberNames({});
     setAxis("");
     setMembers(null);
     try {
@@ -189,249 +159,216 @@ export function CoordinateAccessExplanation({
       if (!current.signal.aborted) setBusy(false);
     }
   }
-  async function inspect() {
-    if (
-      !person ||
-      !dimensions.length ||
-      !dimensions.every(
-        (d) =>
-          Object.hasOwn(coordinate, d.dimension_id) &&
-          coordinate[d.dimension_id],
-      )
-    )
-      return;
-    const current = begin();
-    try {
-      const result = await readSecurityProgram<Decision>(
-        app,
-        explainAccess,
-        {
-          subjectId: person,
-          action,
-          coordinate,
-          expectedMetadataRevision: revision,
-        },
-        current.signal,
-      );
-      if (current.signal.aborted) return;
-      if (
-        result.workspaceId !== app.workspaceId ||
-        result.applicationId !== app.applicationId ||
-        result.subjectId !== person ||
-        result.action !== action ||
-        canonicalJson(result.coordinate) !== canonicalJson(coordinate) ||
-        !Number.isFinite(Date.parse(result.asOf)) ||
-        !["granted", "denied", "unknown"].includes(result.entitlement) ||
-        !["allowed", "blocked", "unknown"].includes(result.operation) ||
-        !Object.hasOwn(businessState, result.businessState) ||
-        !Object.hasOwn(reasonText, result.reason) ||
-        typeof result.originsComplete !== "boolean" ||
-        !Array.isArray(result.origins) ||
-        result.origins.length > 100 ||
-        !result.origins.every(
-          (r) =>
-            r &&
-            [r.assignmentId, r.groupId, r.roleId, r.scopeId, r.action].every(
-              (v) => typeof v === "string",
-            ) &&
-            Number.isSafeInteger(r.scopeRevision) &&
-            (r.workflowDuties === undefined ||
-              (r.action === "facts.write" &&
-                validWorkflowDuties(r.workflowDuties))) &&
-            Number.isSafeInteger(r.assignmentRevision),
-        )
-      )
-        throw new Error("Invalid report");
-      setDecision(result);
-    } catch {
-      if (!current.signal.aborted)
-        setError(
-          "The access decision is unavailable or has changed. Inspect again.",
-        );
-    } finally {
-      if (!current.signal.aborted) setBusy(false);
-    }
-  }
+
+  const remaining = dimensions.filter((d) => !coordinate[d.dimension_id]);
+  const complete = dimensions.length > 0 && remaining.length === 0;
   return (
-    <section aria-labelledby="coordinate-access-title">
-      <h3 id="coordinate-access-title">Explain access to a coordinate</h3>
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => {
-          reset();
-          setOpen(!open);
-          if (!open) void showDimensions();
-        }}
-      >
-        {open ? "Close coordinate review" : "Choose a coordinate"}
-      </button>
-      {open && (
-        <>
+    <section
+      className="coordinate-access-review"
+      aria-labelledby="coordinate-access-title"
+    >
+      <h3 id="coordinate-access-title" className="sr-only">
+        Data access
+      </h3>
+      <div className="coordinate-question">
+        {canExplainPerson ? (
           <label>
-            Resource action
+            Access for
             <select
-              value={action}
-              onChange={(event) => {
-                reset();
-                setAction(event.target.value);
-              }}
+              aria-label="Access for"
+              value={person}
+              onChange={(e) =>
+                setSubjectChoice({
+                  owner: activePerson,
+                  subject: e.target.value,
+                })
+              }
             >
-              <option value="facts.write">Set a raw numeric input</option>
-              <option value="facts.read">Read a numeric input</option>
+              <option value="">
+                {canReviewResource ? "Everyone with access" : "Choose a person"}
+              </option>
+              {people.map((p) => (
+                <option key={p.subjectId} value={p.subjectId}>
+                  {p.displayName || p.username || p.subjectId}
+                </option>
+              ))}
             </select>
           </label>
-          {dimensions.map((d) => (
-            <div key={d.dimension_id}>
-              <button
-                type="button"
-                onClick={() => void chooseMembers(d.dimension_id)}
-              >
-                Choose {d.name} member
-              </button>
-              {Object.hasOwn(coordinate, d.dimension_id) &&
-                coordinate[d.dimension_id] && (
-                  <code> {coordinate[d.dimension_id]}</code>
-                )}
-              {axis === d.dimension_id && members && (
-                <label>
-                  Member of {d.name}
-                  <select
-                    value={coordinate[axis] || ""}
-                    onChange={(e) => {
-                      reset();
-                      setCoordinate({ ...coordinate, [axis]: e.target.value });
+        ) : (
+          <p>Everyone with access</p>
+        )}
+        <label>
+          Resource action
+          <select
+            aria-label="Resource action"
+            value={action}
+            onChange={(e) => setAction(e.target.value)}
+          >
+            <option value="facts.write">Set a raw numeric input</option>
+            <option value="facts.read">Read a numeric input</option>
+          </select>
+        </label>
+      </div>
+      <div className="coordinate-access-layout">
+        <section
+          className="coordinate-selection"
+          aria-label="Coordinate selection"
+        >
+          <div className="coordinate-selection-heading">
+            <h4>Coordinate</h4>
+            <span>
+              {dimensions.length - remaining.length} / {dimensions.length}{" "}
+              selected
+            </span>
+          </div>
+          <div className="coordinate-access-dimensions">
+            {dimensions.map((d) => {
+              const value = coordinate[d.dimension_id];
+              const name = memberNames[d.dimension_id] || value;
+              return (
+                <div
+                  key={d.dimension_id}
+                  className={
+                    axis === d.dimension_id
+                      ? "coordinate-dimension-open"
+                      : undefined
+                  }
+                >
+                  <button
+                    className="coordinate-dimension-choice"
+                    type="button"
+                    aria-expanded={axis === d.dimension_id}
+                    aria-label={`Choose member: ${d.name} ${name || "Choose member"}${value && value !== name ? ` (${value})` : ""}`}
+                    onClick={() => {
+                      if (axis === d.dimension_id) {
+                        reset();
+                        setAxis("");
+                        setMembers(null);
+                      } else void chooseMembers(d.dimension_id);
                     }}
                   >
-                    <option value="">Choose a member</option>
-                    {members.rows
-                      .filter((m) => m.status === "Active")
-                      .map((m) => (
-                        <option key={m.member_id} value={m.member_id}>
-                          {m.name} · {m.member_id}
-                        </option>
-                      ))}
-                  </select>
-                </label>
-              )}
-              {axis === d.dimension_id && members?.nextAfterMemberId && (
-                <button
-                  type="button"
-                  onClick={() => void chooseMembers(axis, true)}
-                >
-                  Next members
-                </button>
-              )}
-            </div>
-          ))}
-          {canReviewResource &&
-            dimensions.length > 0 &&
-            dimensions.every(
-              (d) =>
-                Object.hasOwn(coordinate, d.dimension_id) &&
-                coordinate[d.dimension_id],
-            ) && (
-              <ResourceAccessRoster
-                key={canonicalJson([action, coordinate])}
-                app={app}
-                revision={revision}
-                resource={{ action, coordinate }}
-              />
-            )}
-          {canExplainPerson && !activePerson && (
-            <label>
-              Person to inspect
-              <select
-                value={person}
-                onChange={(e) => {
-                  reset();
-                  setSubject(e.target.value);
-                }}
-              >
-                <option value="">
-                  Select a person from the current application roster
-                </option>
-                {people.map((p) => (
-                  <option key={p.subjectId} value={p.subjectId}>
-                    {p.displayName || p.username || p.subjectId} · {p.subjectId}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {canExplainPerson && (
-            <button
-              type="button"
-              disabled={
-                busy ||
-                !person ||
-                !dimensions.length ||
-                !dimensions.every(
-                  (d) =>
-                    Object.hasOwn(coordinate, d.dimension_id) &&
-                    coordinate[d.dimension_id],
-                )
-              }
-              onClick={() => void inspect()}
-            >
-              Inspect decision
-            </button>
-          )}
-          {busy && <p role="status">Reading current access information…</p>}
+                    <span>{d.name}</span>{" "}
+                    <strong>{name || "Choose member"}</strong>
+                  </button>
+                  {axis === d.dimension_id && members && (
+                    <div className="coordinate-member-picker">
+                      <label>
+                        Member of {d.name}
+                        <select
+                          aria-label={`Member of ${d.name}`}
+                          value={value || ""}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            const member = members.rows.find(
+                              (m) =>
+                                m.member_id === next && m.status === "Active",
+                            );
+                            if (next && !member) return;
+                            setCoordinate((current) => ({
+                              ...current,
+                              [d.dimension_id]: next,
+                            }));
+                            setMemberNames((current) => ({
+                              ...current,
+                              [d.dimension_id]: member?.name || "",
+                            }));
+                          }}
+                        >
+                          <option value="">Choose a member</option>
+                          {value &&
+                            !members.rows.some(
+                              (m) => m.member_id === value,
+                            ) && (
+                              <option value={value}>
+                                {name} · {value} (selected)
+                              </option>
+                            )}
+                          {members.rows
+                            .filter((m) => m.status === "Active")
+                            .map((m) => (
+                              <option key={m.member_id} value={m.member_id}>
+                                {m.name} · {m.member_id}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      {members.nextAfterMemberId && (
+                        <button
+                          type="button"
+                          onClick={() => void chooseMembers(axis, true)}
+                        >
+                          Next members
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {busy && <p role="status">Loading coordinate choices…</p>}
           {error && <p role="alert">{error}</p>}
-          {visibleDecision && (
-            <div aria-label="Coordinate access decision">
-              <p>
-                Dimensional entitlement ·{" "}
-                <strong>{visibleDecision.entitlement}</strong>
-              </p>
-              <p>
-                Requested operation ·{" "}
-                <strong>{visibleDecision.operation}</strong>
-              </p>
-              <p>{businessState[visibleDecision.businessState]}</p>
-              <p>{reasonText[visibleDecision.reason]}</p>
-              <p>
-                As of{" "}
-                <time dateTime={visibleDecision.asOf}>
-                  {new Date(visibleDecision.asOf).toLocaleString()}
-                </time>
-              </p>
-              {visibleDecision.origins.length > 0 && (
-                <>
-                  <h4>Matching assignment sources</h4>
-                  <ul>
-                    {visibleDecision.origins.map((r) => (
-                      <li
-                        key={JSON.stringify([
-                          r.assignmentId,
-                          r.action,
-                          r.scopeId,
-                        ])}
-                      >
-                        {r.action} · group <code>{r.groupId}</code> · role{" "}
-                        <code>{r.roleId}</code> · scope <code>{r.scopeId}</code>{" "}
-                        (revision {r.scopeRevision}) · assignment{" "}
-                        <code>{r.assignmentId}</code> (revision{" "}
-                        {r.assignmentRevision})
-                        {r.workflowDuties !== undefined && (
-                          <div>
-                            Linked planning duties ·{" "}
-                            {r.workflowDuties.join(", ") || "none"}
-                          </div>
-                        )}
-                      </li>
-                    ))}
-                  </ul>
-                </>
-              )}
-              {!visibleDecision.originsComplete && (
-                <p>Assignment evidence is incomplete.</p>
-              )}
-            </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void showDimensions()}
+          >
+            Refresh coordinate choices
+          </button>
+          {complete && (
+            <details className="coordinate-identifiers">
+              <summary>Coordinate identifiers</summary>
+              <dl>
+                {dimensions.map((d) => (
+                  <div key={d.dimension_id}>
+                    <dt>{d.dimension_id}</dt>
+                    <dd>
+                      <code>{coordinate[d.dimension_id]}</code>
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </details>
           )}
-        </>
-      )}
+        </section>
+        <div className="coordinate-access-answer">
+          {!complete && dimensions.length > 0 && (
+            <p className="coordinate-selection-prompt">
+              Choose a member for {remaining.length} remaining{" "}
+              {remaining.length === 1 ? "dimension" : "dimensions"} to see{" "}
+              {person ? `${personName}’s access` : "who has access"}.
+            </p>
+          )}
+          {complete && person ? (
+            <CoordinateAccessDecision
+              key={canonicalJson([
+                app.workspaceId,
+                app.applicationId,
+                revision,
+                action,
+                coordinate,
+                person,
+              ])}
+              app={app}
+              revision={revision}
+              dimensions={dimensions}
+              action={action}
+              coordinate={coordinate}
+              person={person}
+              personName={personName}
+            />
+          ) : complete && canReviewResource ? (
+            <ResourceAccessRoster
+              key={canonicalJson([action, coordinate])}
+              app={app}
+              revision={revision}
+              resource={{ action, coordinate }}
+            />
+          ) : (
+            complete && <p>Choose a person to inspect their access.</p>
+          )}
+        </div>
+      </div>
     </section>
   );
 }

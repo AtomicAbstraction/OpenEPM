@@ -130,20 +130,12 @@ export function requesterBenefitEvidence(
 
 export function RequesterBenefitDetails({
   evidence,
-  preview = false,
-  config,
 }: {
   evidence: RequesterBenefitEvidence;
-  preview?: boolean;
-  config?: Configuration;
 }) {
   const { requesterBenefit: benefit, authorizationMode: mode } = evidence;
-  const heading = preview
-    ? "Effect on your own access"
-    : "Effect on the requesting administrator";
-  let summary = requesterBenefitSummary(benefit) + ".";
-  if (preview && benefit.classification === "new_grant_path")
-    summary = "This change adds a grant through one of your groups.";
+  const heading = "Effect on the requesting administrator";
+  const summary = requesterBenefitSummary(benefit) + ".";
   return (
     <>
       <section aria-label={heading}>
@@ -167,12 +159,6 @@ export function RequesterBenefitDetails({
             <summary>View granting groups, actions and scopes</summary>
             <ul>
               {benefit.grants.map((grant, index) => {
-                const group = config?.eligibleGroups.find(
-                  (row) => row.groupId === grant.groupId,
-                );
-                const scope = config?.scopes.find(
-                  (row) => row.scopeId === grant.scopeId,
-                );
                 return (
                   <li
                     key={JSON.stringify([
@@ -185,8 +171,7 @@ export function RequesterBenefitDetails({
                   >
                     <strong>{grant.action}</strong> · {reasons[grant.reason]}
                     <br />
-                    Group {group?.displayName || group?.groupName || ""}{" "}
-                    <code>{grant.groupId}</code> · Scope {scope?.name || ""}{" "}
+                    Group <code>{grant.groupId}</code> · Scope{" "}
                     <code>{grant.scopeId}</code> (revision {grant.scopeRevision}
                     ) · {scopeLabel(grant)} · Role <code>{grant.roleId}</code> ·
                     Assignment <code>{grant.assignmentId}</code>

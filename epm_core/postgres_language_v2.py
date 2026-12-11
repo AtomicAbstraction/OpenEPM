@@ -88,7 +88,8 @@ from .current_python_contract import mutation_program_contract, source_read_prog
 from .postgres_python_environments import (PostgresPythonEnvironments,
     ApprovedPythonEnvironment, REGISTER as _PYTHON_ENVIRONMENT_REGISTER,
     READ as _PYTHON_ENVIRONMENT_READ, LIST as _PYTHON_ENVIRONMENT_LIST,
-    PROFILE_LIST as _PYTHON_ENVIRONMENT_PROFILE_LIST)
+    PROFILE_LIST as _PYTHON_ENVIRONMENT_PROFILE_LIST,
+    AUTHORING_READ as _PYTHON_ENVIRONMENT_AUTHORING_READ)
 from .postgres_python_build_public import (
     PostgresPythonBuildPublic, BUILD as _PYTHON_PROGRAM_BUILD,
     TEST as _PYTHON_PROGRAM_TEST, VALIDATE as _PYTHON_PROGRAM_VALIDATE)
@@ -167,6 +168,7 @@ from .postgres_application_rules import (
     LIST as _APPLICATION_RULE_LIST,
     RUN as _APPLICATION_RULE_RUN,
     RUN_READ as _APPLICATION_RULE_RUN_READ,
+    RUN_LIST as _APPLICATION_RULE_RUN_LIST,
     RUN_CANCEL as _APPLICATION_RULE_RUN_CANCEL,
     RUN_RECONCILE as _APPLICATION_RULE_RUN_RECONCILE)
 from .postgres_application_schedules import (
@@ -227,6 +229,8 @@ from .postgres_planning_allocation_policy_public import (
     RUN as _PLANNING_ALLOCATION_POLICY_RUN,
 )
 from .postgres_fact_export import PostgresFactExport
+from .postgres_line_detail_coordinates import (
+    PostgresLineDetailCoordinates, FUNCTION as _LINE_DETAIL_LIST)
 from .postgres_consolidation_assess import (
     PostgresConsolidationAssessment,
     FUNCTION as _CONSOLIDATION_ASSESS_FUNCTION,
@@ -477,7 +481,7 @@ from .postgres_consolidation_translated import (
     PLAN_DIGEST as _TRANSLATED_FULL_PLAN_DIGEST,
     compile_translated_full, validate_translated_full,
     enforce_translated_full_dimensional_security)
-from .postgres_metadata import (HIERARCHY_BUILD, HIERARCHY_BUILD_FIELDS,
+from .postgres_metadata import (METADATA_MUTATION_FUNCTIONS, HIERARCHY_BUILD, HIERARCHY_BUILD_FIELDS,
     HIERARCHY_BUILD_OPTIONAL_FIELDS, MODEL_STATE_EDIT_FIELDS, MODEL_STATE_EDIT_FUNCTIONS,
     PostgresMetadataStore, SECURITY_TAG_EDIT_FIELDS, SECURITY_TAG_EDIT_FUNCTIONS, STRUCTURE_EDIT_FIELDS,
     STRUCTURE_EDIT_FUNCTIONS, STRUCTURE_EDIT_OPTIONAL_FIELDS, VALUE_EDIT_FIELDS, VALUE_EDIT_FUNCTIONS)
@@ -490,6 +494,7 @@ from .postgres_attribute_catalog import (
     DEFINITION_USAGE as _ATTRIBUTE_DEFINITION_USAGE,
     VALUE_SET as _ATTRIBUTE_VALUE_SET,
     VALUES_REPLACE as _ATTRIBUTE_VALUES_REPLACE,
+    VALUES_PATCH as _ATTRIBUTE_VALUES_PATCH,
     VALUE_READ as _ATTRIBUTE_VALUE_READ)
 from .postgres_semantic_attributes import (
     PostgresSemanticAttributes,
@@ -501,15 +506,6 @@ from .postgres_semantic_attributes import (
     REL_SET as _REL_SEMANTIC_SET,
     REL_LIST as _REL_SEMANTIC_LIST,
     REL_READ as _REL_SEMANTIC_READ)
-from .postgres_generic_facts import (
-    PostgresGenericFacts, CREATE as _GENERIC_CREATE,
-    UPDATE as _GENERIC_UPDATE,
-    TABLE_DELETE as _GENERIC_TABLE_DELETE,
-    SET as _GENERIC_SET, DELETE as _GENERIC_DELETE,
-    BULK as _GENERIC_BULK,
-    LIST as _GENERIC_LIST, READ as _GENERIC_READ,
-    SCAN as _GENERIC_SCAN,
-    SNAPSHOT_SCAN as _GENERIC_SNAPSHOT_SCAN)
 from .postgres_source_batch import (
     PostgresSourceBatch, csv_input_rejections, preview_program_contract,
     source_lifecycle_program_contract,
@@ -527,11 +523,6 @@ from .postgres_source_evidence import (
     PostgresSourceEvidence, catalog as source_evidence_catalog,
     WRITE_FUNCTIONS as _SOURCE_EVIDENCE_WRITES,
     READ_FUNCTIONS as _SOURCE_EVIDENCE_READS)
-from .postgres_source_evidence_cutover import (
-    PostgresSourceEvidenceCutover,
-    catalog as source_evidence_cutover_catalog,
-    PREVIEW as _SOURCE_EVIDENCE_CUTOVER_PREVIEW,
-    APPLY as _SOURCE_EVIDENCE_CUTOVER_APPLY)
 from .postgres_import_execution import (
     PostgresImportExecutionPublic,
     PUBLIC_FUNCTIONS as _IMPORT_EXECUTION_FUNCTIONS,
@@ -878,6 +869,15 @@ class PostgresLanguageV2:
                 or not isinstance(specification, dict)
                 or specification.get("idempotencyRequired") is not True):
             raise ValueError("OPERATION_ADMISSION_PROGRAM_INVALID")
+        if program['function'] == _APPLICATION_RULE_RUN:
+            from .postgres_application_rule_workflow import (
+                PostgresApplicationRuleRun, parse_program)
+            request = parse_program(program, _APPLICATION_RULE_RUN)
+            PostgresApplicationRuleRun(
+                self.dsn, identity=self.identity, language=self).prepare(
+                    scope, request['ruleId'], bindings=request['bindings'],
+                    expected_state_token=request.get('expectedStateToken'),
+                    expected_program_digest=request.get('expectedProgramDigest'))
         return issue_signed_operation_admission(
             self.preview_secret, scope, self.identity,
             function=program["function"],
@@ -938,6 +938,8 @@ class PostgresLanguageV2:
                 depends_on_job_ids=depends_on_job_ids)
         elif owner == 'cube-write-scope' and not depends_on_job_ids:
             result = self.replay_planning_lock(scope, program, idempotency_key=idempotency_key)
+        elif owner == 'metadata-mutation' and not depends_on_job_ids:
+            result = self.execute_metadata(scope, program, idempotency_key=idempotency_key, replay_only=True)
         elif owner == 'application-decision' and not depends_on_job_ids:
             result = PostgresApplicationDecisions(self.dsn, identity=self.identity).replay(
                 scope, program, idempotency_key=idempotency_key)
@@ -1008,6 +1010,10 @@ class PostgresLanguageV2:
                     self.dsn, identity=self.identity).execute_program(
                     scope, program, idempotency_key=idempotency_key,
                     available_functions=(), replay_only=True)
+            elif owner == 'metadata-attribute':
+                result = PostgresAttributeCatalog(self.dsn, identity=self.identity).execute(
+                    scope, program, idempotency_key=idempotency_key,
+                    admission_secret=self.preview_secret, replay_only=True)
             elif owner == 'calendar-period':
                 result = PostgresCalendarPeriods(self.dsn, identity=self.identity).replay(
                     scope, program, idempotency_key=idempotency_key)
@@ -1050,7 +1056,6 @@ class PostgresLanguageV2:
             **source_staging_status_catalog(),
             **slice_copy_catalog(),
             **source_evidence_catalog(),
-            **source_evidence_cutover_catalog(),
             **import_execution_catalog(),
             **execution_delegation_catalog(),
             **_cell_editability_catalog(),
@@ -2297,6 +2302,16 @@ class PostgresLanguageV2:
                 'previewRequired': False, 'idempotencyRequired': True,
                 'workClass': 'short',
             },
+            _ATTRIBUTE_VALUES_PATCH: {
+                'mode': 'atomic_write', 'permission': 'admin',
+                'arguments': {'scope': 'Member', 'dimensionId': 'stable dimension ID',
+                    'rows': 'changed member rows with objectId and explicit typed values; null clears and omission preserves',
+                    'expectedMetadataRevision': 'nonnegative integer'},
+                'optionalArguments': {},
+                'result': 'content digest, one metadata revision and one receipt',
+                'previewRequired': False, 'idempotencyRequired': True,
+                'workClass': 'short',
+            },
             _ATTRIBUTE_DEFINITION_LIST: {
                 'mode': 'read', 'permission': 'read',
                 'arguments': {'scope': 'Dimension, Member or Relationship'},
@@ -2483,12 +2498,14 @@ class PostgresLanguageV2:
                 'mode': 'read', 'permission': 'read',
                 'arguments': {'dimension': 'active dimension stable ID or unique name'},
                 'optionalArguments': {
+                    'memberIds': '1–500 unique exact stable IDs; omission lists the dimension',
+                    'view': 'full (default) includes custom_values; basic omits custom_values and identifies the view in the result',
                     'limit': '1–500; defaults to 100',
                     'afterMemberId': 'stable ID from prior page',
                     'expectedMetadataRevision': 'revision from prior page',
                     'expectedPageToken': 'opaque nextPageToken from a protected page'},
                 'result': ('bounded members with descriptions, statuses, '
-                           'numeric_value_kind, exact custom values and revision'),
+                           'numeric_value_kind and revision; full includes exact custom values, basic omits them'),
                 'previewRequired': False, 'idempotencyRequired': False,
                 'workClass': 'short',
             },
@@ -2580,6 +2597,16 @@ class PostgresLanguageV2:
                     'limit': '1–500',
                     'cursor': 'opaque signed complete continuation'},
                 'result': 'separate raw, manualJournal, adjusted and current-state-pinned calculated layers; no inferred final balance',
+                'previewRequired': False, 'idempotencyRequired': False,
+                'workClass': 'short',
+            },
+            _LINE_DETAIL_LIST: {
+                'mode': 'read', 'permission': 'read',
+                'arguments': {'members': 'stable-ID equality filters',
+                              'limit': '1–50 numeric coordinates',
+                              'cursor': 'opaque signed continuation for this list',
+                              'snapshotRevision': 'optional committed revision'},
+                'result': 'snapshot-pinned exact numeric amounts and nullable supporting-detail counts',
                 'previewRequired': False, 'idempotencyRequired': False,
                 'workClass': 'short',
             },
@@ -3356,7 +3383,6 @@ class PostgresLanguageV2:
                 'previewRequired':False,'idempotencyRequired':True,
                 'workClass':'bounded_write',
             },
-            **PostgresGenericFacts.catalog(),
         }}
         from .postgres_saved_numeric_sequence import catalog as saved_sequence_catalog
         catalog['functions'].update(saved_sequence_catalog())
@@ -3386,6 +3412,8 @@ class PostgresLanguageV2:
         catalog['functions'].update(iteration_catalog())
         from .postgres_authoring_context import catalog as authoring_context_catalog
         catalog['functions'].update(authoring_context_catalog())
+        from .postgres_metadata_classification import FUNCTION as classification_read, catalog_entry as classification_entry
+        catalog['functions'][classification_read] = classification_entry()
         from .postgres_numeric_transform import catalog as numeric_transform_catalog
         catalog['functions'].update(numeric_transform_catalog())
         from .postgres_numeric_catalog import enrich as enrich_numeric_catalog
@@ -3421,28 +3449,19 @@ class PostgresLanguageV2:
                          | VALUE_EDIT_FUNCTIONS | HIERARCHY_EFFECTS | MEMBER_LIST_EFFECTS | MODEL_STATE_EDIT_FUNCTIONS
                          | SECURITY_TAG_EDIT_FUNCTIONS | SOURCE_EVIDENCE_READS | SOURCE_EVIDENCE_WRITES
                          | ADJUSTED_READS | CALCULATION_READS
-                         | {SCALE, LINE_DETAIL_REPLACE, LAYER_REPORT, FACT_EXPORT_PAGE, _CALENDAR_SET_FUNCTION,
+                         | {SCALE, LINE_DETAIL_REPLACE, _LINE_DETAIL_LIST, LAYER_REPORT, FACT_EXPORT_PAGE, _CALENDAR_SET_FUNCTION,
                             _LAYOUT_REPLACE_REQUEST, _LAYOUT_REPLACE_CANCEL,
                             _LAYOUT_ACTIVATE_REQUEST, _LAYOUT_ACTIVATE_CANCEL}):
             catalog['functions'][function].update(public_program_contract(function))
         catalog['processingPolicy'] = processing_policy()
         return describe_catalog(catalog)
 
-    def execute_generic(self, scope: ApplicationScope, program: dict, *,
-                        idempotency_key: str) -> dict:
-        if not isinstance(program, dict) or program.get('function') not in (
-                _GENERIC_CREATE, _GENERIC_UPDATE,
-                _GENERIC_TABLE_DELETE,
-                _GENERIC_SET, _GENERIC_DELETE, _GENERIC_BULK):
-            raise ValueError('V2_GENERIC_FACT_FUNCTION_UNSUPPORTED')
-        result = PostgresGenericFacts(
-            self.dsn, identity=self.identity).execute(
-                scope, program, idempotency_key=idempotency_key)
-        return {'languageVersion': 2, 'function': program['function'],
-                'result': result}
 
     def execute_metadata(self, scope: ApplicationScope, program: dict, *,
-                         idempotency_key: str) -> dict:
+                         idempotency_key: str, replay_only: bool = False) -> dict | None:
+        if replay_only and (not isinstance(program, dict)
+                or program.get('function') not in METADATA_MUTATION_FUNCTIONS):
+            raise ValueError('V2_METADATA_REPLAY_FUNCTION_UNSUPPORTED')
         from .postgres_python_definitions import RETIRED_PUBLIC_AUTHORING
         if isinstance(program, dict) and program.get('function') in POPULATED_LAYOUT_REQUESTS:
             if not is_signed_operation_id(idempotency_key):
@@ -3460,14 +3479,6 @@ class PostgresLanguageV2:
             result = PostgresSourceEvidence(
                 self.dsn, identity=self.identity,
                 cursor_secret=self.preview_secret).execute(
-                    scope, program, idempotency_key=idempotency_key)
-            return {'languageVersion': 2, 'function': program['function'],
-                    'result': result}
-        if (isinstance(program, dict) and program.get('function') ==
-                _SOURCE_EVIDENCE_CUTOVER_APPLY):
-            result = PostgresSourceEvidenceCutover(
-                self.dsn, identity=self.identity,
-                preview_secret=self.preview_secret).apply(
                     scope, program, idempotency_key=idempotency_key)
             return {'languageVersion': 2, 'function': program['function'],
                     'result': result}
@@ -3525,10 +3536,11 @@ class PostgresLanguageV2:
                 _ATTRIBUTE_DEFINITION_UPDATE,
                 _ATTRIBUTE_DEFINITION_STATUS,
                 _ATTRIBUTE_VALUE_SET,
-                _ATTRIBUTE_VALUES_REPLACE)):
+                _ATTRIBUTE_VALUES_REPLACE, _ATTRIBUTE_VALUES_PATCH)):
             result = PostgresAttributeCatalog(
                 self.dsn, identity=self.identity).execute(
-                    scope, program, idempotency_key=idempotency_key)
+                    scope, program, idempotency_key=idempotency_key,
+                    admission_secret=self.preview_secret)
             return {'languageVersion': 2, 'function': program['function'],
                     'result': result}
         if isinstance(program, dict) and program.get('function') in (
@@ -3576,6 +3588,8 @@ class PostgresLanguageV2:
                   'command_digest':digest,
                   'actor_id':self.identity.subject_id,
                   'expected_metadata_revision':args['expectedMetadataRevision']}
+        if function in METADATA_MUTATION_FUNCTIONS:
+            common.update(admission_secret=self.preview_secret, replay_only=replay_only)
         if function in NAMED_HIERARCHY_MUTATIONS:
             receipt = metadata.hierarchy_mutation(scope, function, args, **common)
         elif function == 'metadata.dimension.create':
@@ -3698,6 +3712,8 @@ class PostgresLanguageV2:
                 parent_member_id=args['parentMemberId'],
                 child_member_id=args['childMemberId'],
                 hierarchy_id=args.get('hierarchyId'), status=args.get('status', 'Active'), **common)
+        if receipt is None:
+            return None
         return {'languageVersion':2,'function':function,
                 'result':{'operationId':receipt.operation_id,
                           'committedRevision':receipt.committed_revision,
@@ -4218,6 +4234,10 @@ class PostgresLanguageV2:
         return {'languageVersion':2,'function':function,'result':result}
 
     def execute_read(self, scope: ApplicationScope, program: dict) -> dict:
+        if isinstance(program, dict) and program.get('function') == 'metadata.classification.list':
+            from .postgres_metadata_classification import read_targets
+            return {'languageVersion': 2, 'function': program['function'],
+                    'result': read_targets(self.dsn, scope, self.identity, program, secret=self.preview_secret)}
         if (isinstance(program, dict)
                 and program.get('function') == _CELL_EDITABILITY_READ):
             result = PostgresCellEditability(
@@ -4233,13 +4253,6 @@ class PostgresLanguageV2:
             result = PostgresSourceEvidence(
                 self.dsn, identity=self.identity,
                 cursor_secret=self.preview_secret).read(scope, program)
-            return {'languageVersion': 2, 'function': program['function'],
-                    'result': result}
-        if (isinstance(program, dict) and program.get('function') ==
-                _SOURCE_EVIDENCE_CUTOVER_PREVIEW):
-            result = PostgresSourceEvidenceCutover(
-                self.dsn, identity=self.identity,
-                preview_secret=self.preview_secret).preview(scope, program)
             return {'languageVersion': 2, 'function': program['function'],
                     'result': result}
         function=program.get('function') if isinstance(program,dict) else None
@@ -4408,7 +4421,7 @@ class PostgresLanguageV2:
                     'result': result}
         if (isinstance(program,dict) and program.get('function') in
                 (_PYTHON_ENVIRONMENT_READ,_PYTHON_ENVIRONMENT_LIST,
-                 _PYTHON_ENVIRONMENT_PROFILE_LIST)):
+                 _PYTHON_ENVIRONMENT_PROFILE_LIST,_PYTHON_ENVIRONMENT_AUTHORING_READ)):
             result=PostgresPythonEnvironments(self.dsn,identity=self.identity,
                 approved_profiles=self.approved_python_profiles).read(scope,program)
             return {'languageVersion':2,'function':program['function'],'result':result}
@@ -4444,7 +4457,8 @@ class PostgresLanguageV2:
                     'result':result}
         if (isinstance(program, dict) and program.get('function') in
                 (_PYTHON_PROGRAM_READ, _PYTHON_PROGRAM_LIST)):
-            registry = PostgresPythonPrograms(self.dsn, identity=self.identity)
+            registry = PostgresPythonPrograms(self.dsn, identity=self.identity,
+                approved_profiles=self.approved_python_profiles)
             result = (registry.read(scope, program)
                       if program['function'] == _PYTHON_PROGRAM_READ
                       else registry.list(scope, program))
@@ -4542,6 +4556,10 @@ class PostgresLanguageV2:
                 scope,program)
             return {'languageVersion':2,'function':_POLICY_APPROVAL_READ,
                     'result':result}
+        if isinstance(program, dict) and program.get('function') == _LINE_DETAIL_LIST:
+            result = PostgresLineDetailCoordinates(
+                self.dsn, identity=self.identity, cursor_secret=self.preview_secret).read(scope, program)
+            return {'languageVersion': 2, 'function': _LINE_DETAIL_LIST, 'result': result}
         if (isinstance(program, dict)
                 and program.get('function') == 'facts.export.page'):
             if (set(program) != {'languageVersion', 'function', 'arguments'}
@@ -4820,6 +4838,10 @@ class PostgresLanguageV2:
                     else rules.list_published)(scope,program)
             return {'languageVersion':2,'function':program['function'],
                     'result':result}
+        if (isinstance(program,dict) and program.get('function')==_APPLICATION_RULE_RUN_LIST):
+            from .postgres_application_rule_workflow import PostgresApplicationRuleWorkflowStore
+            result=PostgresApplicationRuleWorkflowStore(self.dsn,identity=self.identity).list_runs(scope,program)
+            return {'languageVersion':2,'function':_APPLICATION_RULE_RUN_LIST,'result':result}
         if (isinstance(program,dict) and program.get('function')==
                 _APPLICATION_RULE_RUN_READ):
             from .postgres_application_rule_workflow import PostgresApplicationRuleRun
@@ -4898,14 +4920,6 @@ class PostgresLanguageV2:
                 self.dsn, identity=self.identity).preview(scope, program)
             return {'languageVersion': 2,
                     'function': _EQUITY_METHOD_CONTRIBUTION_PREVIEW,
-                    'result': result}
-        if isinstance(program, dict) and program.get('function') in (
-                _GENERIC_LIST, _GENERIC_READ, _GENERIC_SCAN,
-                _GENERIC_SNAPSHOT_SCAN):
-            result = PostgresGenericFacts(
-                self.dsn, identity=self.identity,
-                cursor_secret=self.preview_secret).read(scope, program)
-            return {'languageVersion': 2, 'function': program['function'],
                     'result': result}
         if (isinstance(program,dict)
                 and program.get('function')==_ADJUSTED_SCAN_FUNCTION):
@@ -5032,6 +5046,8 @@ class PostgresLanguageV2:
                 optional.add('status')
             if directory:
                 optional.add('expectedPageToken')
+            if function == 'metadata.member.list':
+                optional.update({'memberIds', 'view'})
             if (set(program) != {'languageVersion', 'function', 'arguments'}
                     or type(program['languageVersion']) is not int
                     or program['languageVersion'] != 2
@@ -5052,8 +5068,12 @@ class PostgresLanguageV2:
                     scope, after_dimension_id=args.get('afterDimensionId'),
                     expected_page_token=args.get('expectedPageToken'), **common)
             elif function == 'metadata.member.list':
+                if 'memberIds' in args and args['memberIds'] is None:
+                    raise ValueError('METADATA_MEMBER_IDS_INVALID')
                 result = metadata.list_members(
                     scope, args['dimension'],
+                    member_ids=args.get('memberIds'),
+                    view=args.get('view', 'full'),
                     after_member_id=args.get('afterMemberId'),
                     expected_page_token=args.get('expectedPageToken'), **common)
             elif function == 'metadata.security-tag.list':

@@ -1,8 +1,5 @@
 import type { ApplicationCatalog } from "./types";
-import {
-  LEGACY_SEQUENCE_GUIDANCE,
-  RETIRED_FUNCTION,
-} from "./sequence-availability";
+import { LEGACY_SEQUENCE_GUIDANCE } from "./sequence-availability";
 
 const WORKFLOW_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,299}$/;
 const APPLICATION_RULE_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
@@ -50,7 +47,7 @@ function exactKeys(value: Record<string, unknown>, keys: string[]) {
 function retiredSequenceBoundary(): WorkflowDestinationResolution {
   return {
     supported: false,
-    code: RETIRED_FUNCTION,
+    code: "APPLICATION_FUNCTION_RETIRED",
     message: LEGACY_SEQUENCE_GUIDANCE,
   };
 }
@@ -121,7 +118,8 @@ export function resolveWorkflowDestination(
     return {
       supported: false,
       code: "WORKFLOW_FUNCTION_DESTINATION_NOT_INSPECTABLE",
-      message: `The configured ${destination.function} destination is bound only by its arguments digest. The current contract does not disclose a stable artifact ID, so Open EPM will not guess which rule, sequence, schedule, calculation, or request to open.`,
+      message:
+        "This activity does not identify a specific item to open. The workflow author needs to provide a link to the required work.",
     };
   }
   if (destination.kind === "Artifact") {

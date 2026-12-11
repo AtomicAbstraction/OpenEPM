@@ -19,7 +19,8 @@ REGISTER='python.environment.register'
 READ='python.environment.read'
 LIST='python.environment.list'
 PROFILE_LIST='python.environment.profile.list'
-FUNCTIONS = frozenset((REGISTER, READ, LIST, PROFILE_LIST))
+AUTHORING_READ='python.environment.authoring.read'
+FUNCTIONS = frozenset((REGISTER, READ, LIST, PROFILE_LIST, AUTHORING_READ))
 
 
 def environment_program_contract(function: str) -> dict:
@@ -43,21 +44,34 @@ def environment_program_contract(function: str) -> dict:
         'manifest_digest': digest, 'image_digest': image_digest,
         'updated_at': {'type': 'string', 'format': 'date-time'}})
     example_id = 'example-builder'
-    rules = (['In group-assigned applications, a rule designer can list active builder IDs and state tokens.']
-             if function == LIST else ['This operation requires current application administrator authority.'])
+    rules = (['In group-assigned applications, rules.design or python.environment.manage permits listing active environment IDs and state tokens.']
+             if function in (LIST, AUTHORING_READ) else ['In group-assigned applications, this operation requires python.environment.manage.'])
+    rules.append('Legacy applications retain their current application administrator requirement.')
 
     def example(arguments, name, binding):
         return read_example(function, arguments, name=name, binding=binding)
 
-    if function == PROFILE_LIST:
+    if function == AUTHORING_READ:
+        from .python_authoring_inventory import environment_authoring_schema
+        arguments = obj({'environmentId': identifier, 'environmentStateToken': digest})
+        result = environment_authoring_schema()
+        examples = [example({'environmentId':example_id,'environmentStateToken':'a'*64},
+            'Inspect the SDK of a selected environment',
+            'Copy the exact active environment ID and state token from authorized environment discovery.')]
+        rules.extend(['The inventory describes the exact immutable SDK image bound to this environment, not the server checkout or compiler version.',
+            'An unavailable inventory is not evidence of SDK method support. Source validation remains authoritative.',
+            'No image digest, deployment network, package files or business metadata are returned. Stale environment bindings are rejected.'])
+    elif function == PROFILE_LIST:
         arguments = obj({})
         profile = obj({'profileId': identifier, 'environmentId': identifier, 'imageDigest': image_digest,
+            'manifestDigest': digest, 'environmentVersion': nullable({'type': 'integer', 'minimum': 1}),
             'network': {'type': ['string', 'null']},
             'compilerVersions': {'type': 'array', 'items': {'type': 'string'}}})
         result = obj({'profiles': {'type': 'array', 'items': profile}})
         examples = [example({}, 'Discover deployment-approved builder profiles',
             'Select the intended returned profileId and its matching environmentId for registration.')]
         rules.append('An empty profiles array means this service has no approved profiles configured.')
+        rules.append('Compare manifestDigest with the current environment manifest_digest. environmentVersion is the deployment configuration version, not the Python interpreter version; null means the profile has no version label.')
     elif function == READ:
         arguments = obj({'environmentId': identifier})
         result = {'oneOf': [
@@ -111,7 +125,9 @@ def _canonical(value,code):
 @dataclass(frozen=True)
 class ApprovedPythonEnvironment:
  profile_id:str;image_digest:str;manifest:dict
+ sdk_inventory:dict|None=None
  _manifest_json:str=field(init=False,repr=False)
+ _sdk_inventory_json:str|None=field(init=False,repr=False)
  def __post_init__(self):
   manifest=_canonical(self.manifest,'PYTHON_ENVIRONMENT_MANIFEST_INVALID')
   if (not isinstance(self.profile_id,str) or not _ID.fullmatch(self.profile_id)
@@ -119,6 +135,19 @@ class ApprovedPythonEnvironment:
       or type(self.manifest) is not dict or len(manifest.encode())>1_048_576):
    raise ValueError('PYTHON_ENVIRONMENT_PROFILE_INVALID')
   object.__setattr__(self,'_manifest_json',manifest)
+  from openepm.sdk_inventory import validate_inventory
+  inventory=None if self.sdk_inventory is None else _canonical(
+      validate_inventory(self.sdk_inventory),'PYTHON_AUTHORING_CATALOG_INVALID')
+  object.__setattr__(self,'_sdk_inventory_json',inventory)
+ def authoring_inventory(self):
+  return None if self._sdk_inventory_json is None else json.loads(self._sdk_inventory_json)
+ def description(self):
+  manifest=json.loads(self._manifest_json)
+  version=manifest.get('environmentVersion')
+  return {'profileId':self.profile_id,'environmentId':manifest['environmentId'],
+   'imageDigest':self.image_digest,'manifestDigest':sha256(self._manifest_json.encode()).hexdigest(),
+   'environmentVersion':version if type(version) is int and version>0 else None,
+   'network':manifest.get('network'),'compilerVersions':manifest.get('compilerVersions',[])}
 
 class PostgresPythonEnvironments:
  def __init__(self,dsn,*,identity,approved_profiles):
@@ -146,6 +175,9 @@ class PostgresPythonEnvironments:
     'result':'current registered immutable environment'},
    LIST:{**read,'arguments':{'limit':'1-100','afterEnvironmentId':'optional keyset'},
     'result':'bounded registered environment page'},
+   AUTHORING_READ:{**read,'arguments':{'environmentId':'current registered environment ID',
+       'environmentStateToken':'exact current environment state token'},
+       'result':'image-bound SDK authoring inventory for the selected environment, or explicitly unavailable'},
    PROFILE_LIST:{**read,'arguments':{},
     'result':'deployment-approved registration profiles; no caller image input'}}
   return {function: {**specification, **environment_program_contract(function)}
@@ -169,11 +201,17 @@ class PostgresPythonEnvironments:
   if (not isinstance(scope,ApplicationScope) or type(program) is not dict
       or set(program)!={'languageVersion','function','arguments'}
       or program.get('languageVersion')!=2
-      or program.get('function') not in (READ,LIST,PROFILE_LIST)
+      or program.get('function') not in (READ,LIST,PROFILE_LIST,AUTHORING_READ)
       or type(program.get('arguments')) is not dict):
    raise ValueError('PYTHON_ENVIRONMENT_PROGRAM_INVALID')
   function=program['function'];args=program['arguments']
-  if function==READ:
+  if function==AUTHORING_READ:
+   if (set(args)!={'environmentId','environmentStateToken'}
+       or not isinstance(args['environmentId'],str) or not _ID.fullmatch(args['environmentId'])):
+    raise ValueError('PYTHON_ENVIRONMENT_ARGUMENT_INVALID')
+   require_state_token(args['environmentStateToken'],error='PYTHON_ENVIRONMENT_STATE_TOKEN_INVALID')
+   after=None;limit=1
+  elif function==READ:
    if set(args)!={'environmentId'} or not isinstance(args['environmentId'],str) or not _ID.fullmatch(args['environmentId']):
     raise ValueError('PYTHON_ENVIRONMENT_ARGUMENT_INVALID')
    after=None;limit=1
@@ -190,12 +228,22 @@ class PostgresPythonEnvironments:
     db.execute('SET TRANSACTION READ ONLY');configure_statement_timeout(db,5000)
     PostgresNumericFactStore._set_scope(db,scope)
     access = PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'admin',function=function)
+    if function==AUTHORING_READ:
+     from .python_authoring_inventory import environment_authoring
+     def binding():
+      return db.execute('''SELECT state_token,image_digest,status FROM epm.python_environment_definition
+        WHERE workspace_id=%s AND application_id=%s AND environment_id=%s''',
+        (scope.workspace_id,scope.application_id,args['environmentId'])).fetchone()
+     opening=binding()
+     if opening is None or opening['state_token']!=args['environmentStateToken'] or opening['status']!='Active':
+      raise ValueError('PYTHON_ENVIRONMENT_STATE_CONFLICT')
+     result=environment_authoring(db,scope,args['environmentId'],args['environmentStateToken'],tuple(self._profiles.values()))
+     closing=PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'admin',function=function)
+     if closing!=access or binding()!=opening:
+      raise ValueError('PYTHON_ENVIRONMENT_STATE_CONFLICT')
+     return result
     if function==PROFILE_LIST:
-     return {'profiles':[{'profileId':profile.profile_id,
-       'environmentId':profile.manifest['environmentId'],
-       'imageDigest':profile.image_digest,
-       'network':profile.manifest.get('network'),
-       'compilerVersions':profile.manifest.get('compilerVersions',[])}
+     return {'profiles':[profile.description()
        for profile in sorted(self._profiles.values(),key=lambda value:value.profile_id)]}
     bindings_only = function==LIST and access.authorization_model=='group_assignments'
     columns = 'environment_id,state_token,status'
@@ -248,7 +296,7 @@ class PostgresPythonEnvironments:
       WHERE s.workspace_id=%s AND s.application_id=%s FOR UPDATE OF s''',
       (scope.workspace_id,scope.application_id)).fetchone()
     if state is None:raise ValueError('APPLICATION_UNAVAILABLE')
-    PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'admin')
+    PostgresAccessChecker.check_in_transaction(db,self.identity,scope,'admin',function=REGISTER)
     prior=db.execute('''SELECT command_digest,actor_id,result FROM epm.operation_receipt
       WHERE workspace_id=%s AND application_id=%s AND operation_id=%s''',
       (scope.workspace_id,scope.application_id,idempotency_key)).fetchone()

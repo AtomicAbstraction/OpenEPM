@@ -168,13 +168,18 @@ def prune(root: Path,*,prefix: Path|None=None) -> list[str]:
     # derivative lexer-map cleanup; original notices stay in the source header.
     for record in site.glob('*.dist-info/RECORD'):
         with record.open(newline='') as stream:rows=list(csv.reader(stream))
+        updated=False
         for row in rows:
             path=site/row[0]
             if 'site-packages/'+row[0] in changed:
                 payload=path.read_bytes()
                 row[1]='sha256='+base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode().rstrip('=')
                 row[2]=str(len(payload))
-        with record.open('w',newline='') as stream:csv.writer(stream).writerows(rows)
+                updated=True
+        # Unaffected wheels retain their exact audited payload, including the
+        # RECORD encoding. CSV round-tripping alone changes LF to CRLF.
+        if updated:
+            with record.open('w',newline='') as stream:csv.writer(stream).writerows(rows)
     return changed
 
 

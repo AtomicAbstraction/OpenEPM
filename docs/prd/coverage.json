@@ -1,0 +1,3691 @@
+{
+  "format": "openepm-prd-coverage-v1",
+  "status": "documentary_coverage_reviewed_runtime_acceptance_scoped",
+  "method": "Authored domain requirements and end-to-end scenarios mapped to the complete public source contract projection. Function presence does not imply current grants, group-model support, runtime qualification or browser-editor availability. Cross-cutting requirements are specified separately.",
+  "contractCounts": {
+    "application": 276,
+    "workspace": 16,
+    "reset": 1,
+    "platform": 17
+  },
+  "domains": [
+    {
+      "id": "platform",
+      "title": "Platform and identity",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "platform",
+          "function": "platform.workspace.create",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "platform.operation.receipt.read",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.create",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.update",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.status.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.password.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.read",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.native-user.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.create",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.update",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.status.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.read",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.membership.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.group.membership.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.directory.reconcile",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "platform",
+          "function": "identity.server-administrator.access.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-PLATFORM-01",
+        "FR-PLATFORM-02",
+        "FR-PLATFORM-03"
+      ],
+      "journeys": [
+        "SC-01",
+        "SC-08",
+        "SC-12"
+      ],
+      "acceptanceScenarios": [
+        "SC-01",
+        "SC-08",
+        "SC-12"
+      ]
+    },
+    {
+      "id": "workspaces",
+      "title": "Workspace and application lifecycle",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "workspace",
+          "function": "workspace.application.purge.prepare",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.application.purge.quiesce",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.application.purge.apply",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.application.create",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.reset.prepare",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.reset.quiesce",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.reset.resume",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "workspace.reset.settle",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "reset",
+          "function": "workspace.reset.apply",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-WORKSPACE-01",
+        "FR-WORKSPACE-02",
+        "FR-WORKSPACE-03"
+      ],
+      "journeys": [
+        "SC-01",
+        "SC-10",
+        "SC-14"
+      ],
+      "acceptanceScenarios": [
+        "SC-01",
+        "SC-10",
+        "SC-14"
+      ]
+    },
+    {
+      "id": "security",
+      "title": "Authorization and effective access",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "security.identity.current.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "application.enter"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.authorization.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.manage",
+                  "access.review",
+                  "roles.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.authorization.preview",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.manage",
+                  "roles.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.authorization.apply",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.manage",
+                  "roles.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.resource-access.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.review"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.access.explain",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.review"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.authorization.tags.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.authorization.objects.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.effective-access.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.review"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.access.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.subject.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.audit.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.review"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.receipt.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "access.review"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-access.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.group-access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.group-access.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.group-dimension-access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.group-dimension-access.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-tags.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.member-tags.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-metadata-tags.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.relationship-tags.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-policy.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-policy.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-policy.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.application.dimension-policy.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.rule.access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "security.rule.group-access.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.access.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.group-access.set",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.group-access.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.bootstrap-groups.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.people.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.person-applications.list",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.authorization-migration.review",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        },
+        {
+          "scope": "workspace",
+          "function": "security.workspace.authorization-migration.activate",
+          "groupAssignmentAdmission": {
+            "status": "separate_scope_authority"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-SECURITY-01",
+        "FR-SECURITY-02",
+        "FR-SECURITY-03"
+      ],
+      "journeys": [
+        "SC-08",
+        "SC-01"
+      ],
+      "acceptanceScenarios": [
+        "SC-08",
+        "SC-01"
+      ]
+    },
+    {
+      "id": "model",
+      "title": "Dimensions, members and properties",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "metadata.member.select",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.numeric-kind.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.aggregation-operator.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.create",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.structure.create"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.create",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.structure.create"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.rename",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              },
+              {
+                "anyAction": [
+                  "metadata.structure.edit"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.rename",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              },
+              {
+                "anyAction": [
+                  "metadata.structure.edit"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.describe",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              },
+              {
+                "anyAction": [
+                  "metadata.structure.edit"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.describe",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              },
+              {
+                "anyAction": [
+                  "metadata.structure.edit"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.security-tags.set",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.security-string.set",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.security-string.set",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.security-tag.create",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.security-tag.update",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.security-tag.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.resolve",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.dimension.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.resolve",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.security-tag.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        }
+      ],
+      "requirements": [
+        "FR-MODEL-01",
+        "FR-MODEL-02",
+        "FR-MODEL-03"
+      ],
+      "journeys": [
+        "SC-02",
+        "SC-03"
+      ],
+      "acceptanceScenarios": [
+        "SC-02",
+        "SC-03"
+      ]
+    },
+    {
+      "id": "hierarchies",
+      "title": "Named hierarchies and placements",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.relationships.preview",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.relationships.apply",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.security-string.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.create",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.rename",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.describe",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.aggregation-operator.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.create",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.rename",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.members.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.default.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.members.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.hierarchy.build",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.relationship.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        }
+      ],
+      "requirements": [
+        "FR-HIERARCHY-01",
+        "FR-HIERARCHY-02",
+        "FR-HIERARCHY-03"
+      ],
+      "journeys": [
+        "SC-02"
+      ],
+      "acceptanceScenarios": [
+        "SC-02"
+      ]
+    },
+    {
+      "id": "attributes",
+      "title": "Typed metadata attributes",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "metadata.attribute-definition.create",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-definition.update",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-definition.status.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-value.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-values.replace",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-values.patch",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-definition.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-definition.usage.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.attribute-value.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-ATTRIBUTE-01",
+        "FR-ATTRIBUTE-02",
+        "FR-ATTRIBUTE-03"
+      ],
+      "journeys": [
+        "SC-03"
+      ],
+      "acceptanceScenarios": [
+        "SC-03"
+      ]
+    },
+    {
+      "id": "selections",
+      "title": "Selectors and saved member lists",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "metadata.member_list.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.adopt_configuration",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.member_list.evaluate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.applicability_relation.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.selection.preview",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.selection.seal",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.selection.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-SELECTION-01",
+        "FR-SELECTION-02",
+        "FR-SELECTION-03",
+        "FR-SELECTION-04"
+      ],
+      "journeys": [
+        "SC-04"
+      ],
+      "acceptanceScenarios": [
+        "SC-04"
+      ]
+    },
+    {
+      "id": "layout",
+      "title": "Populated model layout and classification",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.source.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.review",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.preview",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.replace.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.replace.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.replace.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.activate.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.activate.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.layout.populated.activate.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.calendar.period.set",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.calendar.period.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.authoring.context",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.browse"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "metadata.classification.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "metadata.classify"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        }
+      ],
+      "requirements": [
+        "FR-LAYOUT-01",
+        "FR-LAYOUT-02",
+        "FR-LAYOUT-03"
+      ],
+      "journeys": [
+        "SC-10"
+      ],
+      "acceptanceScenarios": [
+        "SC-10"
+      ]
+    },
+    {
+      "id": "data",
+      "title": "Typed data and supporting detail",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "facts.cell.editability.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.sequence",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.batch",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.text.batch",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.line-detail.replace",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.line-detail.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.adjusted.scan",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.scale",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.adjusted.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.iterate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.numeric.transform",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-DATA-01",
+        "FR-DATA-02",
+        "FR-DATA-03"
+      ],
+      "journeys": [
+        "SC-05",
+        "SC-09"
+      ],
+      "acceptanceScenarios": [
+        "SC-05",
+        "SC-09"
+      ]
+    },
+    {
+      "id": "views",
+      "title": "Saved views and cube reads",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "grid.definition.save",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "views.save"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "grid.definition.delete",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "views.delete"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "grid.definition.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "views.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "grid.definition.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "views.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.aggregate.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.aggregate.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.aggregate.lineage.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.aggregate.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.aggregate.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.aggregate.request",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.aggregate.cancel",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.scan",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.layer-report.scan",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.resolved.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "views.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.resolved.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.resolved.result.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.resolved.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.resolved.binding.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.scenario.compare.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.cube.select",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-VIEW-01",
+        "FR-VIEW-02",
+        "FR-VIEW-03"
+      ],
+      "journeys": [
+        "SC-05",
+        "SC-06"
+      ],
+      "acceptanceScenarios": [
+        "SC-05",
+        "SC-06"
+      ]
+    },
+    {
+      "id": "transfers",
+      "title": "Source preparation and import/export",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "facts.transfer.import.diagnostics.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.import.diagnostics.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.manifest.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.manifest.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.payload.page",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.manifest.attach",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.manifest.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.diagnostics.compile",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.request",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.export.cancel",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.staging.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.slice.copy.prepare",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.slice.copy.status.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.import.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.import.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.transfer.import.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.export.page",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.export"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.begin",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.append",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.csv.append",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.seal",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.cancel",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.preview",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.source.publish",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "facts.import"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        }
+      ],
+      "requirements": [
+        "FR-TRANSFER-01",
+        "FR-TRANSFER-02",
+        "FR-TRANSFER-03"
+      ],
+      "journeys": [
+        "SC-09"
+      ],
+      "acceptanceScenarios": [
+        "SC-09"
+      ]
+    },
+    {
+      "id": "evidence",
+      "title": "Application source evidence",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "source.evidence.collection.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.collection.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.collection.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.collection.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.document.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.document.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.document.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.document.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.record.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.record.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.record.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "source.evidence.record.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-EVIDENCE-01",
+        "FR-EVIDENCE-02"
+      ],
+      "journeys": [
+        "SC-13"
+      ],
+      "acceptanceScenarios": [
+        "SC-13"
+      ]
+    },
+    {
+      "id": "python",
+      "title": "Controlled Python authoring and environment",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "python.environment.register",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "python.environment.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.environment.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "python.environment.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.environment.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.design",
+                  "python.environment.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.environment.authoring.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.design",
+                  "python.environment.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.environment.profile.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "python.environment.manage"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.save",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.design"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.activate",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.test"
+                ]
+              },
+              {
+                "anyAction": [
+                  "rules.publish"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.delete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.inspect"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.inspect"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.build",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.validate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.test",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.test"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.program.run",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-PYTHON-01",
+        "FR-PYTHON-02",
+        "FR-PYTHON-03"
+      ],
+      "journeys": [
+        "SC-06"
+      ],
+      "acceptanceScenarios": [
+        "SC-06"
+      ]
+    },
+    {
+      "id": "calculations",
+      "title": "Rules and calculated members",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "facts.expression.calculate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.calculation.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.calculation.publication.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.calculation.scan",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.run",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.sequence.run",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.sequence.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "rules.expression.sequence.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculated.member.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculated.member.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculated.member.evaluate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculated.member.materialize",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculation.status.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculation.impact.explain",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "calculation.recalculate.request",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.retire",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.run",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.run.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.run.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "rules.run"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.read"
+                ]
+              },
+              {
+                "anyAction": [
+                  "facts.write"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.run.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.rule.run.reconcile",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-CALCULATION-01",
+        "FR-CALCULATION-02",
+        "FR-CALCULATION-03"
+      ],
+      "journeys": [
+        "SC-06",
+        "SC-11"
+      ],
+      "acceptanceScenarios": [
+        "SC-06",
+        "SC-11"
+      ]
+    },
+    {
+      "id": "schedules",
+      "title": "Schedules and delegation",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "execution.delegation.create",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "execution.delegation.revoke",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "execution.delegation.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "execution.delegation.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "schedule.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "schedule.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "schedule.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "schedule.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "schedule.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.run",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.occurrence.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.occurrence.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "python.schedule.occurrence.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-SCHEDULE-01",
+        "FR-SCHEDULE-02"
+      ],
+      "journeys": [
+        "SC-11"
+      ],
+      "acceptanceScenarios": [
+        "SC-11"
+      ]
+    },
+    {
+      "id": "work",
+      "title": "Assignments and workflow",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "application.assignment.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.assignment.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.assignment.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.assignment.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.assignment.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.save",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.activate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.occurrence.start",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.occurrence.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.worklist",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.activity.evidence.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.activity.evidence.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.activity.complete",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.activity.return",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.workflow.occurrence.cancel",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-WORK-01",
+        "FR-WORK-02",
+        "FR-WORK-03",
+        "FR-WORK-04"
+      ],
+      "journeys": [
+        "SC-07"
+      ],
+      "acceptanceScenarios": [
+        "SC-07"
+      ]
+    },
+    {
+      "id": "planning-policy",
+      "title": "Input policy and submission state",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "cube.write.policy.save",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.draft"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.policy.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.draft",
+                  "planning.policy.activate"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.policy.list",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.draft",
+                  "planning.policy.activate"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.policy.activate",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.activate"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.policy.deactivate",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.activate"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.lock",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.submit",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.approve",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.reopen",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "cube.write.scope.worklist",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-PLANNING-01",
+        "FR-PLANNING-02"
+      ],
+      "journeys": [
+        "SC-05"
+      ],
+      "acceptanceScenarios": [
+        "SC-05"
+      ]
+    },
+    {
+      "id": "decisions",
+      "title": "Shared administration decisions",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "application.decision.create",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.decision.replace",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.decision.withdraw",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.decision.read",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.decision.list",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-DECISION-01"
+      ],
+      "journeys": [
+        "SC-13"
+      ],
+      "acceptanceScenarios": [
+        "SC-13"
+      ]
+    },
+    {
+      "id": "operations",
+      "title": "State, receipts and reconstruction",
+      "reviewStatus": "requirements_authored_contracts_mapped_acceptance_not_executed",
+      "functions": [
+        {
+          "scope": "application",
+          "function": "application.state.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "application.enter"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "application.operation.receipt.read",
+          "groupAssignmentAdmission": {
+            "status": "action_gate",
+            "requiresApplicationEntry": true,
+            "allOf": [
+              {
+                "anyAction": [
+                  "planning.policy.draft",
+                  "planning.policy.activate"
+                ]
+              }
+            ],
+            "targetCheckedByHandler": true
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.projections.rebuild",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        },
+        {
+          "scope": "application",
+          "function": "facts.projections.cleanup",
+          "groupAssignmentAdmission": {
+            "status": "unavailable_in_group_model"
+          }
+        }
+      ],
+      "requirements": [
+        "FR-OPERATION-01",
+        "FR-OPERATION-02"
+      ],
+      "journeys": [
+        "SC-12",
+        "SC-14"
+      ],
+      "acceptanceScenarios": [
+        "SC-12",
+        "SC-14"
+      ]
+    }
+  ],
+  "unmappedFunctions": [],
+  "systemConcerns": [
+    {
+      "chapter": "03-information-and-data-model.md",
+      "requirementIds": [
+        "DM-01",
+        "DM-02",
+        "DM-03",
+        "DM-04",
+        "DM-05",
+        "DM-06",
+        "DM-07",
+        "DM-08",
+        "DM-09"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "04-calculation-and-business-semantics.md",
+      "requirementIds": [
+        "CALC-01",
+        "CALC-02",
+        "CALC-03",
+        "CALC-04",
+        "CALC-05",
+        "CALC-06",
+        "CALC-07",
+        "CALC-08",
+        "CALC-09",
+        "CALC-10",
+        "CALC-11"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "05-interaction-and-navigation.md",
+      "requirementIds": [
+        "UX-01",
+        "UX-02",
+        "UX-03",
+        "UX-04",
+        "UX-05",
+        "UX-06",
+        "UX-07",
+        "UX-08",
+        "UX-09",
+        "UX-10",
+        "UX-11",
+        "UX-12",
+        "UX-13",
+        "UX-14"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "06-architecture-and-components.md",
+      "requirementIds": [
+        "ARCH-01",
+        "ARCH-02",
+        "ARCH-03",
+        "ARCH-04",
+        "ARCH-05",
+        "ARCH-06",
+        "ARCH-07"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "07-api-and-program-contracts.md",
+      "requirementIds": [
+        "API-01",
+        "API-02",
+        "API-03",
+        "API-04",
+        "API-05",
+        "API-06",
+        "API-07",
+        "API-08"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "08-security-and-governance.md",
+      "requirementIds": [
+        "SEC-01",
+        "SEC-02",
+        "SEC-03",
+        "SEC-04",
+        "SEC-05",
+        "SEC-06",
+        "SEC-07",
+        "SEC-08",
+        "SEC-09",
+        "SEC-10",
+        "SEC-11",
+        "SEC-12"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "09-processing-and-recovery.md",
+      "requirementIds": [
+        "PROC-01",
+        "PROC-02",
+        "PROC-03",
+        "PROC-04",
+        "PROC-05",
+        "PROC-06",
+        "PROC-07",
+        "PROC-08",
+        "PROC-09",
+        "PROC-10"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "10-integrations-and-extensibility.md",
+      "requirementIds": [
+        "INT-01",
+        "INT-02",
+        "INT-03",
+        "INT-04",
+        "INT-05",
+        "INT-06",
+        "INT-07",
+        "INT-08",
+        "INT-09"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "11-operations-and-deployment.md",
+      "requirementIds": [
+        "OPS-01",
+        "OPS-02",
+        "OPS-03",
+        "OPS-04",
+        "OPS-05",
+        "OPS-06",
+        "OPS-07",
+        "OPS-08",
+        "OPS-09",
+        "OPS-10"
+      ],
+      "status": "normative_acceptance_not_executed"
+    },
+    {
+      "chapter": "12-quality-and-acceptance.md",
+      "requirementIds": [
+        "QA-01",
+        "QA-02",
+        "QA-03",
+        "QA-04",
+        "QA-05",
+        "QA-06",
+        "QA-07",
+        "QA-08",
+        "QA-09",
+        "QA-10"
+      ],
+      "status": "normative_acceptance_not_executed"
+    }
+  ],
+  "acceptanceRecord": "No full exact-source acceptance claimed by this document map; see chapter 14 and the final publication record.",
+  "baselineNativeCreator": "Fresh ARM64 public-source OIDC creator, exact input, private Test, activation/run, source-error correction and database/services/provider restart readback passed. Chapter 14 describes scope; this one journey does not execute every acceptance scenario."
+}

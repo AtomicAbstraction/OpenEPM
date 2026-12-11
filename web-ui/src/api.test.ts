@@ -7,6 +7,7 @@ import {
   readPlatformProgram,
   readProgram,
   readCatalog,
+  readRuntime,
   readSecurityProgram,
   request,
   requestAdmittedProgramEffect,
@@ -19,6 +20,7 @@ import {
 import {
   browserLifecycleSnapshot,
   resetBrowserLifecycleForTests,
+  setBrowserLifecycle,
 } from "./browser-lifecycle";
 import serverContracts from "./server-contract-fixtures.json";
 import { browserIdentityFixture } from "./test-setup";
@@ -592,7 +594,8 @@ describe("presentation API adapter", () => {
     });
   });
 
-  it("rejects successful non-JSON responses as unavailable", async () => {
+  it("rejects malformed operation responses without changing the session state", async () => {
+    setBrowserLifecycle("authenticated");
     vi.stubGlobal(
       "fetch",
       vi
@@ -601,13 +604,100 @@ describe("presentation API adapter", () => {
           new Response("<html>upstream error</html>", { status: 200 }),
         ),
     );
-    await expect(request("/api/session-identity")).rejects.toMatchObject({
+    await expect(request("/api/read", {})).rejects.toMatchObject({
       kind: "unavailable",
       code: "INVALID_RESPONSE_CONTENT",
     });
     expect(browserLifecycleSnapshot()).toMatchObject({
+      state: "authenticated",
+    });
+  });
+
+  it.each([502, 503, 504])(
+    "retains an operation error %s without disabling other work or retrying",
+    async (status) => {
+      setBrowserLifecycle("authenticated");
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            code: "WEB_OPERATION_OUTCOME_UNKNOWN",
+            correlationId: "a".repeat(32),
+            retryable: true,
+            details: { operation: "read" },
+          }),
+          { status },
+        ),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+      await expect(
+        readProgram(
+          { workspaceId: "ws", applicationId: "app" },
+          "metadata.member.select",
+          {
+            dimensionId: "Entity",
+            expression: { kind: "explicit", memberIds: ["A"] },
+          },
+        ),
+      ).rejects.toMatchObject({
+        status,
+        kind: "unavailable",
+        code: "WEB_OPERATION_OUTCOME_UNKNOWN",
+        correlationId: "a".repeat(32),
+        retryable: true,
+        details: { operation: "read" },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(browserLifecycleSnapshot().state).toBe("authenticated");
+    },
+  );
+
+  it("keeps an online network failure local and retains the original exception", async () => {
+    setBrowserLifecycle("authenticated");
+    vi.stubGlobal("navigator", { onLine: true });
+    const error = new TypeError("fetch failed");
+    const fetchMock = vi.fn().mockRejectedValue(error);
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(request("/api/metadata-action", {})).rejects.toBe(error);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(browserLifecycleSnapshot().state).toBe("authenticated");
+  });
+
+  it("does not treat a failed runtime build probe as failed session verification", async () => {
+    setBrowserLifecycle("authenticated");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            code: "WEB_OPERATION_OUTCOME_UNKNOWN",
+          }),
+          { status: 503 },
+        ),
+      ),
+    );
+    await expect(readRuntime()).rejects.toMatchObject({ status: 503 });
+    expect(browserLifecycleSnapshot().state).toBe("authenticated");
+  });
+
+  it("keeps a browser identity mismatch global even when an operation reports it", async () => {
+    setBrowserLifecycle("authenticated");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            code: "BROWSER_IDENTITY_CHANGED",
+          }),
+          { status: 409 },
+        ),
+      ),
+    );
+    await expect(request("/api/read", {})).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(browserLifecycleSnapshot()).toMatchObject({
       state: "unavailable",
-      reason: "INVALID_RESPONSE_CONTENT",
+      reason: "BROWSER_IDENTITY_CHANGED",
     });
   });
 

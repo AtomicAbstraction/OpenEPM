@@ -50,12 +50,11 @@ it("previews a named starter as an unassigned role", () => {
       selectedRoleId=""
       editable
       locked={false}
+      onChoose={vi.fn()}
       onPreview={change}
     />,
   );
-  fireEvent.change(screen.getByLabelText("Starter role template"), {
-    target: { value: "data-reader" },
-  });
+  fireEvent.click(screen.getByRole("radio", { name: "Reader II" }));
   fireEvent.click(screen.getByRole("button", { name: "Preview starter role" }));
   expect(change).toHaveBeenCalledWith({
     op: "adoptRoleTemplate",
@@ -73,13 +72,16 @@ it("shows the currently adopted version and current local overrides on update", 
       selectedRoleId="analyst"
       editable
       locked={false}
+      onChoose={vi.fn()}
       onPreview={change}
     />,
   );
   expect(
     screen.getByText("Reader template · adopted version 1"),
   ).toBeInTheDocument();
-  expect(screen.getByText("Locally removed · facts.read")).toBeInTheDocument();
+  expect(
+    screen.getByText("Locally removed · Read planning data"),
+  ).toBeInTheDocument();
   fireEvent.click(
     screen.getByRole("button", { name: "Preview template update" }),
   );
@@ -117,6 +119,8 @@ it("requires a matching server review and displays the resulting role", () => {
     screen.getByText("Regional analyst · Reader II template version 2"),
   ).toBeInTheDocument();
   expect(
-    screen.getByText("Actions after adoption · application.enter, views.read"),
+    screen.getByText(
+      "Actions after adoption · Open the application, Read saved view definitions",
+    ),
   ).toBeInTheDocument();
 });

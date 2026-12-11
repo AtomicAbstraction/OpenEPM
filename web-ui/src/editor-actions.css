@@ -1,0 +1,34 @@
+.editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 8px 0;
+  border-top: 1px solid #bccbe0;
+  background: var(--surface, #fff);
+}
+.editor-actions > button {
+  margin: 0;
+}
+/* These borders need clipping, not an invisible scrolling ancestor. Actual
+   grids retain their own bounded scrollers. */
+:is(
+  .metadata-workbook,
+  .metadata-primary-pane,
+  .metadata-inspector,
+  .catalog-list-detail
+):has(.editor-action-scope > .editor-actions) {
+  overflow: clip;
+}
+@media (min-width: 760px) and (min-height: 600px) {
+  .editor-action-scope > .editor-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 3;
+  }
+  .editor-action-scope:has(> .editor-actions)
+    :is(input, select, textarea, button, summary, [tabindex]) {
+    scroll-margin-bottom: 76px;
+  }
+}

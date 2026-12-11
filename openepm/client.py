@@ -43,8 +43,10 @@ class EpmClient:
         """Read full discovery or an explicit summary/bounded contract page.
 
         ``discovery={"view": "summary"}`` starts compact onboarding. For a
-        page use ``view=functions`` with family/function and an optional limit;
-        return its ``discovery.next`` as ``after`` with the same query. Every
+        page use ``view=functions`` with family/function and an optional limit.
+        A page may return fewer functions than the requested limit to stay
+        within the response-byte budget; return its ``discovery.next`` as
+        ``after`` with the same query. Every
         call rechecks current authority, and stale continuations must restart.
         """
         arguments={} if application is None else application.to_wire()

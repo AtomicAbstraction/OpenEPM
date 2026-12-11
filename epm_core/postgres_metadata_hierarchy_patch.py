@@ -9,6 +9,8 @@ import json
 import re
 import time
 
+from openepm._hierarchy_identity import hierarchy_identifier, hierarchy_identifier_schema
+
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
@@ -17,7 +19,9 @@ from .persistence_contract import ApplicationScope
 from .postgres_access import PostgresAccessChecker, VerifiedIdentity
 from .postgres_connection import connect_postgres
 from .postgres_numeric_store import PostgresNumericFactStore
-from .postgres_hierarchies import resolve_hierarchy, graph_members, insert_relationship
+from .postgres_hierarchies import (
+    resolve_hierarchy, graph_members, insert_relationship,
+)
 
 
 PREVIEW='metadata.hierarchy.relationships.preview'
@@ -72,9 +76,11 @@ def _compile(program,function,*,token):
         raise ValueError('HIERARCHY_PATCH_ARGUMENTS_INVALID')
     require_state_token(args['expectedHierarchyStateToken'],
       error='HIERARCHY_PATCH_STATE_TOKEN_INVALID')
-    if 'hierarchyId' in args and (not isinstance(args['hierarchyId'],str)
-      or _ID.fullmatch(args['hierarchyId']) is None):
-        raise ValueError('HIERARCHY_PATCH_ARGUMENTS_INVALID')
+    if 'hierarchyId' in args:
+      try:
+        hierarchy_identifier(args['hierarchyId'])
+      except ValueError as error:
+        raise ValueError('HIERARCHY_PATCH_ARGUMENTS_INVALID') from error
     normalized=[];seen=set()
     for change in changes:
       if not isinstance(change,dict) or change.get('action') not in (
@@ -347,12 +353,12 @@ def program_contract(function):
         obj({'action': {'const': 'Create'}, 'relationshipId': identifier,
             'parentMemberId': identifier, 'childMemberId': identifier}),
         obj({'action': {'enum': ['Activate', 'Deactivate']}, 'relationshipId': identifier})]}}
-    fields = {'dimensionId': identifier, 'hierarchyId': identifier,
+    fields = {'dimensionId': identifier, 'hierarchyId': hierarchy_identifier_schema(),
         'changes': changes, 'expectedMetadataRevision': count,
         'expectedHierarchyStateToken': token}
     required = ['dimensionId', 'changes', 'expectedMetadataRevision', 'expectedHierarchyStateToken']
     opaque_preview = {'type': 'string', 'minLength': 1}
-    published = {'hierarchyId': identifier, 'metadataRevision': count,
+    published = {'hierarchyId': hierarchy_identifier_schema(), 'metadataRevision': count,
         'graphDigest': token, 'closureDigest': token,
         'memberCount': count, 'edgeCount': count, 'closureCount': count,
         'affectedPathCount': count, 'affectedRelationshipIds': {'type': 'array',

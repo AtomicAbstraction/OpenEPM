@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { authorizationActionLabel } from "./authorization-display";
 import type {
   Change,
   Configuration,
@@ -72,15 +73,18 @@ export function StarterRoleTemplates({
   selectedRoleId,
   editable,
   locked,
+  onChoose,
   onPreview,
 }: {
   config: Configuration;
   selectedRoleId: string;
   editable: boolean;
   locked: boolean;
+  onChoose: () => void;
   onPreview: (change: Change) => void;
 }) {
   const [choice, setChoice] = useState("");
+  const choicesId = useId();
   const role = config.roles.find((r) => r.roleId === selectedRoleId);
   const origin = role?.templateOrigin;
   const templates = config.roleTemplates || [];
@@ -102,40 +106,76 @@ export function StarterRoleTemplates({
   if (role && !origin)
     return <p>This role is managed independently of starter templates.</p>;
   return (
-    <section aria-label="Starter role templates">
+    <section
+      className="starter-role-templates"
+      aria-label="Starter role templates"
+    >
       {origin ? (
         <p>
           {origin.upstreamName} template · adopted version {origin.version}
         </p>
       ) : (
-        <label className="form-field">
-          Starter role template
-          <select
-            value={choice}
-            disabled={locked}
-            onChange={(e) => setChoice(e.target.value)}
-          >
-            <option value="">Choose a starter role</option>
-            {templates.map((t) => (
-              <option key={t.templateId} value={t.templateId}>
-                {t.name}
-              </option>
-            ))}
-          </select>
-        </label>
+        <fieldset className="starter-role-choices" disabled={locked}>
+          <legend>Choose a starter role</legend>
+          {templates.map((template) => (
+            <div className="starter-role-option" key={template.templateId}>
+              <label>
+                <input
+                  type="radio"
+                  name={choicesId}
+                  checked={choice === template.templateId}
+                  aria-describedby={`${choicesId}-${template.templateId}`}
+                  onChange={() => {
+                    onChoose();
+                    setChoice(template.templateId);
+                  }}
+                />
+                <strong>{template.name}</strong>
+              </label>
+              <div id={`${choicesId}-${template.templateId}`}>
+                <ul>
+                  {template.actions.map((action) => (
+                    <li key={action}>{authorizationActionLabel(action)}</li>
+                  ))}
+                </ul>
+                {!template.actions.every((action) => allowed.has(action)) && (
+                  <p>Outside your delegation</p>
+                )}
+              </div>
+            </div>
+          ))}
+        </fieldset>
+      )}
+      {!origin && !selected && editable && (
+        <button type="button" disabled>
+          Preview starter role
+        </button>
       )}
       {selected && (
         <>
-          <p>
-            {selected.name} · version {selected.version}
-          </p>
-          <p>Template actions · {selected.actions.join(", ")}</p>
+          {origin && (
+            <p>
+              {selected.name} · version {selected.version}
+            </p>
+          )}
+          {origin && (
+            <p>
+              Template actions ·{" "}
+              {selected.actions.map(authorizationActionLabel).join(", ")}
+            </p>
+          )}
           {origin?.nameOverridden && <p>Local role name · {role?.name}</p>}
           {origin && origin.addedActions.length > 0 && (
-            <p>Locally added · {origin.addedActions.join(", ")}</p>
+            <p>
+              Locally added ·{" "}
+              {origin.addedActions.map(authorizationActionLabel).join(", ")}
+            </p>
           )}
           {origin && origin.removedActions.length > 0 && (
-            <p>Locally removed · {origin.removedActions.join(", ")}</p>
+            <p>
+              Locally removed ·{" "}
+              {origin.removedActions.map(authorizationActionLabel).join(", ")}
+            </p>
           )}
           {editable && (!origin || origin.version < selected.version) && (
             <>
@@ -170,7 +210,7 @@ export function ReviewedTemplateSummary({
   item: ReviewedRoleTemplate;
 }) {
   return (
-    <section aria-label="Reviewed starter role">
+    <section aria-label="Starter role changes">
       <p>
         {item.name} · {item.origin.upstreamName} template version{" "}
         {item.origin.version}
@@ -178,12 +218,21 @@ export function ReviewedTemplateSummary({
       {item.priorVersion !== null && (
         <p>Previously adopted version · {item.priorVersion}</p>
       )}
-      <p>Actions after adoption · {item.actions.join(", ")}</p>
+      <p>
+        Actions after adoption ·{" "}
+        {item.actions.map(authorizationActionLabel).join(", ")}
+      </p>
       {item.addedActions.length > 0 && (
-        <p>Actions added · {item.addedActions.join(", ")}</p>
+        <p>
+          Actions added ·{" "}
+          {item.addedActions.map(authorizationActionLabel).join(", ")}
+        </p>
       )}
       {item.removedActions.length > 0 && (
-        <p>Actions removed · {item.removedActions.join(", ")}</p>
+        <p>
+          Actions removed ·{" "}
+          {item.removedActions.map(authorizationActionLabel).join(", ")}
+        </p>
       )}
       {item.priorVersion === null && (
         <p>Group access requires a separate scoped assignment.</p>

@@ -8,7 +8,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .keycloak_directory import (
-    DIRECTORY_DESCRIPTION_LIMITS, IDENTIFIER, USERNAME, KeycloakDirectory, directory_description_attributes,
+    DIRECTORY_DESCRIPTION_LIMITS, IDENTIFIER, USERNAME, KeycloakDirectory, KeycloakDirectoryError, directory_description_attributes,
     validate_temporary_password,
 )
 from .postgres_access import VerifiedIdentity
@@ -293,6 +293,7 @@ def directory_write_contract(function: str) -> dict:
                     "Update user descriptions" if user else "Update group descriptions",
                     subject_binding if user else group_binding)
         semantic.append("Supply descriptive values without leading or trailing whitespace or NUL characters.")
+        semantic.append("Display names cannot contain control characters under the database character classification. Descriptions may contain line breaks.")
     elif function in (USER_STATUS, GROUP_STATUS):
         user = function == USER_STATUS
         arguments = {**(subject if user else group), "status": active}
@@ -496,6 +497,20 @@ class PostgresIdentityDirectory:
                     # Deterministic input errors must precede receipt creation
                     # and the local session cutoff for provider-side effects.
                     _validate_write_arguments(function, arguments)
+                    if function in _DESCRIPTION_ERROR:
+                        # Match the identity display constraint in the database's
+                        # own locale, before retaining a new receipt or changing
+                        # the provider. Python/JS character classes can differ.
+                        valid = db.execute("""SELECT %s::text !~ '[[:cntrl:]]'
+                            AS valid_display_name""", (arguments['displayName'],)
+                        ).fetchone()['valid_display_name']
+                        if not valid:
+                            if previous is not None:
+                                # An older Pending request may already have
+                                # changed the provider. Never call it unapplied.
+                                raise KeycloakDirectoryError(
+                                    'DIRECTORY_DISPLAY_NAME_OUTCOME_UNKNOWN')
+                            raise ValueError('DIRECTORY_DISPLAY_NAME_INVALID')
                     membership_change = function in (
                         MEMBERSHIP_SET, USER_STATUS, GROUP_STATUS, DIRECTORY_RECONCILE)
                     if membership_change:
@@ -524,13 +539,13 @@ class PostgresIdentityDirectory:
                              function_name,status,result)
                             VALUES (%s,%s,%s,%s,'Pending','{}'::jsonb)""",
                             (idempotency_key, digest, actor_digest, function))
-                    self._pre_fence_session_authority(
+                    own_session_fence = self._pre_fence_session_authority(
                         db, function=function, arguments=arguments)
                 password_started = function == USER_PASSWORD
                 result = self._apply(function, arguments, marker)
                 with db.transaction():
                     PostgresPlatformProvisioner._require_operator(
-                        db, self.identity)
+                        db, self.identity, own_session_fence=own_session_fence)
                     previous = db.execute("""SELECT command_digest,actor_digest,
                         result,status FROM epm.platform_operation_receipt
                         WHERE operation_id=%s""",
@@ -629,7 +644,7 @@ class PostgresIdentityDirectory:
                 return result
 
     def _pre_fence_session_authority(self, db, *, function: str,
-                                     arguments: dict) -> None:
+                                     arguments: dict):
         """Revoke stale bearer authority before an external Keycloak effect.
 
         Keycloak session mutation and PostgreSQL projection cannot share one
@@ -645,27 +660,58 @@ class PostgresIdentityDirectory:
             subject_id = arguments["subjectId"]
         elif function == MEMBERSHIP_SET:
             subject_id = arguments["subjectId"]
+        self_target = (self.directory_issuer == self.identity.issuer
+                       and self.identity.issued_at is not None
+                       and subject_id == self.identity.subject_id)
+        if (function == GROUP_STATUS and arguments["status"] == "Inactive"
+                and self.directory_issuer == self.identity.issuer
+                and self.identity.issued_at is not None):
+            self_target = db.execute('''SELECT EXISTS (SELECT 1
+                FROM epm.identity_group_membership_state WHERE issuer=%s
+                AND subject_id=%s AND group_id=%s AND active) AS affected''',
+                (self.identity.issuer, self.identity.subject_id,
+                 arguments['groupId'])).fetchone()['affected']
+        if self_target:
+            # Recheck after taking the row lock: otherwise an independent
+            # revocation between initial admission and this UPDATE could be
+            # overwritten and incorrectly attributed to our own operation.
+            db.execute('''SELECT subject_id FROM epm.identity_user_directory_state
+                WHERE issuer=%s AND subject_id=%s FOR UPDATE''',
+                (self.identity.issuer, self.identity.subject_id)).fetchone()
+            PostgresPlatformProvisioner._require_operator(db, self.identity)
         if subject_id is not None:
             changed = db.execute("""UPDATE epm.identity_user_directory_state
                 SET tokens_valid_after=greatest(tokens_valid_after,
                     extract(epoch FROM clock_timestamp())::bigint),
                     updated_at=transaction_timestamp()
-                WHERE issuer=%s AND subject_id=%s""",
-                (self.directory_issuer, subject_id)).rowcount
-            if changed != 1:
+                WHERE issuer=%s AND subject_id=%s
+                RETURNING xmin::text AS row_version""",
+                (self.directory_issuer, subject_id)).fetchone()
+            if changed is None:
                 raise ValueError(
                     "DIRECTORY_USER_REVOCATION_PROJECTION_UNAVAILABLE")
-            return
+            if self_target:
+                from .postgres_platform_provision import _DirectorySessionFence
+                return _DirectorySessionFence(self.identity, changed['row_version'])
+            return None
         if function == GROUP_STATUS and arguments["status"] == "Inactive":
-            db.execute("""UPDATE epm.identity_user_directory_state u
+            changed = db.execute("""WITH revoked AS (
+                UPDATE epm.identity_user_directory_state u
                 SET tokens_valid_after=greatest(u.tokens_valid_after,
                     extract(epoch FROM clock_timestamp())::bigint),
                     updated_at=transaction_timestamp()
                 WHERE u.issuer=%s AND EXISTS (SELECT 1
                   FROM epm.identity_group_membership_state m
                   WHERE m.issuer=u.issuer AND m.subject_id=u.subject_id
-                    AND m.group_id=%s AND m.active)""",
-                (self.directory_issuer, arguments["groupId"]))
+                    AND m.group_id=%s AND m.active)
+                RETURNING u.subject_id,u.xmin::text AS row_version)
+                SELECT row_version FROM revoked WHERE subject_id=%s""",
+                (self.directory_issuer, arguments["groupId"],
+                 self.identity.subject_id)).fetchone()
+            if self_target and changed is not None:
+                from .postgres_platform_provision import _DirectorySessionFence
+                return _DirectorySessionFence(self.identity, changed['row_version'])
+        return None
 
     def _record_current_state(self, db, *, function: str,
                               arguments: dict, result: dict) -> dict:

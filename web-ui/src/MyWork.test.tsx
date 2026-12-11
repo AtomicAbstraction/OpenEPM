@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import axe from "axe-core";
 import { useLayoutEffect, useRef } from "react";
+import { ViewMemoryProvider } from "./view-memory";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   MyWork,
@@ -16,6 +17,159 @@ import {
 } from "./MyWork";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("shows the first validated work page while preserving incomplete-search semantics", async () => {
+  let finish!: (response: Response) => void;
+  const continuation = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const first = {
+    occurrenceId: "first",
+    activityId: "prepare",
+    name: "Prepare regional forecast",
+    flowId: "regional-plan",
+  };
+  const last = {
+    occurrenceId: "last",
+    activityId: "review",
+    name: "Review final consolidation",
+    flowId: "close",
+  };
+  const fetchWork = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        result: {
+          items: [first],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: {
+            afterOccurrenceId: "first",
+            afterActivityId: "prepare",
+          },
+        },
+      }),
+    )
+    .mockReturnValueOnce(continuation);
+  vi.stubGlobal("fetch", fetchWork);
+  const open = vi.fn();
+  render(
+    <MyWork
+      app={{ ...scope, name: "Plan", status: "Active" }}
+      catalog={nativeWaitingCatalog}
+      open={open}
+    />,
+  );
+  const activity = await screen.findByRole("button", {
+    name: "Open activity Prepare regional forecast",
+  });
+  expect(
+    screen.getByText("Loading remaining work… Counts show loaded activities."),
+  ).toBeVisible();
+  expect(screen.queryByText("No work waiting on dependencies")).toBeNull();
+  expect(screen.getByText("Still loading waiting activities…")).toBeVisible();
+  fireEvent.click(activity);
+  expect(open).toHaveBeenCalledWith("flows", {
+    ...scope,
+    occurrenceId: "first",
+    activityId: "prepare",
+  });
+  fireEvent.change(screen.getByLabelText("Find an activity"), {
+    target: { value: "consolidation" },
+  });
+  expect(screen.queryByText("No work is currently ready")).toBeNull();
+  expect(screen.getByText("Still loading ready activities…")).toBeVisible();
+  await act(async () =>
+    finish(
+      Response.json({
+        result: {
+          items: [last],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  expect(
+    await screen.findByRole("button", {
+      name: "Open activity Review final consolidation",
+    }),
+  ).toBeVisible();
+  expect(
+    screen.queryByText(
+      "Loading remaining work… Counts show loaded activities.",
+    ),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Ready 1" })).toBeVisible();
+  expect(fetchWork).toHaveBeenCalledTimes(2);
+});
+
+it.each(["denied", "duplicate"])(
+  "withdraws the provisional page when continuation is %s",
+  async (failure) => {
+    let finish!: (response: Response) => void;
+    const continuation = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const item = {
+      occurrenceId: "first",
+      activityId: "prepare",
+      name: "Prepare forecast",
+      flowId: "forecast",
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(
+          Response.json({
+            result: {
+              items: [item],
+              blockedItems: [],
+              waitingItems: [],
+              nextCursor: {
+                afterOccurrenceId: "first",
+                afterActivityId: "prepare",
+              },
+            },
+          }),
+        )
+        .mockReturnValueOnce(continuation),
+    );
+    render(
+      <MyWork
+        app={{ ...scope, name: "Plan", status: "Active" }}
+        catalog={nativeWaitingCatalog}
+        open={vi.fn()}
+      />,
+    );
+    await screen.findByRole("button", {
+      name: "Open activity Prepare forecast",
+    });
+    await act(async () =>
+      finish(
+        failure === "denied"
+          ? Response.json({ error: "AccessDenied" }, { status: 403 })
+          : Response.json({
+              result: {
+                items: [item],
+                blockedItems: [],
+                waitingItems: [],
+                nextCursor: null,
+              },
+            }),
+      ),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Retry worklist" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Open activity Prepare forecast" }),
+    ).toBeNull();
+    expect(screen.queryByText("No work is currently ready")).toBeNull();
+  },
+);
 
 const scope = { workspaceId: "ws", applicationId: "app" };
 
@@ -38,6 +192,532 @@ const nativeWaitingCatalog = {
     },
   },
 };
+
+it("distinguishes repeated activity names by recorded run context and opens the exact run", async () => {
+  const items = [
+    {
+      occurrenceId: "1".repeat(32),
+      occurrenceStartedAt: "2026-11-28T09:15:00+00:00",
+    },
+    {
+      occurrenceId: "2".repeat(32),
+      occurrenceStartedAt: "2026-11-29T14:30:00+00:00",
+    },
+  ].map((run) => ({
+    ...run,
+    activityId: "review",
+    name: "Review forecast",
+    flowId: "regional-plan",
+    flowName: "Northern Europe personnel forecast",
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      Response.json({
+        result: { items, blockedItems: [], waitingItems: [], nextCursor: null },
+      }),
+    ),
+  );
+  const open = vi.fn();
+  render(
+    <MyWork
+      app={{ ...scope, name: "Plan", status: "Active" }}
+      catalog={nativeWaitingCatalog}
+      open={open}
+    />,
+  );
+  const choices = await screen.findAllByRole("button", {
+    name: "Open activity Review forecast",
+  });
+  expect(choices).toHaveLength(2);
+  const rows = choices.map((button) => button.closest("article")!);
+  expect(
+    rows.map((row) => row.querySelector("time")?.getAttribute("datetime")),
+  ).toEqual(items.map((item) => item.occurrenceStartedAt));
+  expect(choices[0]).toHaveAccessibleDescription(/Run started.*2026/);
+  expect(choices[0].getAttribute("aria-describedby")).not.toBe(
+    choices[1].getAttribute("aria-describedby"),
+  );
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "Northern Europe" },
+  });
+  expect(
+    screen.getAllByRole("button", {
+      name: "Open activity Review forecast",
+    }),
+  ).toHaveLength(2);
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "2026-11-29" },
+  });
+  const chosen = screen.getByRole("button", {
+    name: "Open activity Review forecast",
+  });
+  expect(chosen.closest("article")?.querySelector("time")).toHaveAttribute(
+    "datetime",
+    items[1].occurrenceStartedAt,
+  );
+  fireEvent.click(chosen);
+  expect(open).toHaveBeenCalledWith("flows", {
+    ...scope,
+    occurrenceId: items[1].occurrenceId,
+    activityId: "review",
+  });
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: items[0].occurrenceId },
+  });
+  expect(
+    screen
+      .getByRole("button", {
+        name: "Open activity Review forecast",
+      })
+      .closest("article")
+      ?.querySelector("time"),
+  ).toHaveAttribute("datetime", items[0].occurrenceStartedAt);
+});
+
+it.each([
+  { flowName: "" },
+  { flowName: 42 },
+  { occurrenceStartedAt: "not a date" },
+  { occurrenceStartedAt: "2026-11-29T10:00:00" },
+])("rejects malformed supplied run context %j", async (invalid) => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      Response.json({
+        result: {
+          items: [
+            {
+              occurrenceId: "1".repeat(32),
+              activityId: "review",
+              name: "Review",
+              flowId: "plan",
+              ...invalid,
+            },
+          ],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  await expect(
+    readCompleteWorkflowWorklist(scope, undefined, { includeWaiting: true }),
+  ).rejects.toThrow("invalid run context");
+});
+
+it("does not replace a new application's work with a late continuation", async () => {
+  let finish!: (response: Response) => void;
+  const continuation = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  const item = {
+    occurrenceId: "first",
+    activityId: "prepare",
+    name: "Old application work",
+    flowId: "forecast",
+  };
+  const fetchWork = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({
+        result: {
+          items: [item],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: {
+            afterOccurrenceId: "first",
+            afterActivityId: "prepare",
+          },
+        },
+      }),
+    )
+    .mockReturnValueOnce(continuation)
+    .mockResolvedValueOnce(
+      Response.json({
+        result: {
+          items: [{ ...item, name: "New application work" }],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    );
+  vi.stubGlobal("fetch", fetchWork);
+  const tree = (applicationId: string) => (
+    <MyWork
+      app={{ ...scope, applicationId, name: "Plan", status: "Active" }}
+      catalog={nativeWaitingCatalog}
+      open={vi.fn()}
+    />
+  );
+  const view = render(tree("app"));
+  await screen.findByRole("button", {
+    name: "Open activity Old application work",
+  });
+  view.rerender(tree("other"));
+  await screen.findByRole("button", {
+    name: "Open activity New application work",
+  });
+  await act(async () =>
+    finish(
+      Response.json({
+        result: {
+          items: [
+            {
+              ...item,
+              occurrenceId: "last",
+              name: "Late old application work",
+            },
+          ],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  expect(
+    screen.getByRole("button", { name: "Open activity New application work" }),
+  ).toBeVisible();
+  expect(screen.queryByText("Late old application work")).toBeNull();
+  expect(screen.queryByText("Old application work")).toBeNull();
+});
+
+it("waits for complete work before declaring a returning activity missing", async () => {
+  const origin = {
+    occurrenceId: "origin",
+    activityId: "review",
+    name: "Review regional forecast",
+    flowId: "forecast",
+  };
+  let finish!: (response: Response) => void;
+  const continuation = new Promise<Response>((resolve) => {
+    finish = resolve;
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(
+        Response.json({
+          result: {
+            items: [origin],
+            blockedItems: [],
+            waitingItems: [],
+            nextCursor: null,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          result: {
+            items: [
+              {
+                ...origin,
+                occurrenceId: "earlier",
+                name: "Prepare regional forecast",
+              },
+            ],
+            blockedItems: [],
+            waitingItems: [],
+            nextCursor: {
+              afterOccurrenceId: "earlier",
+              afterActivityId: "review",
+            },
+          },
+        }),
+      )
+      .mockReturnValueOnce(continuation),
+  );
+  const tree = (visible: boolean) => (
+    <ViewMemoryProvider identity="alice">
+      {visible && (
+        <MyWork
+          app={{ ...scope, name: "Plan", status: "Active" }}
+          catalog={nativeWaitingCatalog}
+          open={vi.fn()}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree(true));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Open activity Review regional forecast",
+    }),
+  );
+  view.rerender(tree(false));
+  view.rerender(tree(true));
+  await screen.findByRole("button", {
+    name: "Open activity Prepare regional forecast",
+  });
+  expect(
+    screen.queryByText(
+      "The activity you opened is no longer in your current worklist.",
+    ),
+  ).toBeNull();
+  await act(async () =>
+    finish(
+      Response.json({
+        result: {
+          items: [origin],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", {
+        name: "Open activity Review regional forecast",
+      }),
+    ).toHaveFocus(),
+  );
+});
+
+it("restores the filtered queue through fresh reads and finds the originating activity on its current page", async () => {
+  let items = Array.from({ length: 51 }, (_, i) => ({
+    occurrenceId: `occurrence-${i}`,
+    activityId: "review",
+    name: `Review forecast ${i}`,
+    flowId: "forecast",
+  }));
+  const fetchWork = vi.fn(async () =>
+    Response.json({
+      result: { items, blockedItems: [], waitingItems: [], nextCursor: null },
+    }),
+  );
+  vi.stubGlobal("fetch", fetchWork);
+  const tree = (visible: boolean) => (
+    <ViewMemoryProvider identity="alice">
+      {visible && (
+        <MyWork
+          app={{ ...scope, name: "Plan", status: "Active" }}
+          catalog={nativeWaitingCatalog}
+          open={vi.fn()}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree(true));
+  await screen.findByRole("button", {
+    name: "Open activity Review forecast 0",
+  });
+  fireEvent.change(screen.getByLabelText("Find an activity"), {
+    target: { value: "forecast" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Ready 51" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Next ready activities" }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open activity Review forecast 50" }),
+  );
+  view.rerender(tree(false));
+  items = [
+    { ...items[50], name: "Review forecast 50 revised" },
+    ...items.slice(0, 50),
+  ];
+  view.rerender(tree(true));
+  expect(screen.getByLabelText("Find an activity")).toHaveValue("forecast");
+  const current = await screen.findByRole("button", {
+    name: "Open activity Review forecast 50 revised",
+  });
+  await waitFor(() => expect(current).toHaveFocus());
+  expect(screen.getByRole("button", { name: "Ready 51" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "1–50 of 51 ready activities",
+  );
+  expect(fetchWork).toHaveBeenCalledTimes(2);
+});
+
+it.each(["missing", "waiting"] as const)(
+  "keeps the queue filter and explains an originating activity that is now %s",
+  async (result) => {
+    const row = {
+      occurrenceId: "occurrence",
+      activityId: "review",
+      name: "Review forecast",
+      flowId: "forecast",
+    };
+    let returning = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json({
+          result: {
+            items: returning ? [] : [row],
+            blockedItems: [],
+            waitingItems:
+              returning && result === "waiting"
+                ? [{ ...row, reason: "DependencyPending" }]
+                : [],
+            nextCursor: null,
+          },
+        }),
+      ),
+    );
+    const tree = (visible: boolean) => (
+      <ViewMemoryProvider identity="alice">
+        {visible && (
+          <MyWork
+            app={{ ...scope, name: "Plan", status: "Active" }}
+            catalog={nativeWaitingCatalog}
+            open={vi.fn()}
+          />
+        )}
+      </ViewMemoryProvider>
+    );
+    const view = render(tree(true));
+    await screen.findByRole("button", {
+      name: "Open activity Review forecast",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Ready 1" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Open activity Review forecast" }),
+    );
+    view.rerender(tree(false));
+    returning = true;
+    view.rerender(tree(true));
+    await screen.findByText(
+      result === "waiting"
+        ? "The activity you opened is no longer in this filtered list. Your filters are unchanged."
+        : "The activity you opened is no longer in your current worklist.",
+    );
+    expect(screen.getByRole("heading", { name: "My Work" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Ready 0" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Open activity Review forecast" }),
+    ).toBeNull();
+  },
+);
+
+it("does not steal focus when the user starts searching during a delayed return read", async () => {
+  const row = {
+    occurrenceId: "occurrence",
+    activityId: "review",
+    name: "Review forecast",
+    flowId: "forecast",
+  };
+  const response = () =>
+    Response.json({
+      result: {
+        items: [row],
+        blockedItems: [],
+        waitingItems: [],
+        nextCursor: null,
+      },
+    });
+  let finish!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValueOnce(response())
+      .mockImplementationOnce(
+        () =>
+          new Promise((done) => {
+            finish = done;
+          }),
+      ),
+  );
+  const tree = (visible: boolean) => (
+    <ViewMemoryProvider identity="alice">
+      {visible && (
+        <MyWork
+          app={{ ...scope, name: "Plan", status: "Active" }}
+          catalog={nativeWaitingCatalog}
+          open={vi.fn()}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree(true));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Open activity Review forecast",
+    }),
+  );
+  view.rerender(tree(false));
+  view.rerender(tree(true));
+  const search = screen.getByLabelText("Find an activity");
+  fireEvent.pointerDown(search);
+  search.focus();
+  fireEvent.change(search, { target: { value: "Review" } });
+  await act(async () => finish(response()));
+  expect(
+    await screen.findByRole("button", {
+      name: "Open activity Review forecast",
+    }),
+  ).not.toHaveFocus();
+  expect(search).toHaveFocus();
+});
+
+it("isolates remembered queue choices when current read authority changes", async () => {
+  const row = {
+    occurrenceId: "occurrence",
+    activityId: "review",
+    name: "Review forecast",
+    flowId: "forecast",
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        result: {
+          items: [row],
+          blockedItems: [],
+          waitingItems: [],
+          nextCursor: null,
+        },
+      }),
+    ),
+  );
+  const tree = (visible: boolean, security = 1) => (
+    <ViewMemoryProvider identity="alice">
+      {visible && (
+        <MyWork
+          app={{ ...scope, name: "Plan", status: "Active" }}
+          catalog={{
+            ...nativeWaitingCatalog,
+            revisions: { ...nativeWaitingCatalog.revisions, security },
+          }}
+          open={vi.fn()}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(tree(true));
+  await screen.findByRole("button", { name: "Open activity Review forecast" });
+  fireEvent.change(screen.getByLabelText("Find an activity"), {
+    target: { value: "forecast" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Ready 1" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open activity Review forecast" }),
+  );
+  view.rerender(tree(false));
+  view.rerender(tree(true, 2));
+  expect(screen.getByLabelText("Find an activity")).toHaveValue("");
+  await screen.findByRole("button", { name: "All 1" });
+  expect(screen.getByRole("button", { name: "All 1" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(
+    screen.getByRole("button", { name: "Open activity Review forecast" }),
+  ).not.toHaveFocus();
+});
 
 it("keeps pagination focus on the boundary and opens the exact activity from the new page", async () => {
   const open = vi.fn();
@@ -661,9 +1341,9 @@ it("presents populated ready and waiting work with semantic keyboard controls", 
     />,
   );
   await screen.findByText("Prepare forecast");
-  expect(screen.getByText("Ready for your action")).toBeInTheDocument();
+  expect(screen.queryByText("Ready for your action")).toBeNull();
   await screen.findByText("Waiting on an earlier workflow dependency");
-  expect(screen.queryByText("forecast-flow")).not.toBeInTheDocument();
+  expect(screen.getByText("forecast-flow")).toBeInTheDocument();
   expect(screen.queryByText("prepare")).not.toBeInTheDocument();
   expect(screen.queryByText("2".repeat(32))).not.toBeInTheDocument();
   expect(screen.queryByText("review")).not.toBeInTheDocument();

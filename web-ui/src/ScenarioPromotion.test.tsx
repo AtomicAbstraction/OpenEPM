@@ -204,7 +204,6 @@ async function review() {
   choose();
   fireEvent.click(screen.getByRole("button", { name: "Prepare copy review" }));
   await screen.findByLabelText("Scenario copy review");
-  fireEvent.click(screen.getByRole("checkbox"));
 }
 
 const pickerCatalog = {
@@ -413,9 +412,7 @@ it("chooses named members in the shared picker and prepares their exact IDs and 
     fireEvent.click(
       dialog.getByRole("button", { name: new RegExp(`^${name}`) }),
     );
-    fireEvent.click(
-      dialog.getByRole("button", { name: "Add selected member" }),
-    );
+
     fireEvent.click(dialog.getByRole("button", { name: "Apply selection" }));
     expect(
       screen.getByRole("button", { name: `Change ${label}, ${name}` }),
@@ -443,7 +440,7 @@ it("chooses named members in the shared picker and prepares their exact IDs and 
   expect(
     review.getByText(/Source Working forecast; destination Approved forecast/),
   ).toBeVisible();
-  expect(review.getByRole("checkbox")).not.toBeChecked();
+
   expect(
     calls.find((entry) => entry.path === "/api/source-action")?.body.program
       .arguments,
@@ -532,16 +529,19 @@ it("requires exact fact-axis scope and policy, then publishes the native reviewe
   expect(
     changes.getByRole("columnheader", { name: "Destination coordinate" }),
   ).toBeVisible();
+  const sourceDisclosure = changes.getByText("Source coordinate", {
+    selector: "summary",
+  });
+  expect(sourceDisclosure).toBeVisible();
   expect(
-    changes.getByRole("columnheader", { name: "Source coordinate" }),
+    changes.getByText(/Account: One;.*Scenario: Baseline;.*DataType: One/),
+  ).not.toBeVisible();
+  fireEvent.click(sourceDisclosure);
+  expect(
+    changes.getByText(/Account: One;.*Scenario: Baseline;.*DataType: One/),
   ).toBeVisible();
   expect(
-    changes.getByRole("cell", {
-      name: /Account: One.*Scenario: Baseline.*DataType: One/,
-    }),
-  ).toBeVisible();
-  expect(
-    changes.getByRole("cell", {
+    changes.getByRole("rowheader", {
       name: /Account: One.*Scenario: Approved.*DataType: One/,
     }),
   ).toBeVisible();
@@ -577,14 +577,14 @@ it.each([
   {
     name: "another destination",
     members: { ...coordinate, Scenario: "Baseline" },
-    message: "A change example falls outside the reviewed destination scope.",
+    message: "A change example falls outside the selected destination scope.",
   },
   {
     name: "missing fact axis",
     members: Object.fromEntries(
       Object.entries(coordinate).filter(([axis]) => axis !== "Entity"),
     ),
-    message: "A change example does not match the reviewed fact dimensions.",
+    message: "A change example does not match the selected fact dimensions.",
   },
   {
     name: "different fact axis",
@@ -594,7 +594,7 @@ it.each([
       ),
       FormerEntity: "One",
     },
-    message: "A change example does not match the reviewed fact dimensions.",
+    message: "A change example does not match the selected fact dimensions.",
   },
 ])(
   "rejects a preview example with $name before review and can recover the same batch",
@@ -630,7 +630,7 @@ it.each([
         name: "Scenario copy change examples",
       }),
     ).toBeVisible();
-    expect(screen.getByRole("checkbox")).not.toBeChecked();
+
     expect(
       calls.filter(
         ({ body }) =>
@@ -790,7 +790,7 @@ it("moves keyboard focus into the ready review and respects leaving during publi
   expect(
     await screen.findByRole("heading", { name: "Scenario copy review" }),
   ).toHaveFocus();
-  fireEvent.click(screen.getByRole("checkbox"));
+
   const publish = screen.getByRole("button", { name: "Publish scenario copy" });
   publish.focus();
   fireEvent.click(publish);
@@ -879,7 +879,7 @@ it.each(["wrong receipt", "denied"])(
       await screen.findByText(
         failure === "denied"
           ? /This copy step is unavailable under your current access/
-          : /does not match the reviewed copy/,
+          : /does not match the copy/,
       ),
     ).toBeInTheDocument();
     expect(
@@ -1153,13 +1153,13 @@ it("rereads the same batch after an access revision changes and requires fresh a
   expect(reviewAgain).not.toHaveAttribute("aria-disabled", "true");
   fireEvent.click(reviewAgain);
   await screen.findByLabelText("Scenario copy review");
-  expect(screen.getByRole("checkbox")).not.toBeChecked();
+
   const publish = screen.getByRole("button", { name: "Publish scenario copy" });
   fireEvent.click(publish);
   expect(
     calls.filter(({ path }) => path === "/api/source-action"),
   ).toHaveLength(1);
-  fireEvent.click(screen.getByRole("checkbox"));
+
   fireEvent.click(publish);
   await screen.findByText(/committed revision 9/);
   expect(
@@ -1313,7 +1313,6 @@ it.each([
   if (oldCopy) fireEvent.click(oldCopy);
   fireEvent.click(prepare);
   await screen.findByLabelText("Scenario copy review");
-  expect(screen.getByRole("checkbox")).not.toBeChecked();
 
   const preparations = calls.filter(
     ({ path, body }) =>
@@ -1328,7 +1327,7 @@ it.each([
   expect(calls.at(-1)?.body.program.arguments).toEqual({
     batchId: updatedBatchId,
   });
-  fireEvent.click(screen.getByRole("checkbox"));
+
   fireEvent.click(
     screen.getByRole("button", { name: "Publish scenario copy" }),
   );
@@ -1566,7 +1565,7 @@ it("recovers a lost preparation by admission identity and opens the same review 
   );
   expect(
     screen.getByRole("button", { name: "Publish scenario copy" }),
-  ).toHaveAttribute("aria-disabled", "true");
+  ).not.toHaveAttribute("aria-disabled", "true");
 });
 
 it.each(["cancelled", "denied", "access changed"])(
@@ -1660,7 +1659,7 @@ it.each(["ready", "published", "denied"])(
       await screen.findByRole("button", { name: "Retry original preparation" }),
     );
     await screen.findByLabelText("Scenario copy review");
-    fireEvent.click(screen.getByRole("checkbox"));
+
     fireEvent.click(
       screen.getByRole("button", { name: "Publish scenario copy" }),
     );
@@ -1702,5 +1701,186 @@ it.each(["ready", "published", "denied"])(
     expect(
       calls.filter((call) => call.path === "/api/operation-admission"),
     ).toHaveLength(2);
+  },
+);
+
+it.each(["direct", "recovered"] as const)(
+  "refreshes context after %s publication before another preparation without replaying the write",
+  async (outcome) => {
+    const calls = install((name) => {
+      if (outcome === "recovered" && name === "facts.source.publish")
+        throw new TypeError("publication response lost");
+    });
+    let finish!: (value: ApplicationCatalog) => void;
+    const refresh = vi.fn(
+      (_signal?: AbortSignal, _background?: boolean) =>
+        new Promise<ApplicationCatalog>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const published = vi.fn();
+    const show = (value: ApplicationCatalog) => (
+      <ScenarioPromotion
+        app={app}
+        catalog={value}
+        dimensions={dimensions}
+        onRefreshCatalog={refresh}
+        onPublished={published}
+      />
+    );
+    const mounted = render(show(catalog));
+    await review();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Publish scenario copy" }),
+    );
+    if (outcome === "recovered") {
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: "Check original publication status",
+        }),
+      );
+    }
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    expect(unsavedWorkSnapshot()).toHaveLength(0);
+    expect(screen.queryByLabelText("Scenario copy reconciliation")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Prepare copy review" }),
+    ).toHaveAttribute("aria-disabled", "true");
+    const updated = {
+      ...catalog,
+      revisions: { ...catalog.revisions, commit: 9, data: 2 },
+    };
+    await act(async () => {
+      mounted.rerender(show(updated));
+      finish(updated);
+    });
+    expect(published).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls[0]).toEqual([expect.any(AbortSignal), true]);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Copied Baseline to Approved",
+    );
+    expect(
+      screen.getByRole("button", { name: "Prepare copy review" }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.change(screen.getByLabelText("Copy destination scenario ID"), {
+      target: { value: "Next" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Prepare copy review" }),
+    );
+    await waitFor(() =>
+      expect(
+        calls.filter(
+          (x) =>
+            x.path === "/api/source-action" &&
+            x.body.program.function === "facts.slice.copy.prepare",
+        ),
+      ).toHaveLength(2),
+    );
+    const effects = calls.filter((x) => x.path === "/api/source-action");
+    expect(effects.at(-1)!.body.program.arguments).toMatchObject({
+      targetMemberId: "Next",
+      expectedDataRevision: 2,
+    });
+    expect(
+      effects.filter((x) => x.body.program.function === "facts.source.publish"),
+    ).toHaveLength(1);
+  },
+);
+
+it("keeps a completed copy settled when context refresh fails, including after editing its next destination", async () => {
+  const calls = install();
+  const refresh = vi
+    .fn<() => Promise<ApplicationCatalog>>()
+    .mockRejectedValueOnce(new Error("offline"));
+  const published = vi.fn();
+  const show = (value: ApplicationCatalog) => (
+    <ScenarioPromotion
+      app={app}
+      catalog={value}
+      dimensions={dimensions}
+      onRefreshCatalog={refresh}
+      onPublished={published}
+    />
+  );
+  const mounted = render(show(catalog));
+  await review();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Publish scenario copy" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The copy completed",
+  );
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Copied Baseline to Approved",
+  );
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+  expect(published).toHaveBeenCalledTimes(1);
+  fireEvent.change(screen.getByLabelText("Copy destination scenario ID"), {
+    target: { value: "Next" },
+  });
+  const prepare = screen.getByRole("button", { name: "Prepare copy review" });
+  expect(prepare).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(prepare);
+  expect(calls.filter((x) => x.path === "/api/source-action")).toHaveLength(2);
+  const updated = {
+    ...catalog,
+    revisions: { ...catalog.revisions, commit: 9, data: 2 },
+  };
+  refresh.mockImplementationOnce(async () => {
+    mounted.rerender(show(updated));
+    return updated;
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Refresh application context" }),
+  );
+  await waitFor(() =>
+    expect(prepare).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  expect(calls.filter((x) => x.path === "/api/source-action")).toHaveLength(2);
+  expect(published).toHaveBeenCalledTimes(1);
+});
+
+it.each(["unmount", "authority"] as const)(
+  "discards a late post-publication refresh after %s and never notifies another workspace",
+  async (change) => {
+    install();
+    let finish!: (value: ApplicationCatalog) => void;
+    const refresh = vi.fn(
+      (_signal?: AbortSignal) =>
+        new Promise<ApplicationCatalog>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const published = vi.fn();
+    const show = (value: ApplicationCatalog) => (
+      <ScenarioPromotion
+        app={app}
+        catalog={value}
+        dimensions={dimensions}
+        onRefreshCatalog={refresh}
+        onPublished={published}
+      />
+    );
+    const mounted = render(show(catalog));
+    await review();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Publish scenario copy" }),
+    );
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    if (change === "unmount") mounted.unmount();
+    else
+      mounted.rerender(
+        show({ ...catalog, revisions: { ...catalog.revisions, security: 1 } }),
+      );
+    expect(refresh.mock.calls[0][0]!.aborted).toBe(true);
+    await act(async () =>
+      finish({
+        ...catalog,
+        revisions: { ...catalog.revisions, data: 2, commit: 9 },
+      }),
+    );
+    expect(published).not.toHaveBeenCalled();
+    expect(unsavedWorkSnapshot()).toHaveLength(0);
   },
 );

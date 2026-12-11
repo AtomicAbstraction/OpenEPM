@@ -1,0 +1,135 @@
+.administration-area-layout {
+  display: grid;
+  grid-template-columns: 176px minmax(0, 1fr);
+  align-items: start;
+  gap: 16px;
+  padding: 12px 20px 0;
+  max-width: 1680px;
+  margin: 0 auto;
+}
+.administration-area-layout > .capability-page {
+  margin: 0;
+  padding: 0 0 32px;
+  width: 100%;
+  min-width: 0;
+}
+.administration-area-menu {
+  position: sticky;
+  top: 64px;
+  border: 1px solid #cbd8e9;
+  background: #edf2f9;
+  border-radius: 5px;
+  padding: 8px;
+  min-width: 0;
+}
+.administration-area-menu nav {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: calc(100vh - 100px);
+  overflow-y: auto;
+}
+.administration-menu-label {
+  margin: 4px 5px 8px;
+  color: #4e607a;
+  font-size: 12px;
+  font-weight: 600;
+}
+.administration-area-menu a {
+  display: block;
+  min-height: 36px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 8px;
+  color: #3c506e;
+  font-size: 13px;
+  line-height: 1.4;
+  text-decoration: none;
+  overflow-wrap: normal;
+}
+.administration-area-menu a:hover {
+  background: #e0e9f7;
+  color: #173d7b;
+}
+.administration-area-menu a[aria-current="page"] {
+  background: #fff;
+  border-color: #a7bbd9;
+  color: #164a9f;
+  font-weight: 600;
+}
+.administration-area-menu a[data-group="application"] {
+  border-top-color: #c7d2e3;
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  margin-top: 8px;
+  padding-top: 16px;
+}
+.administration-area-menu a:focus-visible,
+.administration-area-toggle:focus-visible {
+  outline: 2px solid #2451b3;
+  outline-offset: 2px;
+}
+.administration-area-toggle {
+  display: none;
+}
+.administration-context-heading .section-heading-row {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.administration-context-heading .section-heading-row h1 {
+  margin: 0;
+  font-size: 20px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.administration-context-heading
+  .section-heading-row
+  > .capability-heading-actions {
+  margin-left: auto;
+}
+@media (max-width: 1100px) {
+  .administration-area-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 10px 16px 0;
+  }
+  .administration-area-menu {
+    position: static;
+    padding: 0;
+  }
+  .administration-area-toggle {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    border: 0;
+    border-radius: 4px;
+    width: 100%;
+    padding: 9px 12px;
+    text-align: left;
+    background: #edf2f9;
+  }
+  .administration-area-toggle > span:first-child {
+    font-size: 12px;
+    color: #4e607a;
+  }
+  .administration-area-toggle strong {
+    font-size: 13px;
+    color: #173d7b;
+    font-weight: 600;
+  }
+  .administration-area-toggle > span:last-child {
+    margin-left: auto;
+  }
+  .administration-area-menu[data-open="false"] nav {
+    display: none;
+  }
+  .administration-area-menu nav {
+    padding: 8px;
+    border-top: 1px solid #cbd8e9;
+    max-height: none;
+  }
+  .administration-menu-label {
+    display: none;
+  }
+}

@@ -1,13 +1,16 @@
+import { inspectScopeSwitch } from "../../tests/ui_ux_transfer_flow_study.mjs";
 // Real App/CapabilityArea/DataExport rendering with isolated intercepted APIs.
 // Pure fixed-core builders create fabricated manifest/payload fixtures; no DB.
 // Run: node web-ui/src/DataExport.browser.mjs [result.json]
 import assert from "node:assert/strict";
+import { nativeZoomBrowser } from "../../tests/browser_native_zoom.mjs";
+import { createServer as createHttpServer } from "node:http";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep, extname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,13 +32,53 @@ const { createServer } = await import(
   resolve(webRoot, "node_modules/vite/dist/node/index.js")
 );
 const cacheDir = await mkdtemp(resolve(tmpdir(), "openepm-export-recovery-"));
-const server = await createServer({
-  root: webRoot,
-  cacheDir,
-  server: { host: "127.0.0.1", port: 0 },
-  clearScreen: false,
-  logLevel: "error",
-});
+const compiled = Boolean(process.env.OPEN_EPM_UX_COMPILED);
+const dist = resolve(webRoot, "dist");
+const staticServer = compiled
+  ? createHttpServer(async (req, res) => {
+      try {
+        const path = new URL(req.url, "http://fixture.local").pathname;
+        const file =
+          path === "/"
+            ? resolve(dist, "index.html")
+            : resolve(dist, path.replace(/^\/ui\//, ""));
+        if (!file.startsWith(dist + sep)) {
+          res.writeHead(404).end();
+          return;
+        }
+        const mime = {
+          ".html": "text/html",
+          ".js": "text/javascript",
+          ".css": "text/css",
+          ".ttf": "font/ttf",
+          ".woff2": "font/woff2",
+          ".svg": "image/svg+xml",
+          ".json": "application/json",
+        };
+        res.writeHead(200, {
+          "Content-Type": mime[extname(file)] || "application/octet-stream",
+        });
+        res.end(await readFile(file));
+      } catch {
+        res.writeHead(404).end();
+      }
+    })
+  : null;
+const server = compiled
+  ? {
+      httpServer: staticServer,
+      listen: () =>
+        new Promise((done) => staticServer.listen(0, "127.0.0.1", done)),
+      close: () => new Promise((done) => staticServer.close(done)),
+    }
+  : await createServer({
+      root: webRoot,
+      cacheDir,
+      configLoader: "runner",
+      server: { host: "127.0.0.1", port: 0 },
+      clearScreen: false,
+      logLevel: "error",
+    });
 const application = {
   workspaceId: "fixture",
   applicationId: "export",
@@ -78,9 +121,13 @@ assert export_payload_matches(payload,scope=scope,artifact_id=args['artifactId']
 print(json.dumps({'manifest':manifest,'payload':payload}))
 `;
 const sourcePaths = [
+  "tests/ui_ux_transfer_flow_study.mjs",
+  "web-ui/src/TransferScope.tsx",
   "web-ui/src/DataExport.tsx",
   "web-ui/src/data-transfer-action.ts",
   "web-ui/src/data-workspaces.css",
+  "web-ui/src/export-workspace.css",
+  "web-ui/src/useTransferStatusObserver.ts",
   "web-ui/src/DataExport.browser.mjs",
   "web-ui/src/DataLoad.tsx",
   "web-ui/src/api.ts",
@@ -101,11 +148,19 @@ const sourceManifest = async () =>
     })),
   );
 const capturedSource = await sourceManifest();
+const nativeZoom = Number(process.env.OPEN_EPM_UX_NATIVE_ZOOM || 0);
+if (nativeZoom && ![2, 4].includes(nativeZoom))
+  throw new Error("INVALID_NATIVE_ZOOM");
+const screenshotDir = process.env.OPEN_EPM_UX_SCREENSHOT_DIR;
+if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
 const report = {
   startedAt: new Date().toISOString(),
   sourceFiles: capturedSource,
   method:
     "Real Chromium App/CapabilityArea/DataExport; all network API calls intercepted. Synthetic manifest and typed payload built and verified by existing pure fixed-core builders. No database, shared app, live identity, server authority or publication proof.",
+  compiled,
+  zoom: [],
+  accessibility: [],
   pageErrors: [],
   unknownApi: [],
   cases: [],
@@ -131,12 +186,18 @@ let browser;
 try {
   await server.listen();
   const base = `http://127.0.0.1:${server.httpServer.address().port}`;
-  browser = await chromium.launch({ headless: true });
+  browser = nativeZoom
+    ? await nativeZoomBrowser(chromium, cacheDir, nativeZoom)
+    : await chromium.launch({ headless: true });
   report.browserVersion = browser.version();
-  for (const width of [650, 1280])
+  for (const width of (process.env.OPEN_EPM_UX_VIEWPORTS || "650,1280")
+    .split(",")
+    .map(Number))
     for (const journey of ["complete", "cancel", "interrupt"]) {
       const context = await browser.newContext({
-        viewport: { width, height: 1000 },
+        viewport: nativeZoom
+          ? { width: 1280 / nativeZoom, height: 800 / nativeZoom }
+          : { width, height: 1000 },
       });
       await context.addInitScript(() => {
         window.exportWriter = { writes: [], closeCount: 0, abortCount: 0 };
@@ -156,6 +217,26 @@ try {
       });
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
+      const capture = async (name) => {
+        if (!screenshotDir) return;
+        if (nativeZoom && name !== "scope")
+          await page.locator(".data-load-review").scrollIntoViewIfNeeded();
+        else if (nativeZoom)
+          await page.locator(".data-export-controls").scrollIntoViewIfNeeded();
+        else await page.evaluate(() => window.scrollTo(0, 0));
+        await page.waitForTimeout(250);
+        const path = resolve(
+          screenshotDir,
+          `export-${journey}-${name}-${width}.png`,
+        );
+        if (nativeZoom) await browser.screenshot(page, path);
+        else
+          await page.screenshot({
+            path,
+            fullPage: false,
+            animations: "disabled",
+          });
+      };
       page.on("pageerror", (error) => report.pageErrors.push(error.message));
       page.on("dialog", (dialog) => dialog.accept());
       const requests = [],
@@ -333,24 +414,22 @@ try {
         await page.evaluate((hash) => {
           location.hash = hash;
         }, exportHash);
-        await page
-          .getByRole("heading", { name: "Export a governed snapshot" })
-          .waitFor();
+        await page.getByRole("heading", { name: "Export snapshot" }).waitFor();
       };
       await page.goto(base + "/" + exportHash);
-      await page
-        .getByRole("heading", { name: "Export a governed snapshot" })
-        .waitFor();
-      await page.getByLabel("Whole application", { exact: true }).check();
+      if (nativeZoom) report.zoom.push(await browser.apply(page));
+      await page.getByRole("heading", { name: "Export snapshot" }).waitFor();
+      if (process.env.OPEN_EPM_UX_TRANSFER_FLOW === "final")
+        await inspectScopeSwitch(page, capture, "Whole application");
+      else await page.getByLabel("Whole application", { exact: true }).check();
       assert.equal(
         await page
           .getByRole("button", { name: "Start snapshot export" })
           .isEnabled(),
-        false,
-      );
-      await page
-        .getByLabel("I reviewed this exact export scope and availability")
-        .check();
+        true,
+      ); // A complete scope enables export without a personal-review gate.
+
+      await capture("scope");
       const observedStates = [];
       const progress = page.getByRole("list", { name: "Export progress" });
       const currentStep = () => progress.locator('[aria-current="step"]');
@@ -404,7 +483,7 @@ try {
           location.hash = hash;
         }, activityHash);
         await page
-          .getByRole("heading", { name: "Recent governed data activity" })
+          .getByRole("heading", { name: "Recent transfer activity" })
           .waitFor();
         await openExport();
         const reconcile = page.getByRole("button", {
@@ -414,9 +493,9 @@ try {
         await reconcile.press("Enter");
         await page.getByText("Accepted", { exact: true }).waitFor();
         assert.equal(
-          await original.evaluate(
-            (element) => document.activeElement === element,
-          ),
+          await page
+            .getByRole("heading", { name: "Preparing your export" })
+            .evaluate((element) => document.activeElement === element),
           true,
         );
         assert.equal(admissionCount, 1);
@@ -424,9 +503,8 @@ try {
       }
       if (journey === "cancel") {
         await page.getByText("Accepted", { exact: true }).waitFor();
-        await page
-          .getByLabel("Review cancellation of this exact current state")
-          .check();
+        await page.getByText("Cancel this export", { exact: true }).click();
+
         const cancel = page.getByRole("button", {
           name: "Cancel export",
           exact: true,
@@ -475,22 +553,38 @@ try {
         assert.deepEqual(cancellations[1], cancellations[0]);
       }
       if (journey !== "interrupt") {
+        await capture("preparing");
         const refresh = page.getByRole("button", {
-          name: "Refresh status",
+          name: "Check status",
           exact: true,
         });
-        await refresh.press("Enter");
-        await pausedStatus.requested;
-        await page
-          .getByText("Checking export status…", { exact: true })
-          .waitFor();
-        assert.equal(
-          await refresh.evaluate((el) => document.activeElement === el),
-          true,
-        );
-        await page.keyboard.press("Enter");
-        assert.equal(statusReads.length, 1);
-        let expected = await refresh.elementHandle();
+        const automatic = journey === "complete";
+        const priorReads = statusReads.length;
+        let expected;
+        if (automatic) {
+          expected = await page.locator(":focus").elementHandle();
+          await pausedStatus.requested;
+          assert.equal(
+            await page
+              .getByText("Checking export status…", { exact: true })
+              .count(),
+            0,
+          );
+          assert.equal(statusReads.length, 1);
+        } else {
+          await refresh.press("Enter");
+          await pausedStatus.requested;
+          await page
+            .getByText("Checking export status…", { exact: true })
+            .waitFor();
+          assert.equal(
+            await refresh.evaluate((el) => document.activeElement === el),
+            true,
+          );
+          await page.keyboard.press("Enter");
+          assert.equal(statusReads.length, priorReads + 1);
+          expected = await refresh.elementHandle();
+        }
         if (journey === "cancel") {
           await page.keyboard.press("Shift+Tab");
           assert.equal(
@@ -515,15 +609,51 @@ try {
         );
         observedStates.push({
           state: "status-read",
+          automatic,
           focusRetained: true,
           deliberateExitRespected: journey === "cancel",
         });
       }
+      await capture("result");
+      await page.addScriptTag({
+        path: resolve(webRoot, "node_modules/axe-core/axe.min.js"),
+      });
+      const accessibility = await page.evaluate(async () => {
+        const result = await axe.run(
+          document.querySelector(".data-export-journey"),
+          {
+            runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21aa"] },
+          },
+        );
+        return result.violations.map(({ id, impact, nodes }) => ({
+          id,
+          impact,
+          targets: nodes.map(({ target }) => target),
+        }));
+      });
+      report.accessibility.push({
+        width,
+        journey,
+        nativeZoom,
+        violations: accessibility,
+      });
+      assert.deepEqual(accessibility, []);
       if (journey === "cancel") {
         await page
           .getByText("Cancelled · cancellation requested", { exact: true })
           .waitFor();
         await page.getByText("No complete bundle", { exact: true }).waitFor();
+        assert.equal(
+          await currentStep().count(),
+          0,
+          "Cancelled work must not appear in progress",
+        );
+        assert.equal(
+          await progress
+            .getByRole("listitem", { name: "Prepare snapshot: cancelled" })
+            .count(),
+          1,
+        );
         assert.equal(
           await page.getByText(/Cancellation outcome unknown/).count(),
           0,
@@ -574,7 +704,7 @@ try {
             location.hash = hash;
           }, activityHash);
           await page
-            .getByRole("heading", { name: "Recent governed data activity" })
+            .getByRole("heading", { name: "Recent transfer activity" })
             .waitFor();
           await page.waitForFunction(() => window.exportWriter.abortCount > 0);
           releasePayload();
@@ -592,7 +722,7 @@ try {
         } else {
           await page
             .getByRole("button", {
-              name: "Complete bundle downloaded · 3 chunks",
+              name: "Complete export saved",
             })
             .waitFor();
           assert.equal(
@@ -603,7 +733,7 @@ try {
           );
           await page
             .getByRole("status")
-            .filter({ hasText: "Complete bundle downloaded." })
+            .filter({ hasText: "Complete export saved." })
             .waitFor();
           assert.equal(await currentStep().count(), 0);
           assert.equal(

@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ApiError,
   prepareAdmittedProgramEffect,
@@ -11,8 +18,11 @@ import { parseExactScope, sourceProgramBody } from "./DataLoad";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { usePreservedDraft, type DraftRecoveryLease } from "./unsaved-work";
 import { ExactScopeSelector, serializedExactScope } from "./ExactScopeSelector";
+import { TransferScope } from "./TransferScope";
 import { transferAction } from "./data-transfer-action";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
 import "./data-workspaces.css";
+import "./export-workspace.css";
 
 type ExportState = {
   requestId: string;
@@ -160,11 +170,27 @@ export async function streamCompleteExportBundle(
   readPage: ExportPageReader,
   write: (value: string) => Promise<void>,
 ): Promise<number> {
+  const object = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const count = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const pages = manifest.pages;
   if (
     !/^[0-9a-f]{32}$/.test(artifactId) ||
     manifest.contractVersion !== "openepm-complete-export-manifest-v2" ||
     typeof manifest.manifestDigest !== "string" ||
-    !/^[0-9a-f]{64}$/.test(manifest.manifestDigest)
+    !/^[0-9a-f]{64}$/.test(manifest.manifestDigest) ||
+    !count(manifest.pageCount) ||
+    manifest.pageCount < 1 ||
+    !count(manifest.totalRowCount) ||
+    !Array.isArray(pages) ||
+    pages.length !== manifest.pageCount ||
+    pages.some(
+      (page, index) =>
+        !object(page) || page.pageIndex !== index || !count(page.rowCount),
+    ) ||
+    pages.reduce((total, page) => total + page.rowCount, 0) !==
+      manifest.totalRowCount
   )
     throw new Error("Export artifact identity is invalid.");
   await write(
@@ -172,21 +198,56 @@ export async function streamCompleteExportBundle(
   );
   let cursor: string | null = null;
   let ordinal = 0;
+  let pageIndex = 0;
+  let chunkIndex = 0;
+  let pageRows = 0;
+  let payloadDigest: string | null = null;
   const seenCursors = new Set<string>();
   for (;;) {
     const page = await readPage(cursor ? { cursor } : { artifactId });
+    const chunk = page?.chunk;
     if (
       !page ||
       page.artifactId !== artifactId ||
       page.manifestDigest !== manifest.manifestDigest ||
       page.ordinal !== ordinal ||
       typeof page.hasMore !== "boolean" ||
-      !("chunk" in page) ||
+      typeof page.payloadDigest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(page.payloadDigest) ||
+      (payloadDigest !== null && page.payloadDigest !== payloadDigest) ||
+      !object(chunk) ||
+      chunk.artifactId !== artifactId ||
+      chunk.manifestDigest !== manifest.manifestDigest ||
+      pageIndex >= pages.length ||
+      chunk.pageIndex !== pageIndex ||
+      chunk.chunkIndex !== chunkIndex ||
+      !Array.isArray(chunk.rows) ||
+      chunk.rowCount !== chunk.rows.length ||
+      typeof chunk.finalChunkForPage !== "boolean" ||
+      (chunk.rows.length === 0 &&
+        !(
+          pageIndex === 0 &&
+          chunkIndex === 0 &&
+          manifest.totalRowCount === 0 &&
+          pages.length === 1
+        )) ||
+      pageRows + chunk.rows.length > pages[pageIndex].rowCount ||
+      chunk.finalChunkForPage !==
+        (pageRows + chunk.rows.length === pages[pageIndex].rowCount) ||
+      page.hasMore !==
+        (!chunk.finalChunkForPage || pageIndex + 1 < pages.length) ||
       (page.hasMore
         ? typeof page.nextCursor !== "string" || !page.nextCursor
         : page.nextCursor !== null)
     )
       throw new Error("Export payload continuation is incomplete or invalid.");
+    payloadDigest = page.payloadDigest;
+    pageRows += chunk.rows.length;
+    if (chunk.finalChunkForPage) {
+      pageIndex += 1;
+      chunkIndex = 0;
+      pageRows = 0;
+    } else chunkIndex += 1;
     const { nextCursor, ...downloadable } = page;
     await write(`${ordinal ? "," : ""}${JSON.stringify(downloadable)}`);
     ordinal += 1;
@@ -196,6 +257,8 @@ export async function streamCompleteExportBundle(
     seenCursors.add(nextCursor!);
     cursor = nextCursor;
   }
+  if (pageIndex !== pages.length || chunkIndex !== 0 || pageRows !== 0)
+    throw new Error("Export payload continuation is incomplete or invalid.");
   await write(`],"chunkCount":${ordinal}}`);
   return ordinal;
 }
@@ -257,20 +320,46 @@ export function DataExport({
   const [scopeText, setScopeText] = useState("");
   const [scopeAll, setScopeAll] = useState(false);
   const [expirySeconds, setExpirySeconds] = useState(3600);
-  const [reviewed, setReviewed] = useState(false);
-  const [reviewedCancel, setReviewedCancel] = useState(false);
+
   const [intentKey, setIntentKey] = useState(
     () => `export-ui-${crypto.randomUUID()}`,
   );
-  const [intentIssuedAt, setIntentIssuedAt] = useState(() =>
-    Math.floor(Date.now() / 1000),
-  );
   const [state, setState] = useState<ExportState>(EMPTY_EXPORT);
-  const [downloadedChunks, setDownloadedChunks] = useState<number | null>(null);
-  const downloadComplete = downloadedChunks !== null;
-  const [activity, setActivity] = useState<
+  const [downloaded, setDownloaded] = useState<{
+    chunks: number;
+    method: "saved" | "handed-off";
+  } | null>(null);
+  const downloadComplete = downloaded !== null;
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const resultFocus = useRef<Element | null>(null);
+  const cancellationDetails = useRef<HTMLDetailsElement>(null);
+  useLayoutEffect(() => {
+    if (
+      state.requestId &&
+      resultFocus.current &&
+      (document.activeElement === resultFocus.current ||
+        document.activeElement === document.body)
+    )
+      resultHeading.current?.focus();
+    resultFocus.current = null;
+  }, [state.requestId]);
+  useEffect(() => {
+    if (state.cancelPacket && cancellationDetails.current)
+      cancellationDetails.current.open = true;
+  }, [state.cancelPacket]);
+  const [activity, setActivityState] = useState<
     keyof typeof exportActivityMessages | null
   >(null);
+  const activeActivity = useRef<keyof typeof exportActivityMessages | null>(
+    null,
+  );
+  const setActivity = useCallback(
+    (next: keyof typeof exportActivityMessages | null) => {
+      activeActivity.current = next;
+      setActivityState(next);
+    },
+    [],
+  );
   const busy = activity !== null;
   const [error, setError] = useState("");
 
@@ -300,7 +389,7 @@ export function DataExport({
       canRequest &&
       (state.packet
         ? missingRequest === state.packet.body.idempotencyKey
-        : !state.requestId && scopeReady && reviewed),
+        : !state.requestId && scopeReady),
   );
   const cancellable =
     ["Accepted", "Reading", "Prepared", "Publishing"].includes(state.status) &&
@@ -319,7 +408,13 @@ export function DataExport({
   const context = JSON.stringify([
     identity,
     catalog?.accessContext,
-    catalog?.revisions,
+    // A completed export owns its snapshot. New fact writes do not invalidate
+    // that snapshot; current authority and model changes still cancel work.
+    catalog?.revisions.metadata,
+    catalog?.revisions.policy,
+    catalog?.revisions.security,
+    catalog?.revisions.capability,
+    catalog?.revisions.schemaEpoch,
     Object.keys(functions).sort(),
   ]);
   const live = useRef({ identity, context, generation: 0, mounted: true });
@@ -345,13 +440,11 @@ export function DataExport({
       setExpirySeconds(3600);
       setState(EMPTY_EXPORT);
       setIntentKey(`export-ui-${crypto.randomUUID()}`);
-      setIntentIssuedAt(Math.floor(Date.now() / 1000));
     }
-    setReviewed(false);
-    setReviewedCancel(false);
+
     setActivity(null);
     setError("");
-    setDownloadedChunks(null);
+    setDownloaded(null);
     setMissingRequest(null);
   }, [identity, context]);
   const draftValue = {
@@ -359,7 +452,6 @@ export function DataExport({
     scopeAll,
     expirySeconds,
     intentKey,
-    intentIssuedAt,
     state,
     identity,
   };
@@ -383,10 +475,7 @@ export function DataExport({
       setScopeAll(draft.scopeAll);
       setExpirySeconds(draft.expirySeconds);
       setIntentKey(draft.intentKey);
-      setIntentIssuedAt(draft.intentIssuedAt);
       setState(draft.state);
-      setReviewed(false);
-      setReviewedCancel(false);
     },
   );
   function ticket() {
@@ -403,19 +492,15 @@ export function DataExport({
       else recovery.retain(value, lease);
     }
     setState(next);
-    setReviewed(false);
-    setReviewedCancel(false);
   }
 
   function invalidateIntent() {
     if (unresolved) return;
     live.current.generation += 1;
     setIntentKey(`export-ui-${crypto.randomUUID()}`);
-    setIntentIssuedAt(Math.floor(Date.now() / 1000));
-    setReviewed(false);
-    setReviewedCancel(false);
+
     setState(EMPTY_EXPORT);
-    setDownloadedChunks(null);
+    setDownloaded(null);
   }
 
   async function startExport(checkOriginal = false) {
@@ -427,6 +512,7 @@ export function DataExport({
     )
       return;
     const isCurrent = ticket();
+    const origin = document.activeElement;
     setActivity(checkOriginal ? "reconcileRequest" : "request");
     setMissingRequest(null);
     setError("");
@@ -453,7 +539,9 @@ export function DataExport({
                 commitRevision: current.revisions.commit,
               },
               expirySeconds,
-              intentIssuedAt,
+              // Availability starts with a new request. Reconciliation and
+              // retries reuse the retained packet, including its exact expiry.
+              Math.floor(Date.now() / 1000),
               intentKey,
             ),
             true,
@@ -485,6 +573,8 @@ export function DataExport({
         expiresAt: number;
       };
       const result = exactExportResult(response.result, args);
+      if (origin?.matches("button") && document.activeElement === origin)
+        resultFocus.current = origin;
       retainResult(exportStateFromResult(result), lease);
     } catch (reason) {
       if (!isCurrent()) return;
@@ -511,13 +601,10 @@ export function DataExport({
           ...draftValue,
           state: EMPTY_EXPORT,
           intentKey: `export-ui-${crypto.randomUUID()}`,
-          intentIssuedAt: Math.floor(Date.now() / 1000),
         };
         if (lease) recovery.release(lease, nextValue, true);
         setState(EMPTY_EXPORT);
         setIntentKey(nextValue.intentKey);
-        setIntentIssuedAt(nextValue.intentIssuedAt);
-        setReviewed(false);
       }
       setError(
         reason instanceof Error ? reason.message : "Unable to start export",
@@ -527,19 +614,31 @@ export function DataExport({
     }
   }
 
-  async function readStatus() {
-    if (!app || !state.result || !canRead || busy) return;
-    const isCurrent = ticket();
-    setActivity("status");
-    setError("");
+  async function readStatus(
+    background = false,
+    signal?: AbortSignal,
+  ): Promise<"pending" | "done" | "failed"> {
+    if (background && activeActivity.current !== null) return "pending";
+    if (!app || !state.result || !canRead || busy) return "failed";
+    const generation = live.current.generation;
+    const isCurrent = background
+      ? () =>
+          live.current.mounted &&
+          live.current.context === context &&
+          live.current.generation === generation
+      : ticket();
+    if (!background) setActivity("status");
+    if (!background) setError("");
     try {
       const response = await request<{ result: unknown }>(
         "/api/export",
         sourceProgramBody(app, "facts.transfer.export.read", {
           requestId: state.requestId,
         }),
+        signal,
       );
-      if (!isCurrent()) return;
+      if (signal?.aborted) return "failed";
+      if (!isCurrent()) return background ? "pending" : "failed";
       const result = exactExportResult(
         response.result,
         resultExpectation(state.result),
@@ -549,15 +648,32 @@ export function DataExport({
         exportStateFromResult(result, state.cancelPacket),
         recovery.lease,
       );
+      return terminalExport(result.status) ? "done" : "pending";
     } catch (reason) {
-      if (isCurrent())
+      if (signal?.aborted) return "failed";
+      if (!isCurrent()) return background ? "pending" : "failed";
+      if (isCurrent() && !signal?.aborted)
         setError(
           reason instanceof Error ? reason.message : "Unable to read export",
         );
+      return "failed";
     } finally {
-      if (isCurrent()) setActivity(null);
+      if (!background && isCurrent()) setActivity(null);
     }
   }
+
+  const statusObserver = useTransferStatusObserver({
+    contextKey: JSON.stringify([context, state.requestId]),
+    enabled: Boolean(
+      canRead &&
+        state.result &&
+        state.requestId &&
+        !terminalExport(state.status) &&
+        !state.packet,
+    ),
+    paused: busy,
+    read: async (signal) => (await readStatus(true, signal)) === "pending",
+  });
 
   async function cancel() {
     if (
@@ -567,8 +683,7 @@ export function DataExport({
       !cancellable ||
       busy ||
       (!state.cancelPacket &&
-        (!reviewedCancel ||
-          !window.confirm("Request safe cancellation of this export?")))
+        !window.confirm("Request safe cancellation of this export?"))
     )
       return;
     const isCurrent = ticket();
@@ -654,7 +769,7 @@ export function DataExport({
           suggestedName: exportFileName(app.name),
           types: [
             {
-              description: "Open EPM governed export bundle",
+              description: "Open EPM export bundle",
               accept: { "application/json": [".json"] },
             },
           ],
@@ -760,7 +875,10 @@ export function DataExport({
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
-      setDownloadedChunks(count);
+      setDownloaded({
+        chunks: count,
+        method: writable ? "saved" : "handed-off",
+      });
     } catch (reason) {
       if (writable?.abort) await writable.abort(reason).catch(() => undefined);
       if (isCurrent())
@@ -780,18 +898,23 @@ export function DataExport({
     { label: "Prepare snapshot", complete: Boolean(state.artifactId) },
     { label: "Download", complete: downloadComplete },
   ];
-  const firstIncomplete = progress.findIndex((step) => !step.complete);
+  const stopped = terminalExport(state.status) && state.status !== "Completed";
+  const firstIncomplete = stopped
+    ? -1
+    : progress.findIndex((step) => !step.complete);
   const statusMessage = activity
     ? exportActivityMessages[activity]
     : state.packet
       ? "Export outcome unknown. Check the original request before retrying."
       : state.cancelPacket
-        ? "Cancellation outcome unknown. Refresh status or reconcile the original cancellation."
+        ? "Cancellation outcome unknown. Check status or reconcile the original cancellation."
         : downloadComplete
-          ? "Complete bundle downloaded."
+          ? downloaded.method === "saved"
+            ? "Complete export saved."
+            : "Complete export sent to your browser's downloads."
           : state.status
             ? `Export status: ${state.status}.`
-            : "";
+            : "Choose the data to export.";
   return (
     <section
       className="panel data-export-journey"
@@ -799,26 +922,40 @@ export function DataExport({
     >
       <div className="section-heading-row">
         <div>
-          <small>EXPORT WORKSPACE</small>
           <h2 id="data-export-heading" tabIndex={-1}>
-            Export a governed snapshot
+            Export snapshot
           </h2>
           <p>
-            Choose a scope and prepare one complete, verified snapshot bundle.
+            Choose the data to export, then prepare and download the complete
+            bundle.
           </p>
         </div>
-        <span className="task-state neutral">Stable committed snapshot</span>
+        <span className="task-state neutral" role="status">
+          {statusMessage}
+        </span>
       </div>
       <ol className="journey-steps" aria-label="Export progress">
         {progress.map(({ label, complete }, index) => (
           <li
             key={label}
-            className={complete ? "complete" : ""}
+            className={
+              complete
+                ? "complete"
+                : stopped && index === 1
+                  ? "stopped"
+                  : index === firstIncomplete
+                    ? "current"
+                    : ""
+            }
             aria-current={index === firstIncomplete ? "step" : undefined}
-            aria-label={`${label}: ${complete ? "complete" : index === firstIncomplete ? "current" : "pending"}`}
+            aria-label={`${label}: ${complete ? "complete" : stopped && index === 1 ? state.status.toLowerCase() : index === firstIncomplete ? "current" : "pending"}`}
           >
-            <span aria-hidden="true">{complete ? "✓" : index + 1}</span>
-            {label}
+            <span aria-hidden="true">
+              {complete ? "✓" : stopped && index === 1 ? "×" : index + 1}
+            </span>
+            {stopped && index === 1
+              ? `Snapshot ${state.status.toLowerCase()}`
+              : label}
           </li>
         ))}
       </ol>
@@ -827,100 +964,136 @@ export function DataExport({
           Snapshot exports are not available in the current application context.
         </div>
       )}
-      <div className="data-section-heading">
-        <span>01</span>
-        <div>
-          <h3>Choose the snapshot scope</h3>
-          <p>
-            Choose authorized business members by dimension, or include the
-            whole application.
-          </p>
-        </div>
-      </div>
-      <fieldset
-        className="data-export-controls"
-        disabled={busy || unresolved}
-        aria-busy={busy}
-        aria-label="Snapshot scope"
+      {state.requestId && (
+        <dl className="export-context" aria-label="Prepared export">
+          <div>
+            <dt>Application</dt>
+            <dd>{app?.name || app?.applicationId}</dd>
+          </div>
+          <div>
+            <dt>Data selection</dt>
+            <dd>
+              {scopeAll
+                ? "Whole application"
+                : Object.entries(scope || {})
+                    .map(([axis, member]) => `${axis}: ${member}`)
+                    .join("; ")}
+            </dd>
+          </div>
+          <div>
+            <dt>Available until</dt>
+            <dd>
+              {state.result ? (
+                <time
+                  dateTime={new Date(
+                    state.result.expiresAt * 1000,
+                  ).toISOString()}
+                >
+                  {new Date(state.result.expiresAt * 1000).toLocaleString()}
+                </time>
+              ) : (
+                "Awaiting confirmation"
+              )}
+            </dd>
+          </div>
+        </dl>
+      )}
+      <details
+        className="transfer-setup"
+        open={!state.requestId || Boolean(state.packet)}
       >
-        <ExactScopeSelector
-          app={app}
-          catalog={catalog}
-          value={scope || {}}
-          disabled={scopeAll}
-          onChange={(next) => {
-            setScopeText(serializedExactScope(next));
-            invalidateIntent();
-          }}
-        />
-        <label className="review-check">
-          <input
-            type="checkbox"
-            checked={scopeAll}
-            onChange={(event) => {
-              setScopeAll(event.target.checked);
-              invalidateIntent();
-            }}
-          />
-          Whole application
-        </label>
-        <label>
-          Available for
-          <select
-            value={expirySeconds}
-            onChange={(event) => {
-              setExpirySeconds(Number(event.target.value));
+        <summary>
+          {state.requestId
+            ? "Inspect data selection and availability"
+            : "Data selection and availability"}
+        </summary>
+        <div className="data-section-heading">
+          <span>01</span>
+          <div>
+            <h3>Choose the snapshot scope</h3>
+            <p>
+              Choose authorized business members by dimension, or include the
+              whole application.
+            </p>
+          </div>
+        </div>
+        <fieldset
+          className="data-export-controls"
+          disabled={busy || unresolved}
+          aria-busy={busy}
+          aria-label="Snapshot scope"
+        >
+          <TransferScope
+            wholeApplication={scopeAll}
+            onChange={(wholeApplication) => {
+              setScopeAll(wholeApplication);
               invalidateIntent();
             }}
           >
-            <option value={3600}>1 hour</option>
-            <option value={21600}>6 hours</option>
-            <option value={86400}>24 hours</option>
-          </select>
-        </label>
-      </fieldset>
-      <div className="reviewed-inline-action data-review-actions">
-        <label className="review-check">
-          <input
-            type="checkbox"
-            checked={reviewed}
-            disabled={
-              busy ||
-              unresolved ||
-              Boolean(state.requestId) ||
-              !scopeReady ||
-              !canRequest
-            }
-            onChange={(event) => setReviewed(event.target.checked)}
-          />
-          I reviewed this exact export scope and availability
-        </label>
-        <button
-          {...transferAction(
-            busy || (state.packet ? !canRead : !requestReady),
-            () => startExport(Boolean(state.packet)),
-          )}
-        >
-          {state.packet && activity !== "request"
-            ? "Check original export status"
-            : "Start snapshot export"}
-        </button>
-        {state.packet && requestReady && (
-          <button {...transferAction(busy, () => startExport())}>
-            Retry original export
+            <ExactScopeSelector
+              app={app}
+              catalog={catalog}
+              value={scope || {}}
+              disabled={scopeAll}
+              onChange={(next) => {
+                setScopeText(serializedExactScope(next));
+                invalidateIntent();
+              }}
+            />
+          </TransferScope>
+          <label>
+            Available for
+            <select
+              value={expirySeconds}
+              onChange={(event) => {
+                setExpirySeconds(Number(event.target.value));
+                invalidateIntent();
+              }}
+            >
+              <option value={3600}>1 hour</option>
+              <option value={21600}>6 hours</option>
+              <option value={86400}>24 hours</option>
+            </select>
+          </label>
+        </fieldset>
+        <div className="reviewed-inline-action data-review-actions">
+          <button
+            {...transferAction(
+              busy || (state.packet ? !canRead : !requestReady),
+              () => startExport(Boolean(state.packet)),
+            )}
+          >
+            {state.packet && activity !== "request"
+              ? "Check original export status"
+              : "Start snapshot export"}
           </button>
-        )}
-      </div>
-      <div role="status">{statusMessage}</div>
+          {state.packet && requestReady && (
+            <button {...transferAction(busy, () => startExport())}>
+              Retry original export
+            </button>
+          )}
+        </div>
+      </details>
       {state.requestId && (
         <div className="data-load-review">
           <div className="data-section-heading">
             <span>02</span>
             <div>
-              <h3>Prepare and download</h3>
+              <h3 ref={resultHeading} tabIndex={-1}>
+                {state.status === "Completed"
+                  ? "Download your export"
+                  : terminalExport(state.status)
+                    ? "Export result"
+                    : "Preparing your export"}
+              </h3>
               <p>
-                Refresh the request to see when its complete bundle is
-                available.
+                {terminalExport(state.status)
+                  ? state.status === "Completed"
+                    ? "The complete JSON file can be transferred or imported into Open EPM."
+                    : "No complete file is available for this request."
+                  : statusObserver.phase === "watching"
+                    ? "Status updates automatically while you work here."
+                    : "Automatic checks have paused. Check status to continue."}
               </p>
             </div>
           </div>
@@ -940,36 +1113,6 @@ export function DataExport({
             </dd>
           </dl>
           <div className="reviewed-inline-action data-export-actions">
-            <button {...transferAction(busy || !canRead, readStatus)}>
-              Refresh status
-            </button>
-            <label className="review-check">
-              <input
-                type="checkbox"
-                checked={reviewedCancel}
-                disabled={
-                  busy ||
-                  Boolean(state.cancelPacket) ||
-                  !canCancel ||
-                  !cancellable
-                }
-                onChange={(event) => setReviewedCancel(event.target.checked)}
-              />
-              Review cancellation of this exact current state
-            </label>
-            <button
-              {...transferAction(
-                busy ||
-                  (!state.cancelPacket && !reviewedCancel) ||
-                  !canCancel ||
-                  !cancellable,
-                cancel,
-              )}
-            >
-              {state.cancelPacket && activity !== "cancel"
-                ? "Reconcile original cancellation"
-                : "Cancel export"}
-            </button>
             <button
               className="primary"
               {...transferAction(
@@ -983,9 +1126,36 @@ export function DataExport({
               )}
             >
               {downloadComplete
-                ? `Complete bundle downloaded · ${downloadedChunks} chunks`
+                ? downloaded.method === "saved"
+                  ? "Complete export saved"
+                  : "Export sent to browser downloads"
                 : "Download complete JSON bundle"}
             </button>
+            <button
+              {...transferAction(busy || !canRead, async () => {
+                statusObserver.stop();
+                if ((await readStatus()) !== "failed") statusObserver.resume();
+              })}
+            >
+              Check status
+            </button>
+            <details ref={cancellationDetails} className="export-cancellation">
+              <summary>
+                {state.cancelPacket
+                  ? "Resolve cancellation"
+                  : cancellable
+                    ? "Cancel this export"
+                    : "Cancellation details"}
+              </summary>
+
+              <button
+                {...transferAction(busy || !canCancel || !cancellable, cancel)}
+              >
+                {state.cancelPacket && activity !== "cancel"
+                  ? "Reconcile original cancellation"
+                  : "Cancel export"}
+              </button>
+            </details>
           </div>
         </div>
       )}
@@ -994,10 +1164,21 @@ export function DataExport({
           {error}
         </div>
       )}
-      <p className="authority-note">
-        The JSON bundle includes every snapshot part and preserves exact values.
-        Keep the complete file when transferring or re-importing it.
-      </p>
+      {state.status === "Completed" && (
+        <details className="export-file-details">
+          <summary>File contents and snapshot</summary>
+          <p>
+            {exportFileName(app?.name || "application")} contains every verified
+            snapshot part. Keep the complete JSON file for transfer or
+            re-import.
+          </p>
+          <p>
+            Snapshot revision {state.result?.snapshotRevision} · Metadata
+            revision {state.result?.metadataRevision}
+            {downloaded ? ` · ${downloaded.chunks} file parts` : ""}
+          </p>
+        </details>
+      )}
     </section>
   );
 }

@@ -1,0 +1,39 @@
+.workspace-menu[data-always-collapsed="true"] {
+  position: relative;
+  min-width: 0;
+}
+.workspace-menu[data-always-collapsed="true"] > button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  font: inherit;
+  font-size: 13px;
+}
+.workspace-menu[data-always-collapsed="true"] > nav {
+  position: absolute;
+  z-index: 20;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  display: grid;
+  gap: 4px;
+  width: max-content;
+  min-width: 190px;
+  max-width: min(320px, calc(100vw - 32px));
+  max-height: min(65dvh, 600px);
+  overflow: auto;
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: #fff;
+  box-shadow: 0 5px 16px #16274326;
+}
+.workspace-menu[data-always-collapsed="true"] > nav[hidden] {
+  display: none;
+}
+.workspace-menu[data-always-collapsed="true"] > nav > button {
+  width: 100%;
+  text-align: start;
+}

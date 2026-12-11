@@ -6,6 +6,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { ViewMemoryProvider } from "./view-memory";
 import {
   AttributeCatalog,
   attributeListArguments,
@@ -50,6 +51,343 @@ const row = {
   status: "Active" as const,
   state_token: "a".repeat(64),
 };
+
+it("opens and returns from new attribute work without losing the draft or catalogue context", async () => {
+  const requests: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body.program.function);
+      expect(body.program.function).toBe("metadata.attribute-definition.list");
+      return Response.json({
+        result: {
+          rows: [row],
+          nextAfterAttributeId: null,
+          metadataRevision: 7,
+        },
+      });
+    }),
+  );
+  render(
+    <ViewMemoryProvider identity="creator">
+      <AttributeCatalog
+        app={app}
+        catalog={catalog}
+        dimensions={[
+          { dimension_id: "Account", name: "Account", status: "Active" },
+        ]}
+        dimensionId="Account"
+        initialScope="Member"
+        contextLocked
+        metadataRevision={7}
+        onChanged={async () => undefined}
+      />
+    </ViewMemoryProvider>,
+  );
+  const original = await screen.findByRole("button", {
+    name: "External code (Custom01)",
+  });
+  fireEvent.click(original);
+  fireEvent.change(screen.getByLabelText("Search attributes"), {
+    target: { value: "External" },
+  });
+  const create = screen.getByRole("button", { name: "New attribute" });
+  fireEvent.click(create);
+  expect(screen.getByRole("heading", { name: "New attribute" })).toHaveFocus();
+  expect(original).not.toHaveAttribute("aria-current");
+  const identifier = screen.getByLabelText("New Attribute stable ID");
+  expect(identifier).toBeVisible();
+  fireEvent.change(identifier, { target: { value: "BusinessCode" } });
+  fireEvent.change(screen.getByLabelText("New Attribute default name"), {
+    target: { value: "Business code" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Close new attribute" }));
+  expect(create).toHaveFocus();
+  expect(screen.queryByLabelText("New Attribute stable ID")).toBeNull();
+  expect(screen.getByLabelText("Search attributes")).toHaveValue("External");
+  expect(original).toHaveAttribute("aria-current", "true");
+  fireEvent.click(create);
+  expect(screen.getByLabelText("New Attribute stable ID")).toHaveValue(
+    "BusinessCode",
+  );
+  expect(screen.getByLabelText("New Attribute default name")).toHaveValue(
+    "Business code",
+  );
+  expect(
+    requests.every((name) => name === "metadata.attribute-definition.list"),
+  ).toBe(true);
+});
+
+it.each([7, 8])(
+  "replaces an initial definition read when the model advances (new reply revision %s)",
+  async (replyRevision) => {
+    const reads: {
+      signal?: AbortSignal | null;
+      finish: (reply: Response) => void;
+    }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => {
+        expect(JSON.parse(String(init?.body)).program.function).toBe(
+          "metadata.attribute-definition.list",
+        );
+        return new Promise<Response>((finish) =>
+          reads.push({ signal: init?.signal, finish }),
+        );
+      }),
+    );
+    const response = (revision: number, displayName: string) =>
+      Response.json({
+        result: {
+          rows: [{ ...row, display_name: displayName }],
+          nextAfterAttributeId: null,
+          metadataRevision: revision,
+        },
+      });
+    const component = (revision: number) => (
+      <AttributeCatalog
+        app={app}
+        catalog={catalog}
+        dimensions={[]}
+        dimensionId=""
+        metadataRevision={revision}
+        onChanged={async () => undefined}
+      />
+    );
+    const view = render(component(7));
+    await waitFor(() => expect(reads).toHaveLength(1));
+    view.rerender(component(8));
+    await waitFor(() => expect(reads).toHaveLength(2));
+    expect(reads[0].signal?.aborted).toBe(true);
+    await act(async () => reads[0].finish(response(7, "Previous code")));
+    expect(screen.queryByLabelText("Custom01 display name")).toBeNull();
+    await act(async () =>
+      reads[1].finish(response(replyRevision, "Current code")),
+    );
+    if (replyRevision === 8) {
+      expect(await screen.findByLabelText("Custom01 display name")).toHaveValue(
+        "Current code",
+      );
+      expect(screen.getByLabelText("Custom01 display name")).toBeEnabled();
+    } else {
+      expect(screen.queryByLabelText("Custom01 display name")).toBeNull();
+      expect(screen.getByRole("alert")).toHaveTextContent("current model");
+      expect(
+        screen.getByRole("button", { name: "Recheck attribute definitions" }),
+      ).toBeEnabled();
+    }
+    expect(reads).toHaveLength(2);
+  },
+);
+
+it("returns focus during metadata catch-up without losing the attribute draft", async () => {
+  let reads = 0;
+  let finishRead!: (response: Response) => void;
+  const result = (revision: number) =>
+    Response.json({
+      result: {
+        rows: [row],
+        nextAfterAttributeId: null,
+        metadataRevision: revision,
+      },
+    });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() =>
+      ++reads === 1
+        ? Promise.resolve(result(7))
+        : new Promise<Response>((resolve) => {
+            finishRead = resolve;
+          }),
+    ),
+  );
+  const component = (revision: number) => (
+    <AttributeCatalog
+      app={app}
+      catalog={catalog}
+      dimensions={[]}
+      dimensionId=""
+      metadataRevision={revision}
+      onChanged={async () => undefined}
+    />
+  );
+  const view = render(component(7));
+  const origin = await screen.findByRole("button", {
+    name: "External code (Custom01)",
+  });
+  fireEvent.click(origin);
+  fireEvent.click(screen.getByRole("button", { name: "All attributes" }));
+  expect(origin).toHaveFocus();
+  fireEvent.click(origin);
+  fireEvent.change(screen.getByLabelText("Custom01 display name"), {
+    target: { value: "Unsaved business code" },
+  });
+  view.rerender(component(8));
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  expect(origin).toBeDisabled();
+  const catalogue = screen.getByRole("region", { name: "Attribute catalogue" });
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "All attributes" }));
+    expect(catalogue).toHaveFocus();
+  } finally {
+    await act(async () => finishRead(result(8)));
+  }
+  expect(catalogue).toHaveFocus();
+  expect(origin).toBeEnabled();
+  fireEvent.click(origin);
+  expect(screen.getByLabelText("Custom01 display name")).toHaveValue(
+    "Unsaved business code",
+  );
+  expect(reads).toBe(2);
+});
+
+it("keeps the selected attribute and filter through a metadata refresh without retaining old records", async () => {
+  const notes = {
+    ...row,
+    attribute_id: "PlanningNotes",
+    default_name: "PlanningNotes",
+    display_name: "Planning notes",
+    semantic_description: "Previous planning assumptions",
+  };
+  let finishRead: ((response: Response) => void) | undefined;
+  let deferRead = false;
+  const page = (rows: (typeof row)[], revision: number) =>
+    Response.json({
+      result: {
+        rows,
+        nextAfterAttributeId: null,
+        metadataRevision: revision,
+      },
+    });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      if (deferRead)
+        return new Promise<Response>((resolve) => {
+          finishRead = resolve;
+        });
+      const args = JSON.parse(init.body).program.arguments;
+      return page(args.query ? [notes] : [row, notes], 7);
+    }),
+  );
+  function component(show: boolean, revision = 7, authority = 1) {
+    return (
+      <ViewMemoryProvider identity="signed-in-user">
+        {show && (
+          <AttributeCatalog
+            app={app}
+            catalog={{
+              ...catalog,
+              revisions: {
+                ...catalog.revisions,
+                metadata: revision,
+                security: authority,
+              },
+            }}
+            dimensions={[]}
+            dimensionId=""
+            metadataRevision={revision}
+            onChanged={async () => {}}
+          />
+        )}
+      </ViewMemoryProvider>
+    );
+  }
+  const view = render(component(true));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Planning notes (PlanningNotes)",
+    }),
+  );
+  fireEvent.change(screen.getByLabelText("Search attributes"), {
+    target: { value: "Planning" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  await waitFor(() =>
+    expect(screen.queryByLabelText("Custom01 display name")).toBeNull(),
+  );
+  expect(
+    screen.getByLabelText("PlanningNotes semantic description"),
+  ).toHaveValue(notes.semantic_description);
+  view.rerender(component(false));
+  deferRead = true;
+  view.rerender(component(true, 8));
+  expect(screen.getByLabelText("Search attributes")).toHaveValue("Planning");
+  expect(
+    screen.queryByLabelText("PlanningNotes semantic description"),
+  ).toBeNull();
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  await act(async () =>
+    finishRead!(
+      page(
+        [{ ...notes, semantic_description: "Saved planning assumptions" }],
+        8,
+      ),
+    ),
+  );
+  expect(
+    screen.getByLabelText("PlanningNotes semantic description"),
+  ).toHaveValue("Saved planning assumptions");
+  expect(
+    screen
+      .getByLabelText("PlanningNotes semantic description")
+      .closest(".catalog-list-detail"),
+  ).toHaveAttribute("data-detail-open", "true");
+  // A new authority must not inherit the old filter/selection or cached records.
+  finishRead = undefined;
+  view.rerender(component(true, 8, 2));
+  expect(screen.getByLabelText("Search attributes")).toHaveValue("");
+  expect(
+    screen.queryByLabelText("PlanningNotes semantic description"),
+  ).toBeNull();
+  await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+  await act(async () => finishRead!(page([row], 8)));
+  expect(screen.getByLabelText("Custom01 display name")).toBeVisible();
+});
+
+it("returns to the list when the remembered attribute is absent from the fresh read", async () => {
+  let rows = [row, { ...row, attribute_id: "Other", display_name: "Other" }];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () =>
+      Response.json({
+        result: {
+          rows,
+          nextAfterAttributeId: null,
+          metadataRevision: 7,
+        },
+      }),
+    ),
+  );
+  function component(show: boolean) {
+    return (
+      <ViewMemoryProvider identity="signed-in-user">
+        {show && (
+          <AttributeCatalog
+            app={app}
+            catalog={catalog}
+            dimensions={[]}
+            dimensionId=""
+            metadataRevision={7}
+            onChanged={async () => {}}
+          />
+        )}
+      </ViewMemoryProvider>
+    );
+  }
+  const view = render(component(true));
+  fireEvent.click(await screen.findByRole("button", { name: "Other" }));
+  view.rerender(component(false));
+  rows = [row];
+  view.rerender(component(true));
+  const field = await screen.findByLabelText("Custom01 display name");
+  expect(screen.queryByLabelText("Other display name")).toBeNull();
+  expect(field.closest(".catalog-list-detail")).toHaveAttribute(
+    "data-detail-open",
+    "false",
+  );
+});
 
 it("builds scope-aware bounded reads and unchanged mutation envelopes", () => {
   expect(attributeListArguments("Dimension", "Entity", "", "All")).toEqual({
@@ -127,11 +465,11 @@ it("renders the authoritative Attribute Catalog as an editable grid", async () =
       onChanged={async () => undefined}
     />,
   );
-  await waitFor(() => expect(screen.getAllByText("Custom01")).toHaveLength(2));
+  await screen.findByRole("article", { name: "Attribute Custom01" });
   expect(screen.getByLabelText("Custom01 display name")).toHaveValue(
     "External code",
   );
-  expect(screen.getByText("1 current rows")).toBeInTheDocument();
+  expect(screen.getByText("1 attribute")).toBeInTheDocument();
   expect(calls[0]).toEqual(
     expect.objectContaining({
       program: {
@@ -184,7 +522,7 @@ it("switches to the selected member context and inspects usage", async () => {
       onChanged={async () => undefined}
     />,
   );
-  await waitFor(() => expect(screen.getAllByText("Custom01")).toHaveLength(2));
+  await screen.findByRole("article", { name: "Attribute Custom01" });
   fireEvent.change(screen.getByLabelText("Attribute scope"), {
     target: { value: "Member" },
   });

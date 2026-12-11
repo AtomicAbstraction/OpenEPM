@@ -1,0 +1,98 @@
+.workflow-result-status {
+  padding: 10px 12px;
+  border-left: 3px solid var(--line);
+  background: var(--surface-soft);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.workflow-result-status:empty {
+  display: none;
+}
+.workflow-result-status[data-status="published"] {
+  border-color: #397453;
+  background: #f0f7f2;
+}
+.workflow-step-results {
+  min-width: 0;
+  margin-block: 12px;
+}
+.workflow-step-results > h4 {
+  margin: 0 0 6px;
+}
+.workflow-step-results > ol {
+  margin: 0;
+  padding-left: 28px;
+  border-top: 1px solid var(--line);
+}
+.workflow-step-results > ol > li {
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line);
+}
+.workflow-step-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(100px, auto) auto;
+  gap: 6px 16px;
+  align-items: center;
+}
+.workflow-step-row > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workflow-step-completed {
+  color: #295c40;
+}
+.workflow-step-unconfirmed {
+  color: var(--muted);
+}
+.workflow-step-inspection > .section-heading-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-block: 10px 6px;
+}
+.workflow-step-inspection > .section-heading-row h5 {
+  margin: 0;
+  font-size: 1rem;
+}
+.workflow-result-exception {
+  padding: 10px 12px;
+  border-left: 3px solid #966217;
+  background: #fff8e9;
+  color: #62420f;
+}
+@media (max-width: 700px) {
+  .workflow-step-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .workflow-step-row > button {
+    justify-self: start;
+  }
+}
+
+.workflow-run-result summary,
+.workflow-recovery-details > summary {
+  min-height: 32px;
+  padding-block: 6px;
+  box-sizing: border-box;
+}
+.workflow-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.workflow-result-actions > p {
+  flex-basis: 100%;
+  margin: 0;
+}
+
+.run-return-view {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+}

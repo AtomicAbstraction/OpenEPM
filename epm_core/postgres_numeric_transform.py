@@ -108,19 +108,13 @@ def decode_program(normalized):
         raise ValueError("NUMERIC_TRANSFORM_NORMALIZED_PROGRAM_INVALID") from error
 
 
-def prepare(db, scope, normalized, *, identity, workflow_role, fact_state=None):
-    """Resolve/evaluate a candidate without publishing; reusable by private Test.
+def resolve_targets(db, scope, normalized, *, fact_state=None):
+    """Resolve this operation's bounded existing numeric targets, without arithmetic or effects.
 
-    Private Test may provide a trusted server-only fact_state implementing
-    select_existing_facts(db, scope, member_sets, snapshot_revision, limit) with
-    CubeQuery row shape, and numeric_inputs(db, scope, rows) with FactBatch input
-    shape. Metadata/hierarchy resolution, typing, authorization, coordinate/CAS/
-    detail validation and arithmetic stay here. No provider crosses the public
-    wire. This function has no receipt, revision or fact-write path.
+    The caller must authorize every returned coordinate before using or
+    disclosing it. The same selection, metadata cut and target budget serve
+    discovery, typed-rule admission and private/public evaluation.
     """
-    from .postgres_numeric_sequence import (
-        initial_state, enforce_sequence_dimensional_security,
-        enforce_sequence_target_policy)
     state = db.execute("""SELECT metadata_revision,data_revision,policy_revision,
         commit_revision,processing_mode,a.status FROM epm.application_state
         JOIN epm.application a USING(workspace_id,application_id)
@@ -150,10 +144,21 @@ def prepare(db, scope, normalized, *, identity, workflow_role, fact_state=None):
         for ordinal, row in enumerate(row for row in source if row["kind"] == "numeric")]
     if not rows:
         raise ValueError("NUMERIC_TRANSFORM_NO_MATCHING_NUMERIC_FACTS")
+    return state, selected, state_tokens, rows
+
+
+def prepare(db, scope, normalized, *, identity, workflow_role, fact_state=None):
+    """Evaluate a private candidate through the shared exact numeric core."""
+    from .postgres_numeric_sequence import (
+        initial_state, enforce_sequence_dimensional_security,
+        enforce_sequence_target_policy)
+    state, selected, state_tokens, rows = resolve_targets(
+        db, scope, normalized, fact_state=fact_state)
+    args = normalized["arguments"]
     expanded = {"function": FUNCTION, "statements": rows}
     enforce_sequence_dimensional_security(db, identity, scope, expanded)
     initial = initial_state(db, scope, expanded, fact_state=fact_state)
-    enforce_sequence_target_policy(db, scope, expanded, workflow_role)
+    enforce_sequence_target_policy(db, scope, expanded, workflow_role, identity=identity)
     tape = instructions([{"ordinal": 1, "series_key": "current", "op": "set",
                           "expression": args["expression"]}])
     if len(tape) * len(rows) > MAX_INSTRUCTIONS:
@@ -175,13 +180,21 @@ def prepare(db, scope, normalized, *, identity, workflow_role, fact_state=None):
     return candidate
 
 
-def preview(language, scope, raw):
+def preview(language, scope, raw, *, rule_admission=None, dependencies=()):
     normalized = compile_program(raw)
     with connect_postgres(language.dsn, row_factory=dict_row) as db:
         with db.transaction():
             PostgresNumericFactStore._set_scope(db, scope)
+            PostgresAccessChecker.lock_directory_membership_for_assignment(db)
             access = PostgresAccessChecker.check_in_transaction(
-                db, language.identity, scope, "write", function=FUNCTION)
+                db, language.identity, scope, "write",
+                function='application.rule.run' if rule_admission is not None else FUNCTION)
+            if rule_admission is not None:
+                from .postgres_job_origin import verify_admission
+                PostgresAccessChecker.require_capability_in_transaction(db, scope, FUNCTION)
+                key = f'rule-{rule_admission.application_rule_workflow_id}-{rule_admission.unit_ordinal}'
+                verify_admission(db, scope, language.identity, rule_admission,
+                    function_name=FUNCTION, idempotency_key=key, dependencies=dependencies)
             candidate = prepare(db, scope, normalized,
                 identity=language.identity, workflow_role=access.role)
             current = db.execute("""SELECT metadata_revision,data_revision,policy_revision
@@ -219,14 +232,19 @@ def stage(dsn, scope, claim, identity):
         with db.transaction():
             configure_statement_timeout(db, 5000)
             PostgresNumericFactStore._set_scope(db, scope)
-            access = PostgresAccessChecker.check_in_transaction(
-                db, identity, scope, "write", function=FUNCTION)
+            PostgresAccessChecker.lock_directory_membership_for_assignment(db)
             job = db.execute("""SELECT *,lease_until>clock_timestamp() live FROM epm.job
                 WHERE workspace_id=%s AND application_id=%s AND job_id=%s""",
                 (scope.workspace_id, scope.application_id, claim["job_id"])).fetchone()
             if (job is None or job["issuer"] != identity.issuer
                     or job["subject_id"] != identity.subject_id):
                 raise ValueError("JOB_UNAVAILABLE")
+            rule_child = bool(job and job['admission_origin_kind'] == 'application_rule')
+            access = PostgresAccessChecker.check_in_transaction(
+                db, identity, scope, "write", function='application.rule.run' if rule_child else FUNCTION)
+            if rule_child:
+                PostgresAccessChecker.require_capability_in_transaction(db, scope, FUNCTION)
+                _require_python_job_authority(db, scope, job, replay_only=True)
             if job["status"] == "published":
                 return
             if (job["status"] != "running" or not job["live"]

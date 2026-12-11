@@ -131,21 +131,13 @@ def _validation_statuses(db, scope, sources, identity, authority_digest):
     """
     if not sources:
         return {}
-    from .postgres_python_definitions import KINDS
+    from .postgres_python_definitions import SOURCE_DECLARATION_COLUMNS, source_declaration
     rows = db.execute('''WITH actor AS (
         SELECT %s::text AS issuer,%s::text AS subject_id,%s::text AS authority_digest
         )
         SELECT requested.program_id,requested.source_token,b.build_id,b.status,
         b.error_code,b.diagnostics,b.owned_by_caller,
-        a.canonical_plan#>>'{units,0,operations,0,function}' AS definition_function,
-        COALESCE(a.canonical_plan#>>'{units,0,operations,0,arguments,ruleId}',
-          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,listId}',
-          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,definitionId}') AS definition_id,
-        COALESCE((SELECT jsonb_agg(parameter.value - 'sample' ORDER BY parameter.ordinal)
-          FROM jsonb_array_elements(COALESCE(
-            a.canonical_plan#>'{units,0,operations,0,arguments,definition,parameters}',
-            '[]'::jsonb)) WITH ORDINALITY AS parameter(value,ordinal)),
-          '[]'::jsonb) AS definition_parameters,
+''' + SOURCE_DECLARATION_COLUMNS + ''',
         (b.expected_metadata_revision=s.metadata_revision
           AND b.expected_policy_revision=s.policy_revision
           AND b.expected_schema_epoch=s.schema_epoch
@@ -175,10 +167,7 @@ def _validation_statuses(db, scope, sources, identity, authority_digest):
         'buildId': row['build_id'], 'taskId': 'p:' + row['build_id'],
         'purpose': 'Validation', 'status': row['status'], 'current': row['current'],
         'ownedByCaller': row['owned_by_caller'],
-        **({'definition': {'kind': KINDS[row['definition_function']],
-            'definitionId': row['definition_id'],
-            'parameters': row['definition_parameters']}}
-            if row['definition_function'] in KINDS else {}),
+        **source_declaration(row),
         **({'errorCode': row['error_code']} if row['error_code'] else {}),
         **({'diagnostics': row['diagnostics']} if row['diagnostics'] is not None else {})}
         for row in rows}
@@ -188,18 +177,10 @@ def _impact_statuses(db, scope, sources, identity, authority_digest, *, group_te
     """Caller-owned Test summaries, filtered by current disclosure authority."""
     if not sources:
         return {}
-    from .postgres_python_definitions import KINDS
+    from .postgres_python_definitions import SOURCE_DECLARATION_COLUMNS, source_declaration
     rows = db.execute('''SELECT requested.program_id,requested.source_token,b.build_id,b.status,
         b.error_code,b.diagnostics,
-        a.canonical_plan#>>'{units,0,operations,0,function}' AS definition_function,
-        COALESCE(a.canonical_plan#>>'{units,0,operations,0,arguments,ruleId}',
-          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,listId}',
-          a.canonical_plan#>>'{units,0,operations,0,arguments,definition,definitionId}') AS definition_id,
-        COALESCE((SELECT jsonb_agg(parameter.value - 'sample' ORDER BY parameter.ordinal)
-          FROM jsonb_array_elements(COALESCE(
-            a.canonical_plan#>'{units,0,operations,0,arguments,definition,parameters}',
-            '[]'::jsonb)) WITH ORDINALITY AS parameter(value,ordinal)),
-          '[]'::jsonb) AS definition_parameters,
+''' + SOURCE_DECLARATION_COLUMNS + ''',
         (b.expected_metadata_revision=s.metadata_revision
           AND b.expected_policy_revision=s.policy_revision
           AND b.expected_schema_epoch=s.schema_epoch AND (NOT %s OR b.status<>'sealed' OR
@@ -222,10 +203,7 @@ def _impact_statuses(db, scope, sources, identity, authority_digest, *, group_te
     return {(row['program_id'], row['source_token']): {
         'buildId': row['build_id'], 'taskId': 'p:' + row['build_id'],
         'purpose': 'ImpactTest', 'status': row['status'], 'current': row['current'],
-        **({'definition': {'kind': KINDS[row['definition_function']],
-            'definitionId': row['definition_id'],
-            'parameters': row['definition_parameters']}}
-            if row['definition_function'] in KINDS else {}),
+        **source_declaration(row),
         **({'errorCode': row['error_code']} if row['error_code'] else {}),
         **({'diagnostics': row['diagnostics']} if row['diagnostics'] is not None else {})}
         for row in rows}
@@ -262,11 +240,16 @@ class PostgresPythonPrograms:
     SAVE,READ,LIST,ACTIVATE,DEACTIVATE,DELETE=(
         SAVE,READ,LIST,ACTIVATE,DEACTIVATE,DELETE)
 
-    def __init__(self,dsn: str,*,identity: VerifiedIdentity):
+    def __init__(self,dsn: str,*,identity: VerifiedIdentity,approved_profiles=()):
         if not isinstance(identity,VerifiedIdentity):
             raise ValueError('Verified identity is required')
+        from .postgres_python_environments import ApprovedPythonEnvironment
+        if (type(approved_profiles) is not tuple
+                or any(not isinstance(p,ApprovedPythonEnvironment) for p in approved_profiles)):
+            raise ValueError('PYTHON_ENVIRONMENT_CONFIGURATION_INVALID')
         assert_nonowner_role(dsn,'epm_runtime',('python_program_definition',))
         self.dsn,self.identity=dsn,identity
+        self.approved_profiles=approved_profiles
 
     def execute(self,scope: ApplicationScope,raw: dict,*,idempotency_key: str)->dict:
         function=raw.get('function') if type(raw) is dict else None
@@ -574,7 +557,11 @@ class PostgresPythonPrograms:
             if row is None:
                 return {'programId': args['programId'], 'defined': False}
             summary, = self._summaries(db, scope, [row], authority_digest, access=access)
+            from .python_authoring_inventory import environment_authoring
+            guidance=environment_authoring(db,scope,row['environment_id'],
+                row['environment_state_token'],self.approved_profiles)
             return {**summary, 'defined': True, 'sourceText': row['source_text'],
+                    'environmentAuthoring':guidance,
                     'updatedAt': row['updated_at'].isoformat()}
 
     def list(self,scope: ApplicationScope,raw: dict)->dict:

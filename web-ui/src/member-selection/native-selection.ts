@@ -1,5 +1,5 @@
 import { ApiError, readProgram } from "../api";
-import type { ApplicationCatalog, ApplicationSummary } from "../types";
+import type { ApplicationCatalog, Scope } from "../types";
 import type {
   MemberListExpression,
   NavigationExpression,
@@ -10,7 +10,7 @@ export const navigationLabels: Record<NavigationOperation, string> = {
   top: "Scope top",
   all: "All active members",
   roots: "Roots",
-  unplaced: "Unplaced members",
+  unplaced: "Outside hierarchy",
   leaves: "All base members",
   self: "Self",
   is_base: "This member if base",
@@ -78,6 +78,9 @@ function selectionReadArguments(
         dimensionId,
         expression,
         limit: 100,
+        // Choosers consume identities, names and paths. Attribute predicates
+        // remain evaluated by the core without returning their value payloads.
+        view: "basic",
         expectedMetadataRevision: revisions.metadata,
         expectedPolicyRevision: revisions.policy,
         expectedSecurityRevision: revisions.security,
@@ -121,7 +124,7 @@ export function navigation(
   };
 }
 export async function readNativeSelection(
-  app: ApplicationSummary,
+  app: Scope,
   dimensionId: string,
   revisions: SelectionReadRevisions,
   expression: NavigationExpression,
@@ -187,7 +190,7 @@ type SelectionPage = Pick<
 
 /** Resolve a complete ordered result without publishing a partial selection. */
 export async function collectSelectionRows(
-  app: ApplicationSummary,
+  app: Scope,
   dimensionId: string,
   revisions: SelectionReadRevisions,
   expression: MemberListExpression,

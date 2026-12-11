@@ -406,7 +406,7 @@ class PostgresGrantStore:
                 row = db.execute('''SELECT receipt.operation_id,
                         receipt.action,receipt.committed_at,
                         receipt.command_digest,receipt.payload_digest,
-                        receipt.actor_digest,
+                        receipt.actor_digest,receipt.result->>'refusalCode' AS refusal_code,
                         CASE WHEN receipt.action='application-authorization.apply'
                              THEN receipt.result->'impact'->'requesterBenefit' END AS requester_benefit,
                         CASE WHEN receipt.action='application-authorization.apply'
@@ -430,7 +430,10 @@ class PostgresGrantStore:
                     'applicationId': scope.application_id,
                     'operationId': row['operation_id'],
                     'action': row['action'],
-                    'outcome': 'Committed',
+                    'outcome': ('NotApplied' if row.get('refusal_code') ==
+                        'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED' else 'Committed'),
+                    **({'refusalCode':row['refusal_code']}
+                       if row.get('refusal_code') == 'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED' else {}),
                     'committedAt': row['committed_at'].isoformat(),
                     'commandDigest': row['command_digest'],
                     'payloadDigest': row['payload_digest'],

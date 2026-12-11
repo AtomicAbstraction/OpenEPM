@@ -1,10 +1,100 @@
 import type { CubeSelection } from "./member-selection/selection-types";
 
 export type GridReadSemantics = "stored" | "own" | "effective";
+export type GridSavedViewReference = {
+  gridId: string;
+  stateToken: string;
+  canonicalDigest: string;
+};
+
+export type GridMemberListReference = { dimensionId: string; listId: string };
+
+/** References in the requested selection, not a diagnosis of the failing list. */
+export function gridMemberListReferences(
+  selection: CubeSelection,
+): GridMemberListReference[] {
+  const references = new Map<string, GridMemberListReference>();
+  for (const dimension of selection.dimensions) {
+    for (const selector of [dimension.include, dimension.exclude]) {
+      if (selector?.kind !== "member_list") continue;
+      const reference = {
+        dimensionId: dimension.dimensionId,
+        listId: selector.listId,
+      };
+      references.set(
+        JSON.stringify([reference.dimensionId, reference.listId]),
+        reference,
+      );
+    }
+  }
+  return [...references.values()];
+}
+
+export function gridReadFailure(code: string | undefined, message: string) {
+  if (code === "RESOURCE_LIMIT")
+    return {
+      title: "Choose a smaller selection",
+      message:
+        "This view exceeds its read limits. Select fewer members in the point of view or row and column selections, then apply the layout.",
+      memberLists: false,
+      access: false,
+      resource: true,
+    };
+  if (code === "CUBE_SELECTION_METADATA_STALE")
+    return {
+      title: "Model changed",
+      message:
+        "This view was saved for an earlier model version. Update it to use the current model, keeping its member selections, layout and value source.",
+      memberLists: false,
+      access: false,
+      model: true,
+    };
+  if (code === "APPLICATION_ACTION_REQUIRED")
+    return {
+      title: "View access unavailable",
+      message:
+        "Your current permissions do not allow this view to be read. Ask an application administrator to check your access, then retry this view.",
+      memberLists: false,
+      access: true,
+    };
+  if (code === "CUBE_SELECTION_MEMBER_LIST_UNPUBLISHED")
+    return {
+      title: "Member list unavailable",
+      message:
+        "A member list used by this view is inactive or no longer available.",
+      memberLists: true,
+      access: false,
+    };
+  if (code === "METADATA_SELECTION_SCOPE_UNAVAILABLE")
+    return {
+      title: "Selection unavailable",
+      message:
+        "This selection is unavailable for your current access. Ask an application administrator to check access to the selected members and lists.",
+      memberLists: false,
+      access: false,
+    };
+  return {
+    title: "Values unavailable",
+    message,
+    memberLists: false,
+    access: false,
+  };
+}
 export type GridDataSource = {
   kind: "raw" | "calculated" | "combined";
   resultKey: string | null;
 };
+
+/** Default only when the caller has not supplied an explicit read policy. */
+export function defaultSavedViewReadSemantics(
+  source: GridDataSource,
+  resolvedReadAvailable: boolean,
+  groupAssigned: boolean,
+): "own" | "stored" {
+  return source.kind === "raw" && resolvedReadAvailable && !groupAssigned
+    ? "own"
+    : "stored";
+}
 export type GridLayout = {
   rows: string[];
   columns: string[];
@@ -24,6 +114,7 @@ export type GridReadPlan =
       kind: "canonical";
       function: "facts.cube.resolved.read";
       view: { dataSource: GridDataSource; selection: CubeSelection };
+      savedView?: GridSavedViewReference;
       readPolicy: { semantics: "stored" | "own" };
       label: string;
     }
@@ -87,6 +178,8 @@ export function gridReadPlan({
   bindingId,
   bindingStateToken,
   canonicalViewRead = false,
+  currentSavedViewRead = false,
+  savedView,
 }: {
   view: { dataSource: GridDataSource; selection: CubeSelection } | null;
   semantics: GridReadSemantics;
@@ -95,12 +188,14 @@ export function gridReadPlan({
   bindingId: string;
   bindingStateToken: string;
   canonicalViewRead?: boolean;
+  currentSavedViewRead?: boolean;
+  savedView?: GridSavedViewReference;
 }): GridReadPlan {
   const layer = view?.dataSource.kind;
-  if (view && canonicalViewRead) {
+  if (view && (canonicalViewRead || (currentSavedViewRead && savedView))) {
     if (semantics === "effective")
       throw new Error(
-        "This saved source layer cannot be replaced by an effective binding. Use the separate governed binding read.",
+        "This saved source layer cannot be replaced by an effective binding. Use the separate binding read.",
       );
     if (semantics === "own" && layer !== "raw")
       throw new Error(
@@ -110,6 +205,7 @@ export function gridReadPlan({
       kind: "canonical",
       function: "facts.cube.resolved.read",
       view,
+      ...(currentSavedViewRead && savedView ? { savedView } : {}),
       readPolicy: { semantics },
       label: canonicalGridReadLabel(view.dataSource, semantics),
     };
@@ -176,7 +272,7 @@ export function gridReadPlan({
       bindingStateToken,
       hierarchies: [],
     },
-    label: `Effective governed value · binding ${bindingId}`,
+    label: `Effective value · binding ${bindingId}`,
   };
 }
 

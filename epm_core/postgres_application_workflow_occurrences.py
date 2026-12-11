@@ -86,6 +86,22 @@ _EVIDENCE_ACTION_LABELS={
     "facts.numeric.batch":"Numeric data update",
     CALCULATION_FUNCTION:"Calculated result",
 }
+
+def _worklist_rows(cursor, page_limit: int):
+    """Fetch only bounded batches from this page's private server cursor."""
+    remaining = _MAX_WORKLIST_SCAN + 1
+    size = page_limit + 1
+    while remaining:
+        rows = cursor.fetchmany(min(size, remaining))
+        if not rows:
+            return
+        remaining -= len(rows)
+        yield from rows
+        # Sparse eligibility must not turn a one-item page into thousands of
+        # network round trips. Further batches stay bounded to one full page.
+        size = _WORKLIST_PAGE_LIMIT + 1
+
+
 _TABLES=("application_workflow_definition",
     "application_workflow_assignment_pin","application_workflow_occurrence",
     "application_workflow_activity","application_workflow_event",
@@ -368,12 +384,15 @@ def navigation_read_contract(function: str) -> dict:
                                    ("afterActivityId", "afterOccurrenceId"))]
         row = obj({"occurrenceId": occurrence_id, "occurrenceStateToken": digest,
             "flowId": identifier, "flowStateToken": digest, "definitionDigest": digest,
+            "flowName": text_value, "occurrenceStartedAt": instant,
             "activityId": identifier, "activityStateToken": digest, "name": text_value,
             "kind": kind, "destination": destination_schema(), "assignmentResolution": assignment})
         blocked = obj({"occurrenceId": occurrence_id, "flowId": identifier, "activityId": identifier,
+            "flowName": text_value, "occurrenceStartedAt": instant,
             "name": text_value, "reason": {"enum": ["SelectionMetadataChanged",
                 "WorkflowDefinitionUnavailable", "WorkflowDependencyUnavailable"]}})
         waiting = obj({"occurrenceId": occurrence_id, "flowId": identifier, "activityId": identifier,
+            "flowName": text_value, "occurrenceStartedAt": instant,
             "name": text_value, "reason": {"enum": ["DependencyPending", "ReturnedForRework"]}})
         result = obj({"items": {"type": "array", "maxItems": _WORKLIST_PAGE_LIMIT, "items": row},
             "blockedItems": {"type": "array", "maxItems": _WORKLIST_PAGE_LIMIT, "items": blocked},
@@ -391,6 +410,7 @@ def navigation_read_contract(function: str) -> dict:
         ]
         rules = [
             "Items contain currently assigned Ready activities under the effective calling identity. Each page resolves the activities and their dependencies from one committed snapshot.",
+            "Every returned activity includes the pinned workflow display name in flowName and the recorded occurrence start instant in occurrenceStartedAt. The start instant is not a due date or planning period; occurrenceId remains the exact run identity.",
             "Set includeBlocked to true to receive blockedItems for work still assigned to the caller whose exact workflow definition or dependencies no longer validate. These rows allow history inspection. Ask an application administrator to review the workflow before starting replacement work.",
             "Set includeWaiting to true to receive waitingItems for assigned activities with unresolved predecessors or returned work. A waiting row identifies the exact activity for inspection. Only items contains Ready activities and their action tokens.",
             "Pass occurrenceId to read only assigned work in that exact occurrence. Unknown and unassigned occurrences yield empty results under current application access.",
@@ -899,50 +919,8 @@ class PostgresApplicationWorkflowOccurrences:
             # Narrow the scan using the canonical assignment pinned to each
             # workflow activity. The compiled assignment, selection, effective
             # dates and current workflow still govern every returned row.
-            rows=db.execute("""WITH principal_candidates AS MATERIALIZED (
-                  SELECT d.workspace_id,d.application_id,d.assignment_set_id,
-                    d.state_token,d.definition_digest,entry.value->>'assignmentId' AS assignment_id,
-                    (entry.value->'subjects' ? %(subject)s
-                     OR entry.value->'groups' ?| %(groups)s::text[]) AS can_act,
-                    EXISTS (
-                      SELECT 1 FROM jsonb_array_elements(entry.value->'reviewerChain') r(value)
-                      WHERE (r.value->>'kind'='Subject' AND r.value->>'id'=%(subject)s)
-                         OR (r.value->>'kind'='Group' AND r.value->>'id'=ANY(%(groups)s::text[]))
-                    ) AS can_review
-                  FROM epm.application_assignment_definition d
-                  CROSS JOIN LATERAL jsonb_array_elements(d.definition->'assignments') entry(value)
-                  WHERE d.workspace_id=%(workspace)s AND d.application_id=%(application)s
-                    AND d.status='Active' AND d.updater_issuer=%(issuer)s
-                )
-                SELECT a.*,o.flow_digest,o.flow_state_token,
-                  o.state_token AS occurrence_state_token
-                FROM epm.application_workflow_activity a
-                JOIN epm.application_workflow_occurrence o USING(
-                  workspace_id,application_id,occurrence_id,flow_id)
-                JOIN epm.application_workflow_assignment_pin p USING(
-                  workspace_id,application_id,flow_id,activity_id)
-                JOIN principal_candidates candidate
-                  ON (candidate.workspace_id,candidate.application_id,candidate.assignment_set_id,
-                      candidate.state_token,candidate.definition_digest,candidate.assignment_id) =
-                     (p.workspace_id,p.application_id,p.assignment_set_id,
-                      p.assignment_state_token,p.assignment_digest,p.assignment_id)
-                WHERE a.workspace_id=%(workspace)s AND a.application_id=%(application)s
-                  AND o.status='Active' AND a.status=ANY(%(statuses)s)
-                  AND (%(occurrence)s::text IS NULL OR a.occurrence_id=%(occurrence)s)
-                  AND ((a.kind='Action' AND candidate.can_act)
-                    OR (a.kind='Review' AND candidate.can_review))
-                  AND (%(after_occurrence)s::text IS NULL OR
-                    (a.occurrence_id,a.activity_id)>(%(after_occurrence)s,%(after_activity)s))
-                ORDER BY a.occurrence_id,a.activity_id LIMIT %(scan_limit)s""",{
-                "workspace":scope.workspace_id, "application":scope.application_id,
-                "subject":self.identity.subject_id, "issuer":self.identity.issuer,
-                "groups":list(access.groups), "occurrence":occurrence_id,
-                "statuses": ["Ready", "Blocked", "Returned"] if include_waiting else ["Ready"],
-                "after_occurrence":after_occurrence_id,
-                "after_activity":after_activity_id,
-                "scan_limit":_MAX_WORKLIST_SCAN+1,
-            }).fetchall()
-            cache = {}
+            cache, assignments = {}, {}
+            incomplete = False
             items, blocked, waiting = [], [], []
             result = {"items": items, "nextCursor": None}
             if include_blocked:
@@ -950,49 +928,112 @@ class PostgresApplicationWorkflowOccurrences:
             if include_waiting:
                 result["waitingItems"] = waiting
             last = None
-            for row in rows[:_MAX_WORKLIST_SCAN]:
-                key=(row["flow_id"],row["flow_state_token"],row["flow_digest"])
-                if key not in cache:
-                    cache[key] = self._worklist_resolution(
-                        db, scope, row, available_functions, state["metadata_revision"])
-                model, members, reason = cache[key]
-                if reason and not include_blocked:
-                    continue
-                activity=self._activity(model,row["activity_id"])
-                try:
-                    if reason:
-                        _, assignment, issuer = self._current_assignment(db, scope, activity, now)
-                        self._require_assignment_principal(activity, assignment, issuer, access.groups)
-                    else:
-                        resolution = self._assignment(db, scope, activity, members,
-                            require_entitlement=True, now=now, groups=access.groups)
-                except ValueError as error:
-                    if str(error) in _ASSIGNMENT_UNAVAILABLE_CODES:
+            # A client cursor transfers the whole bounded scan even when the
+            # page is already complete. Keep the portal private to this read and
+            # close it before the final current-authority check, including errors.
+            with db.cursor(name="epm_worklist", row_factory=dict_row) as cursor:
+                cursor.execute("""WITH principal_candidates AS MATERIALIZED (
+                      SELECT d.workspace_id,d.application_id,d.assignment_set_id,
+                        d.state_token,d.definition_digest,entry.value->>'assignmentId' AS assignment_id,
+                        (entry.value->'subjects' ? %(subject)s
+                         OR entry.value->'groups' ?| %(groups)s::text[]) AS can_act,
+                        EXISTS (
+                          SELECT 1 FROM jsonb_array_elements(entry.value->'reviewerChain') r(value)
+                          WHERE (r.value->>'kind'='Subject' AND r.value->>'id'=%(subject)s)
+                             OR (r.value->>'kind'='Group' AND r.value->>'id'=ANY(%(groups)s::text[]))
+                        ) AS can_review
+                      FROM epm.application_assignment_definition d
+                      CROSS JOIN LATERAL jsonb_array_elements(d.definition->'assignments') entry(value)
+                      WHERE d.workspace_id=%(workspace)s AND d.application_id=%(application)s
+                        AND d.status='Active' AND d.updater_issuer=%(issuer)s
+                    )
+                    SELECT a.*,o.flow_digest,o.flow_state_token,
+                      o.started_at AS occurrence_started_at,
+                      o.state_token AS occurrence_state_token
+                    FROM epm.application_workflow_activity a
+                    JOIN epm.application_workflow_occurrence o USING(
+                      workspace_id,application_id,occurrence_id,flow_id)
+                    JOIN epm.application_workflow_assignment_pin p USING(
+                      workspace_id,application_id,flow_id,activity_id)
+                    JOIN principal_candidates candidate
+                      ON (candidate.workspace_id,candidate.application_id,candidate.assignment_set_id,
+                          candidate.state_token,candidate.definition_digest,candidate.assignment_id) =
+                         (p.workspace_id,p.application_id,p.assignment_set_id,
+                          p.assignment_state_token,p.assignment_digest,p.assignment_id)
+                    WHERE a.workspace_id=%(workspace)s AND a.application_id=%(application)s
+                      AND o.status='Active' AND a.status=ANY(%(statuses)s)
+                      AND (%(occurrence)s::text IS NULL OR a.occurrence_id=%(occurrence)s)
+                      AND ((a.kind='Action' AND candidate.can_act)
+                        OR (a.kind='Review' AND candidate.can_review))
+                      AND (%(after_occurrence)s::text IS NULL OR
+                        (a.occurrence_id,a.activity_id)>(%(after_occurrence)s,%(after_activity)s))
+                    ORDER BY a.occurrence_id,a.activity_id LIMIT %(scan_limit)s""",{
+                    "workspace":scope.workspace_id, "application":scope.application_id,
+                    "subject":self.identity.subject_id, "issuer":self.identity.issuer,
+                    "groups":list(access.groups), "occurrence":occurrence_id,
+                    "statuses": ["Ready", "Blocked", "Returned"] if include_waiting else ["Ready"],
+                    "after_occurrence":after_occurrence_id,
+                    "after_activity":after_activity_id,
+                    "scan_limit":_MAX_WORKLIST_SCAN+1,
+                })
+                for index, row in enumerate(_worklist_rows(cursor, limit)):
+                    if index == _MAX_WORKLIST_SCAN:
+                        incomplete = True
+                        break
+                    key=(row["flow_id"],row["flow_state_token"],row["flow_digest"])
+                    if key not in cache:
+                        cache[key] = self._worklist_resolution(
+                            db, scope, row, available_functions, state["metadata_revision"])
+                    model, members, reason = cache[key]
+                    if reason and not include_blocked:
                         continue
-                    raise
-                if len(items) + len(blocked) + len(waiting) == limit:
-                    result["nextCursor"] = last
-                    break
-                last = {"afterOccurrenceId": row["occurrence_id"], "afterActivityId": row["activity_id"]}
-                identity = {"occurrenceId": row["occurrence_id"], "activityId": row["activity_id"],
-                    "flowId": row["flow_id"], "name": activity.name}
-                if reason:
-                    blocked.append({**identity, "reason": reason})
-                    continue
-                if include_waiting and row["status"] != "Ready":
-                    waiting.append({**identity, "reason": (
-                        "ReturnedForRework" if row["status"] == "Returned" else "DependencyPending")})
-                    continue
-                items.append({**identity,
-                    "occurrenceStateToken":row["occurrence_state_token"],
-                    "flowStateToken":row["flow_state_token"],
-                    "definitionDigest":row["flow_digest"],
-                    "activityStateToken":row["state_token"],
-                    "kind":activity.kind,
-                    "destination":dict(activity.destination),
-                    "assignmentResolution":resolution})
+                    activity=self._activity(model,row["activity_id"])
+                    # The same exact definition/assignment/kind has the same
+                    # selection and entitlement within this one snapshot, instant
+                    # and caller. Never retain this result beyond the current page.
+                    assignment_key = (key, activity.assignment_ref, activity.kind)
+                    if assignment_key not in assignments:
+                        try:
+                            if reason:
+                                _, assignment, issuer = self._current_assignment(db, scope, activity, now)
+                                self._require_assignment_principal(activity, assignment, issuer, access.groups)
+                                resolution = {}
+                            else:
+                                resolution = self._assignment(db, scope, activity, members,
+                                    require_entitlement=True, now=now, groups=access.groups)
+                        except ValueError as error:
+                            if str(error) not in _ASSIGNMENT_UNAVAILABLE_CODES:
+                                raise
+                            resolution = None
+                        assignments[assignment_key] = resolution
+                    resolution = assignments[assignment_key]
+                    if resolution is None:
+                        continue
+                    if len(items) + len(blocked) + len(waiting) == limit:
+                        result["nextCursor"] = last
+                        break
+                    last = {"afterOccurrenceId": row["occurrence_id"], "afterActivityId": row["activity_id"]}
+                    identity = {"occurrenceId": row["occurrence_id"], "activityId": row["activity_id"],
+                        "flowId": row["flow_id"], "name": activity.name,
+                        "flowName": model.name,
+                        "occurrenceStartedAt": row["occurrence_started_at"].isoformat()}
+                    if reason:
+                        blocked.append({**identity, "reason": reason})
+                        continue
+                    if include_waiting and row["status"] != "Ready":
+                        waiting.append({**identity, "reason": (
+                            "ReturnedForRework" if row["status"] == "Returned" else "DependencyPending")})
+                        continue
+                    items.append({**identity,
+                        "occurrenceStateToken":row["occurrence_state_token"],
+                        "flowStateToken":row["flow_state_token"],
+                        "definitionDigest":row["flow_digest"],
+                        "activityStateToken":row["state_token"],
+                        "kind":activity.kind,
+                        "destination":dict(activity.destination),
+                        "assignmentResolution":dict(resolution)})
             self._recheck_authority(authority, scope, WORKLIST, access)
-            if result["nextCursor"] is None and len(rows) > _MAX_WORKLIST_SCAN:
+            if result["nextCursor"] is None and incomplete:
                 raise ValueError("APPLICATION_WORKFLOW_WORKLIST_SEARCH_INCOMPLETE")
             return result
 

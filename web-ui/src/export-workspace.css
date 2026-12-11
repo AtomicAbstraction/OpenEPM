@@ -1,0 +1,155 @@
+.data-export-journey.panel {
+  display: block;
+  padding: 16px;
+}
+.data-export-journey .section-heading-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.data-export-journey .section-heading-row :is(h2, p) {
+  margin: 0 0 4px;
+}
+.data-export-journey .task-state {
+  max-width: 32rem;
+  white-space: normal;
+}
+.data-export-journey .journey-steps {
+  gap: 0;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.data-export-journey .journey-steps li {
+  flex: 1 1 160px;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-soft);
+  font-size: 13px;
+}
+.data-export-journey .journey-steps li.current {
+  background: #eaf1fe;
+  color: #214c9d;
+  box-shadow: inset 0 -3px #3666bb;
+}
+.data-export-journey .journey-steps li.complete {
+  background: #f1f7f4;
+}
+.data-export-journey .export-context {
+  display: grid;
+  grid-template-columns: minmax(140px, 0.8fr) minmax(220px, 1.4fr) minmax(
+      170px,
+      1fr
+    );
+  margin: 0;
+  border: 1px solid var(--line);
+  background: #f2f5fa;
+}
+.data-export-journey .export-context > div {
+  min-width: 0;
+  padding: 9px 12px;
+  border-right: 1px solid var(--line);
+}
+.data-export-journey .export-context dt {
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.data-export-journey .export-context dd {
+  margin: 2px 0 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.data-export-journey .transfer-setup {
+  border: 0;
+  padding: 0;
+  margin: 8px 0;
+}
+.data-export-journey .data-section-heading {
+  margin: 0 0 12px;
+}
+.data-export-journey .data-section-heading > span {
+  display: none;
+}
+.data-export-journey .data-section-heading p {
+  font-size: 13px;
+}
+.data-export-journey .data-export-controls {
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 0.25fr);
+  gap: 12px 16px;
+  padding: 12px;
+  background: #f5f7fb;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  align-items: start;
+}
+.data-export-journey .data-export-controls :is(label, select, input) {
+  font-size: 13px;
+}
+.data-export-journey .data-load-review {
+  display: block;
+  padding: 14px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.data-export-journey .receipt-facts {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #f1f5fa;
+  font-size: 13px;
+}
+.data-export-journey .data-export-actions {
+  align-items: flex-start;
+  margin: 12px 0 0;
+}
+.data-export-journey .export-cancellation {
+  margin-left: auto;
+  padding: 5px 0;
+  max-width: 100%;
+}
+.data-export-journey .export-cancellation summary,
+.data-export-journey .export-file-details summary {
+  cursor: pointer;
+}
+.data-export-journey .export-cancellation[open] {
+  flex-basis: 100%;
+  border-top: 1px solid var(--line);
+  margin-top: 4px;
+  padding-top: 10px;
+}
+.data-export-journey .export-cancellation > label {
+  margin: 10px 12px 10px 0;
+}
+.data-export-journey .export-file-details {
+  margin-top: 12px;
+  color: var(--muted);
+}
+@media (max-width: 800px) {
+  .data-export-journey .export-context {
+    grid-template-columns: 1fr;
+  }
+  .data-export-journey .export-context > div {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .data-export-journey .section-heading-row {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 500px) {
+  .data-export-journey .data-export-controls {
+    grid-template-columns: 1fr;
+  }
+  .data-export-journey .export-cancellation {
+    margin-left: 0;
+  }
+}

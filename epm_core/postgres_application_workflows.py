@@ -78,6 +78,8 @@ def workflow_program_contract(function: str) -> dict:
         else:
             arguments = obj({"limit": {**revision, "minimum": 1, "maximum": 100},
                 "afterFlowId": nullable_identifier, "collectionToken": token,
+                "query": {"type": "string", "maxLength": 200,
+                    "description": "Literal case-insensitive substring of workflow name or ID across the authorized collection. Keep the exact query when continuing a page."},
                 "status": summary["status"]}, [])
             result = obj({"workflows": {"type": "array", "maxItems": 100, "items": obj(record)},
                 "nextAfterFlowId": nullable_identifier, "collectionToken": token, **observed})
@@ -88,7 +90,10 @@ def workflow_program_contract(function: str) -> dict:
                     binding="Copy nextAfterFlowId and collectionToken from the previous page and keep any status filter. A null cursor ends the list."),
                 read_example(function, {"limit": 20, "status": "Active"},
                     name="Find active workflows to start",
-                    binding="Choose a currently readable application. Read an exact active definition before proposing a start.")]
+                    binding="Choose a currently readable application. Read an exact active definition before proposing a start."),
+                read_example(function, {"limit": 20, "status": "Active", "query": "review"},
+                    name="Find a published workflow by name or ID",
+                    binding="Search covers the authorized collection, not only a previously loaded page. Copy nextAfterFlowId and collectionToken while retaining the exact query and status. Percent and underscore are literal characters.")]
     else:
         pins = dict.fromkeys(expected, 1)
         if function == SAVE:
@@ -180,6 +185,7 @@ def catalog() -> dict:
         LIST:{**read,"mode":"read","arguments":{},"optionalArguments":{
             "limit":"1-100","afterFlowId":"keyset cursor",
             "status":"optional Active or Saved workflow filter",
+            "query":"optional literal case-insensitive name or ID substring, up to 200 characters",
             "collectionToken":"collection pin returned by the previous page"},
             "result":"bounded latest workflow definitions"}}
     return {function: {**entry, **workflow_program_contract(function)}
@@ -511,7 +517,7 @@ class PostgresApplicationWorkflows:
                     identity=self.identity, function=function, access=access)
                 if row is None:raise ValueError("APPLICATION_WORKFLOW_UNAVAILABLE")
                 return {**self._result(scope, row), **governance_revisions(row)}
-            if set(args)-{"limit","afterFlowId","collectionToken","status"}:
+            if set(args)-{"limit","afterFlowId","collectionToken","status","query"}:
                 raise ValueError("APPLICATION_WORKFLOW_ARGUMENTS_INVALID")
             limit=args.get("limit",100);after=args.get("afterFlowId")
             if type(limit) is not int or not 1<=limit<=100:
@@ -520,8 +526,17 @@ class PostgresApplicationWorkflows:
             status = args.get("status")
             if "status" in args and status not in ("Saved", "Active"):
                 raise ValueError("APPLICATION_WORKFLOW_LIST_STATUS_INVALID")
+            query = args.get("query")
+            if "query" in args and (type(query) is not str or len(query) > 200 or "\x00" in query):
+                raise ValueError("APPLICATION_WORKFLOW_LIST_QUERY_INVALID")
+            if query:
+                try:
+                    query.encode('utf-8')
+                except UnicodeEncodeError as error:
+                    raise ValueError("APPLICATION_WORKFLOW_LIST_QUERY_INVALID") from error
             page, token, revisions = read_governance_definition_page(
                 db, scope, 'Workflow', after=after, limit=limit, status=status,
+                query=query or None,
                 identity=self.identity, function=function, access=access)
             if "collectionToken" in args and args["collectionToken"]!=token:
                 raise ValueError("APPLICATION_WORKFLOW_COLLECTION_CHANGED")

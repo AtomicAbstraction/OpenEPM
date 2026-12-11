@@ -13,11 +13,11 @@ import re
 # Updated only after a migration's workspace deletion implications are
 # reviewed. An unreviewed table or FK leaves reset apply blocked.
 EXPECTED_SCHEMA_FINGERPRINT = (
-    '01851985aa4a2f60dbfdc32444e0abfc6ce072082203abaa9fd6056fd495b98b')
+    '39fe450f26ed5be017f6e5408dfab860b42a2d5d927745e64ae6e4c555f1e225')
 
 _PROJECTION_VIEWS = frozenset((
     'numeric_cell_current', 'text_cell_current', 'line_detail_current',
-    'generic_fact_current', 'coordinate_member', 'coordinate_projection',
+    'coordinate_member', 'coordinate_projection',
     'application_authorization_privilege'))
 
 

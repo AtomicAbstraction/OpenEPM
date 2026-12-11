@@ -294,7 +294,14 @@ def require_metadata_page_token(authority, secret, context, after, token):
         if after is not None and authority.policy is not None:
             raise ValueError('METADATA_DIRECTORY_CURSOR_REQUIRED')
         return
-    if (authority.policy is None or after is None or not isinstance(token, str)
+    if authority.policy is None:
+        raise ValueError('METADATA_DIRECTORY_CURSOR_STALE')
+    validate_metadata_page_token(secret, context, after, token)
+
+
+def validate_metadata_page_token(secret, context, after, token):
+    """Verify a signed continuation against its current owner-provided context."""
+    if (after is None or not isinstance(token, str)
             or re.fullmatch(r'[0-9]{1,12}\.[0-9a-f]{64}', token) is None):
         raise ValueError('METADATA_DIRECTORY_CURSOR_STALE')
     expires = int(token.split('.', 1)[0])

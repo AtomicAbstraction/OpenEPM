@@ -3,7 +3,8 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -140,6 +141,25 @@ const report = {
   admissions: 0,
   cases: [],
 };
+const sourceHashes = async () =>
+  Object.fromEntries(
+    await Promise.all(
+      [
+        "GenericWorkflow.tsx",
+        "WorkflowStarter.tsx",
+        "workflow-workspace.css",
+        "BuildSchedules.tsx",
+        "workflow-destination.ts",
+        "api.ts",
+      ].map(async (file) => [
+        file,
+        createHash("sha256")
+          .update(await readFile(resolve(webRoot, "src", file)))
+          .digest("hex"),
+      ]),
+    ),
+  );
+report.sourceBefore = await sourceHashes();
 let browser;
 let reworkHistory = null;
 let reviewEvidence = false;
@@ -487,30 +507,28 @@ try {
   await page
     .getByText("Prerequisites: Prepare capacity (Completed)", { exact: true })
     .waitFor();
+  await page.getByText("Return for correction", { exact: true }).click();
   await page
     .getByLabel("Return reason")
     .fill("Reconcile the capacity assumption");
-  await page.getByRole("checkbox").check();
   await page
     .getByRole("button", { name: "Return to Prepare capacity" })
     .click();
-  await page
-    .getByRole("heading", { name: "Workflow outcome unknown" })
-    .waitFor();
+  await page.getByRole("heading", { name: "Action not confirmed" }).waitFor();
   assert.equal(await page.getByLabel("Return reason").isDisabled(), true);
   assert.equal(
     await page.getByRole("button", { name: "Accept review" }).isDisabled(),
     true,
   );
   const reconcile = page.getByRole("button", {
-    name: "Reconcile original workflow action",
+    name: "Retry original action",
   });
   const readReceipt = page.getByRole("button", {
-    name: "Read original workflow receipt",
+    name: "Check status",
   });
   assert(await reconcile.isDisabled());
   await readReceipt.press("Enter");
-  await page.getByText(/No workflow receipt is visible yet/).waitFor();
+  await page.getByText(/No result was found for this action/).waitFor();
   await reconcile.click();
   await page.getByText(/did not confirm the original action/).waitFor();
   assert.equal(await page.getByLabel("Return reason").isDisabled(), true);
@@ -535,7 +553,7 @@ try {
   await page.getByRole("button", { name: "Inspect bound authority" }).click();
   await page.getByText("Bound authority changed", { exact: true }).waitFor();
   await page.getByText("scheduled-operator", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Inspect occurrences" }).click();
+  await page.getByRole("tab", { name: "Scheduled runs", exact: true }).click();
   await page
     .getByText("Uses an earlier saved version", { exact: true })
     .waitFor();
@@ -560,6 +578,7 @@ try {
     status: "passed",
   });
   holdAuthority = true;
+  await page.getByRole("tab", { name: "Schedule", exact: true }).click();
   const requestedAuthority = new Promise((resolve) => {
     resolveAuthorityRead = resolve;
   });
@@ -612,9 +631,7 @@ try {
     assert.equal(await history.getByRole("listitem").count(), 50);
     assert.equal(report.historyRequests.length, priorReads + 1);
     assert.equal(report.historyRequests.at(-1).includeCurrentReturns, true);
-    await page
-      .getByRole("checkbox", { name: /reviewed this exact activity/ })
-      .check();
+
     const complete = page.getByRole("button", { name: "Complete activity" });
     assert(await complete.isEnabled());
     assert.deepEqual(report.worklistRequests.at(-1), {
@@ -673,17 +690,14 @@ try {
   const historical = evidence.getByRole("button", {
     name: "Check current evidence for Validate capacity",
   });
-  const acknowledgement = page.getByRole("checkbox", {
-    name: /reviewed this exact activity/,
-  });
   const accept = page.getByRole("button", { name: "Accept review" });
   await required.press("Enter");
   await evidence.getByText("Checking current evidence…").waitFor();
   assert(await historical.isDisabled());
-  assert(await acknowledgement.isDisabled());
+  assert(await accept.isDisabled());
   await historical.press("Enter");
   assert(await evidence.getByText("Checking current evidence…").isVisible());
-  assert(await acknowledgement.isDisabled());
+  assert(await accept.isDisabled());
   finishEvidenceCheck();
   await evidence.getByText(/The activity requires current evidence/).waitFor();
   assert.deepEqual(report.evidenceRequests, [
@@ -696,10 +710,10 @@ try {
     { occurrenceId, activityId: "prepare" },
     { occurrenceId, activityId: "validation" },
   ]);
+  await page.getByText("Return for correction", { exact: true }).click();
   await page
     .getByLabel("Return reason")
     .fill("Replace the stale preparation evidence.");
-  await acknowledgement.check();
   assert(await accept.isDisabled());
   assert(
     await page
@@ -722,7 +736,6 @@ try {
     request.url().endsWith("/api/operation-admission"),
   );
   const earlierEffectCount = report.effectPackets.length;
-  await acknowledgement.check();
   await accept.press("Enter");
   assert.equal(await requested, "application.workflow.activity.complete");
   assert(await accept.isDisabled());
@@ -733,30 +746,29 @@ try {
   assert.equal(abandoned.failure().errorText, "net::ERR_ABORTED");
   assert.equal(report.admissions, 2);
   assert.equal(report.effectPackets.length, earlierEffectCount);
-  assert(await acknowledgement.isEnabled());
-  assert(!(await acknowledgement.isChecked()));
   assert(await accept.isDisabled());
   assert.equal(
-    await page
-      .getByRole("heading", { name: "Workflow outcome unknown" })
-      .count(),
+    await page.getByRole("heading", { name: "Action not confirmed" }).count(),
     0,
   );
+  if (!(await page.getByLabel("Return reason").isVisible()))
+    await page.getByText("Return for correction", { exact: true }).click();
   await page.getByLabel("Return reason").fill("Replace the reviewed evidence.");
-  await acknowledgement.check();
   assert(
     await page
       .getByRole("button", { name: "Return to Prepare capacity" })
       .isEnabled(),
   );
   report.cases.push({
-    name: "Checking current evidence aborts an unsent acceptance and leaves the authored return available after acknowledgement",
+    name: "Checking current evidence aborts an unsent acceptance and leaves the authored return available directly",
     status: "passed",
     admissionTransportAborted: true,
     extraEffects: report.effectPackets.length - earlierEffectCount,
   });
   assert.deepEqual(report.pageErrors, []);
   assert.deepEqual(report.unexpectedApi, []);
+  report.sourceAfter = await sourceHashes();
+  assert.deepEqual(report.sourceAfter, report.sourceBefore);
   report.status = "passed";
 } catch (error) {
   report.status = "failed";

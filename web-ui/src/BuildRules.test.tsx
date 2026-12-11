@@ -7,7 +7,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   BuildRules,
@@ -21,6 +21,7 @@ import type { RuleSummary } from "./BuildRules";
 import { operationAdmissionResponse } from "./test-setup";
 import type { ApplicationCatalog } from "./types";
 import { ruleValueDigest } from "./application-rule-run";
+import { ViewMemoryProvider } from "./view-memory";
 import {
   usePreservedDraft,
   unsavedWorkSnapshot,
@@ -31,11 +32,18 @@ vi.mock("./PythonDefinitionEditor", () => ({
   PythonDefinitionEditor: ({
     kind,
     binding,
+    sourceReference,
     onSourceCurrentness,
+    onChanged,
   }: {
     kind: string;
     binding?: { programId: string };
+    sourceReference?: { programId: string };
     onSourceCurrentness?: (state: "current" | "unavailable") => void;
+    onChanged?: (definition: {
+      kind: "ApplicationRule";
+      definitionId: string;
+    }) => void;
   }) => {
     useEffect(
       () =>
@@ -46,12 +54,23 @@ vi.mock("./PythonDefinitionEditor", () => ({
     );
     return (
       <div aria-label="Inline Python source">
-        {kind}: {binding?.programId || "new"}
+        {kind}: {binding?.programId || sourceReference?.programId || "new"}
+        {!binding && !sourceReference && (
+          <button
+            type="button"
+            onClick={() =>
+              onChanged?.({ kind: "ApplicationRule", definitionId: "forecast" })
+            }
+          >
+            Finish source save
+          </button>
+        )}
       </div>
     );
   },
 }));
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -179,6 +198,405 @@ const page = (rows: RuleSummary[] = [row], next: string | null = null) => ({
   hasMore: next !== null,
   metadataRevision: 4,
   policyRevision: 2,
+});
+
+it("opens a current rule location directly, follows history, and rereads after a context change", async () => {
+  const reads: string[] = [];
+  let revision = detail;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const id = body.program.arguments.ruleId;
+      if (body.program.function === "application.rule.read") reads.push(id);
+      return Response.json({
+        result: body.program.function.endsWith(".list")
+          ? page()
+          : { ...revision, ruleId: id },
+      });
+    }),
+  );
+  const content = (id: string | undefined, metadata = 4, data = 1) => (
+    <ViewMemoryProvider identity="actor">
+      <BuildRules
+        app={app}
+        catalog={{
+          ...catalog,
+          revisions: { ...catalog.revisions, metadata, data },
+        }}
+        currentRuleId={id}
+      />
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content("forecast"));
+  await screen.findByRole("heading", { name: "forecast" });
+  expect(reads).toEqual(["forecast"]);
+  rendered.rerender(content(undefined));
+  expect(await screen.findByLabelText("Find calculation rule")).toBeVisible();
+  expect(screen.queryByLabelText("Application rule detail")).toBeNull();
+  rendered.rerender(content("forecast"));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content("forecast", 4, 2));
+  expect(reads).toEqual(["forecast", "forecast"]);
+  revision = {
+    ...detail,
+    stateToken: "e".repeat(64),
+    source: { ...detail.source, programId: "current-source" },
+  };
+  rendered.rerender(content("forecast", 5));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Inline Python source")).toHaveTextContent(
+      "current-source",
+    ),
+  );
+  expect(reads).toEqual(["forecast", "forecast", "forecast"]);
+});
+
+it("updates the location after exact row validation and clears it on return without rereading", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      reads.push(body.program.function);
+      return Response.json({
+        result: body.program.function.endsWith(".list") ? page() : detail,
+      });
+    }),
+  );
+  const changed = vi.fn();
+  function RoutedRules() {
+    const [id, setId] = useState<string>();
+    return (
+      <BuildRules
+        app={app}
+        catalog={catalog}
+        currentRuleId={id}
+        onRuleLocationChange={(next, replace) => {
+          changed(next, replace);
+          setId(next);
+        }}
+      />
+    );
+  }
+  render(<RoutedRules />);
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  await screen.findByRole("heading", { name: "forecast" });
+  expect(changed).toHaveBeenLastCalledWith("forecast", false);
+  expect(reads.filter((x) => x === "application.rule.read")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  await waitFor(() =>
+    expect(changed).toHaveBeenLastCalledWith(undefined, false),
+  );
+  expect(screen.getByRole("button", { name: "forecast" })).toHaveFocus();
+  expect(reads.filter((x) => x === "application.rule.read")).toHaveLength(1);
+});
+
+it("keeps an unavailable current location distinct from a remembered rule and can return to the library", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const id = body.program.arguments.ruleId;
+      if (body.program.function.endsWith(".read")) reads.push(id);
+      if (id === "missing")
+        return Response.json({
+          result: { ...detail, defined: false, ruleId: id },
+        });
+      return Response.json({
+        result: body.program.function.endsWith(".list") ? page() : detail,
+      });
+    }),
+  );
+  const content = (id?: string) => (
+    <ViewMemoryProvider identity="actor">
+      <BuildRules app={app} catalog={catalog} currentRuleId={id} />
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content("forecast"));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content("missing"));
+  await screen.findByText("The exact application rule is unavailable.");
+  expect(screen.queryByLabelText("Application rule detail")).toBeNull();
+  expect(reads).toEqual(["forecast", "missing"]);
+  rendered.rerender(content());
+  expect(await screen.findByLabelText("Find calculation rule")).toBeVisible();
+  expect(
+    screen.queryByText("The exact application rule is unavailable."),
+  ).toBeNull();
+  expect(reads).toEqual(["forecast", "missing"]);
+});
+
+it("withdraws a current rule when read authority is removed without another definition read", async () => {
+  const fetch = vi.fn(async (_url, init) => {
+    const body = JSON.parse(init.body);
+    return Response.json({
+      result: body.program.function.endsWith(".list") ? page() : detail,
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  const rendered = render(
+    <BuildRules app={app} catalog={catalog} currentRuleId="forecast" />,
+  );
+  await screen.findByRole("heading", { name: "forecast" });
+  const before = fetch.mock.calls.length;
+  rendered.rerender(
+    <BuildRules
+      app={app}
+      catalog={{ ...catalog, functions: {} }}
+      currentRuleId="forecast"
+    />,
+  );
+  await screen.findByText("The exact application rule is unavailable.");
+  expect(screen.queryByLabelText("Application rule detail")).toBeNull();
+  expect(fetch.mock.calls).toHaveLength(before);
+});
+
+it("restores the rule search and selection through a fresh read, then returns focus to the current row", async () => {
+  let current = detail;
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push(body.program.function);
+      return new Response(
+        JSON.stringify({
+          result: body.program.function.endsWith(".list")
+            ? page([{ ...row, stateToken: current.stateToken }])
+            : current,
+        }),
+      );
+    }),
+  );
+  const content = (shown: boolean, data = 1) => (
+    <ViewMemoryProvider identity="actor">
+      {shown && (
+        <BuildRules
+          app={app}
+          catalog={{ ...catalog, revisions: { ...catalog.revisions, data } }}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content(true));
+  const search = await screen.findByLabelText("Find calculation rule");
+  fireEvent.change(search, { target: { value: "fore" } });
+  fireEvent.click(screen.getByRole("button", { name: "forecast" }));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content(false));
+  current = {
+    ...detail,
+    stateToken: "e".repeat(64),
+    source: { ...detail.source, programId: "current-forecast-source" },
+  };
+  rendered.rerender(content(true, 2));
+  await screen.findByRole("heading", { name: "forecast" });
+  expect(calls.filter((name) => name === "application.rule.read")).toHaveLength(
+    2,
+  );
+  expect(calls.filter((name) => name === "application.rule.list")).toHaveLength(
+    1,
+  );
+  expect(screen.getByLabelText("Inline Python source")).toHaveTextContent(
+    "current-forecast-source",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  expect(await screen.findByLabelText("Find calculation rule")).toHaveValue(
+    "fore",
+  );
+  expect(screen.getByRole("button", { name: "forecast" })).toHaveFocus();
+  rendered.rerender(content(false));
+  rendered.rerender(content(true, 2));
+  await screen.findByRole("button", { name: "forecast" });
+  expect(
+    screen.queryByLabelText("Application rule detail"),
+  ).not.toBeInTheDocument();
+  expect(
+    calls.every((name) =>
+      ["application.rule.list", "application.rule.read"].includes(name),
+    ),
+  ).toBe(true);
+});
+
+it("opens the remembered rule before a slow catalogue and respects focus moved while returning to its list", async () => {
+  let holdList = false;
+  let finishList: ((response: Response) => void) | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.program.function.endsWith(".list") && holdList)
+        return new Promise<Response>((resolve) => {
+          finishList = resolve;
+        });
+      return new Response(
+        JSON.stringify({
+          result: body.program.function.endsWith(".list") ? page() : detail,
+        }),
+      );
+    }),
+  );
+  const content = (shown: boolean) => (
+    <ViewMemoryProvider identity="actor">
+      <button>Other work</button>
+      {shown && <BuildRules app={app} catalog={catalog} />}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content(true));
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content(false));
+  holdList = true;
+  rendered.rerender(content(true));
+  await screen.findByRole("heading", { name: "forecast" });
+  expect(finishList).toBeUndefined();
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  await waitFor(() => expect(finishList).toBeTypeOf("function"));
+  screen.getByRole("button", { name: "Other work" }).focus();
+  await act(async () =>
+    finishList!(new Response(JSON.stringify({ result: page() }))),
+  );
+  await screen.findByLabelText("Find calculation rule");
+  expect(screen.getByRole("button", { name: "Other work" })).toHaveFocus();
+});
+
+it("keeps an exact handoff ahead of remembered selection and isolates view hints after access changes", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const id = body.program.arguments.ruleId;
+      if (body.program.function.endsWith(".read")) reads.push(id);
+      return new Response(
+        JSON.stringify({
+          result: body.program.function.endsWith(".list")
+            ? page()
+            : { ...detail, ruleId: id },
+        }),
+      );
+    }),
+  );
+  const content = (shown: boolean, exact = false, security = 1) => (
+    <ViewMemoryProvider identity="actor">
+      {shown && (
+        <BuildRules
+          app={app}
+          catalog={{
+            ...catalog,
+            revisions: { ...catalog.revisions, security },
+          }}
+          targetApplicationRule={
+            exact
+              ? {
+                  ruleId: "other-rule",
+                  stateToken: "e".repeat(64),
+                  digest: row.programDigest,
+                }
+              : undefined
+          }
+          currentRuleId={exact ? "forecast" : undefined}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content(true));
+  fireEvent.change(await screen.findByLabelText("Find calculation rule"), {
+    target: { value: "fore" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "forecast" }));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content(false));
+  rendered.rerender(content(true, true));
+  await screen.findByText("The exact application rule is unavailable.");
+  expect(reads).toEqual(["forecast", "other-rule"]);
+  expect(
+    screen.queryByLabelText("Application rule detail"),
+  ).not.toBeInTheDocument();
+  rendered.rerender(content(false));
+  rendered.rerender(content(true, false, 2));
+  expect(await screen.findByLabelText("Find calculation rule")).toHaveValue("");
+  expect(reads).toEqual(["forecast", "other-rule"]);
+});
+
+it("clears an unavailable remembered selection instead of repeatedly reopening it", async () => {
+  let available = true;
+  let reads = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.program.function.endsWith(".read")) reads++;
+      return new Response(
+        JSON.stringify({
+          result: body.program.function.endsWith(".list")
+            ? page(available ? [row] : [])
+            : available
+              ? detail
+              : { defined: false },
+        }),
+      );
+    }),
+  );
+  const content = (shown: boolean) => (
+    <ViewMemoryProvider identity="actor">
+      {shown && <BuildRules app={app} catalog={catalog} />}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content(true));
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  await screen.findByRole("heading", { name: "forecast" });
+  rendered.rerender(content(false));
+  available = false;
+  rendered.rerender(content(true));
+  await screen.findByText("The exact application rule is unavailable.");
+  expect(reads).toBe(2);
+  expect(
+    screen.queryByLabelText("Application rule detail"),
+  ).not.toBeInTheDocument();
+  rendered.rerender(content(false));
+  rendered.rerender(content(true));
+  await screen.findByLabelText("Find calculation rule");
+  expect(reads).toBe(2);
+});
+
+it("restores the page containing the inspected rule instead of returning to the first page", async () => {
+  const rows = Array.from({ length: 80 }, (_, index) => ({
+    ...row,
+    ruleId: `rule-${String(index).padStart(3, "0")}`,
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({
+          result: body.program.function.endsWith(".list")
+            ? page(rows)
+            : { ...detail, ruleId: body.program.arguments.ruleId },
+        }),
+      );
+    }),
+  );
+  const content = (shown: boolean) => (
+    <ViewMemoryProvider identity="actor">
+      {shown && <BuildRules app={app} catalog={catalog} />}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(content(true));
+  fireEvent.click(await screen.findByRole("button", { name: "Next rules" }));
+  fireEvent.click(screen.getByRole("button", { name: "rule-055" }));
+  await screen.findByRole("heading", { name: "rule-055" });
+  rendered.rerender(content(false));
+  rendered.rerender(content(true));
+  await screen.findByRole("heading", { name: "rule-055" });
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  expect(await screen.findByRole("button", { name: "rule-055" })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "rule-000" }),
+  ).not.toBeInTheDocument();
 });
 it("reads all application rules with revision-pinned pagination and rejects drifting or duplicate pages", async () => {
   const collected = await collectApplicationRules(async (args) => {
@@ -553,9 +971,7 @@ it("explains effective lifecycle state instead of presenting an ambiguous saved 
   expect(ruleAvailabilityLabel(unavailable)).toBe(
     "Output ownership unresolved",
   );
-  expect(ruleAvailabilityLabel(awaitingValidation)).toBe(
-    "Current definition validation required",
-  );
+  expect(ruleAvailabilityLabel(awaitingValidation)).toBe("Awaiting activation");
   for (const malformed of [
     { ...unavailable, reason: null },
     { ...awaitingValidation, executable: true },
@@ -655,10 +1071,85 @@ it("opens the current inactive source without inventing a compiled payload after
   );
   render(<BuildRules app={app} catalog={catalog} />);
   fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
-  await screen.findByText(/No current compiled rule is available/);
+  await screen.findByText(
+    /Activate the saved source to make this rule available/,
+  );
   expect(screen.getByLabelText("Inline Python source")).toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Source & test" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Run" }));
   expect(screen.getByRole("button", { name: "Run rule" })).toHaveAttribute(
     "aria-disabled",
+    "true",
+  );
+});
+
+it("keeps the new-rule source pane when catalogue refresh overtakes the first saved-owner read", async () => {
+  const inactive = {
+    ...detail,
+    defined: true as const,
+    status: "Inactive" as const,
+    valid: false,
+    active: false,
+    executable: false,
+    reason: "validation_required" as const,
+    programDigest: null,
+    program: null,
+    source: { ...detail.source, active: false, buildId: null },
+  };
+  let saved = false,
+    reads = 0;
+  let finishFirst!: (response: Response) => void;
+  let firstSignal: AbortSignal | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "application.rule.list")
+        return new Response(
+          JSON.stringify({ result: page(saved ? [inactive] : []) }),
+        );
+      expect(body.program.function).toBe("application.rule.read");
+      reads++;
+      if (reads === 1) {
+        firstSignal = init?.signal as AbortSignal;
+        return new Promise<Response>((resolve) => {
+          finishFirst = resolve;
+        });
+      }
+      return new Response(JSON.stringify({ result: inactive }));
+    }),
+  );
+  const show = (policy: number) => (
+    <BuildRules
+      app={app}
+      catalog={{ ...catalog, revisions: { ...catalog.revisions, policy } }}
+    />
+  );
+  const view = render(show(2));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "New rule" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "New rule" }));
+  saved = true;
+  fireEvent.click(screen.getByRole("button", { name: "Finish source save" }));
+  await waitFor(() => expect(reads).toBe(1));
+  view.rerender(show(3));
+  const source = await screen.findByRole("tab", { name: "Source & test" });
+  expect(source).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByLabelText("Inline Python source")).toBeVisible();
+  expect(firstSignal?.aborted).toBe(true);
+  await act(async () =>
+    finishFirst(new Response(JSON.stringify({ result: inactive }))),
+  );
+  expect(source).toHaveAttribute("aria-selected", "true");
+  fireEvent.click(screen.getByRole("tab", { name: "Run" }));
+  view.rerender(show(4));
+  await waitFor(() => expect(reads).toBe(3));
+  expect(await screen.findByRole("tab", { name: "Run" })).toHaveAttribute(
+    "aria-selected",
     "true",
   );
 });
@@ -716,13 +1207,21 @@ it.each(["application.rule.list", "application.rule.read"])(
         });
       }),
     );
-    render(<BuildRules app={app} catalog={catalog} />);
+    const view = render(<BuildRules app={app} catalog={catalog} />);
     const rule = await screen.findByRole("button", { name: "forecast" });
     if (interrupted === "application.rule.list") {
       fireEvent.click(rule);
       await screen.findByLabelText("Inline Python source");
       changed = true;
-      fireEvent.click(screen.getByRole("button", { name: "Refresh rules" }));
+      view.rerender(
+        <BuildRules
+          app={app}
+          catalog={{
+            ...catalog,
+            revisions: { ...catalog.revisions, security: 2 },
+          }}
+        />,
+      );
     } else {
       changed = true;
       fireEvent.click(rule);
@@ -829,12 +1328,43 @@ it("preserves unrelated drafts only when New rule opens a blank local editor", a
   await waitFor(() => expect(create).toBeEnabled());
   fireEvent.click(create);
   expect(transition.mock.calls[0][1]).toBe(true);
-  fireEvent.click(create);
-  expect(transition.mock.calls[1][1]).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "Close rule" }));
-  expect(transition.mock.calls[2][1]).toBeUndefined();
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  expect(transition.mock.calls[1][1]).toBeUndefined();
+  fireEvent.click(screen.getByRole("button", { name: "New rule" }));
+  expect(transition.mock.calls[2][1]).toBe(true);
 });
-it("guards New rule when replacing a selected rule or retained unsent parameters after remount", async () => {
+it("keeps a new rule editor mounted through same-owner context updates and removes it on revocation", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(JSON.stringify({ result: page() }))),
+  );
+  const view = render(<BuildRules app={app} catalog={catalog} />);
+  const create = screen.getByRole("button", { name: "New rule" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  const editor = screen.getByLabelText("Inline Python source");
+  for (const revision of ["policy", "metadata", "security"] as const) {
+    view.rerender(
+      <BuildRules
+        app={app}
+        catalog={{
+          ...catalog,
+          revisions: {
+            ...catalog.revisions,
+            [revision]: catalog.revisions[revision] + 1,
+          },
+        }}
+      />,
+    );
+    expect(screen.getByLabelText("Inline Python source")).toBe(editor);
+    expect(editor).toHaveTextContent("ApplicationRule: new");
+  }
+  view.rerender(
+    <BuildRules app={app} catalog={{ ...catalog, functions: {} }} />,
+  );
+  expect(screen.queryByLabelText("Inline Python source")).toBeNull();
+});
+it("guards returning from a selected rule and New rule with retained unsent parameters after remount", async () => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async (_url, init) => {
@@ -857,8 +1387,9 @@ it("guards New rule when replacing a selected rule or retained unsent parameters
     "Application rule parameters",
   );
   transition.mockImplementation(() => undefined);
-  fireEvent.click(screen.getByRole("button", { name: "New rule" }));
-  expect(transition.mock.calls.at(-1)?.[1]).toBe(false);
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  expect(transition.mock.calls.at(-1)?.[1]).toBeUndefined();
+  expect(screen.getByLabelText("Application rule detail")).toBeVisible();
   fireEvent.change(parameters, { target: { value: '{"factor":"2"}' } });
   await waitFor(() => expect(unsavedWorkSnapshot()).toHaveLength(1));
   first.unmount();
@@ -1022,8 +1553,8 @@ it("runs an eligible publication and follows its owner lineage without requestin
   fireEvent.click(
     await screen.findByRole("button", { name: "Refresh original run status" }),
   );
-  expect(await screen.findByText(/Rule run published/)).toHaveTextContent(
-    "1 receipt-confirmed committed units",
+  expect(await screen.findByText(/Rule run completed/)).toHaveTextContent(
+    "1 of 1 step completed",
   );
   expect(calls).toEqual(Object.keys(functions));
 });
@@ -1073,17 +1604,23 @@ it("runs the exact compiled workflow through its supported route and preserves l
   fireEvent.click(
     await screen.findByRole("button", { name: "Retry original rule request" }),
   );
-  await screen.findByText(/Rule run published/);
-  expect(screen.getByText(/Rule run published/)).toHaveTextContent(
-    "1 receipt-confirmed committed units",
+  await screen.findByText(/Rule run completed/);
+  expect(screen.getByText(/Rule run completed/)).toHaveTextContent(
+    "1 of 1 step completed",
   );
   expect(
-    screen.queryByText(/Cancellation reconciliation is still pending/),
+    screen.queryByText(/Cancellation is still being processed/),
   ).not.toBeInTheDocument();
-  expect(screen.getByText("Every unit has a confirmed receipt.")).toBeVisible();
+  expect(
+    screen.queryByText("Every unit has a confirmed receipt."),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Run details"));
+  expect(
+    screen.queryByText("Every unit has a confirmed receipt."),
+  ).not.toBeInTheDocument();
   expect(screen.queryByText(/unresolved work/)).not.toBeInTheDocument();
   expect(
-    screen.queryByText(/These counts do not claim rollback/),
+    screen.queryByText(/Completed steps remain applied/),
   ).not.toBeInTheDocument();
   expect(screen.queryByText(/^accepted$/)).not.toBeInTheDocument();
   expect(
@@ -1099,10 +1636,9 @@ it("runs the exact compiled workflow through its supported route and preserves l
       },
     },
   });
-  expect(screen.getByRole("button", { name: "Run rule" })).toHaveAttribute(
-    "aria-disabled",
-    "true",
-  );
+  expect(
+    screen.queryByRole("button", { name: "Run rule" }),
+  ).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Prepare another run" }));
   fireEvent.click(screen.getByRole("button", { name: "Run rule" }));
   await waitFor(() => expect(submissions).toHaveLength(3));
@@ -1382,6 +1918,72 @@ async function startRunFixture() {
   fireEvent.click(run);
 }
 
+it("keeps rejected preparation inputs editable and submits only the explicit correction", async () => {
+  const calls = installRunFixture(async (body) =>
+    nativeOutcome(body, { status: "published" }),
+  );
+  const fetch = globalThis.fetch;
+  let preparations = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      if (String(url) === "/api/operation-admission" && ++preparations === 1)
+        return new Response(
+          JSON.stringify({ code: "EXPRESSION_DIVISOR_UNSUPPORTED_OR_ZERO" }),
+          { status: 400 },
+        );
+      return fetch(url, init);
+    }),
+  );
+  render(<BuildRules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  const inputs = await screen.findByLabelText("Application rule parameters");
+  fireEvent.change(inputs, { target: { value: '{"divisor":"0"}' } });
+  const run = screen.getByRole("button", { name: "Run rule" });
+  await waitFor(() => expect(run).not.toHaveAttribute("aria-disabled"));
+  run.focus();
+  fireEvent.click(run);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A denominator is zero. Enter a non-zero value or correct the rule formula before running.",
+  );
+  expect(inputs).toBeEnabled();
+  expect(inputs).toHaveValue('{"divisor":"0"}');
+  expect(screen.getByRole("alert")).toHaveFocus();
+  expect(
+    screen.queryByRole("region", { name: "Original rule execution recovery" }),
+  ).toBeNull();
+  expect(document.querySelector(".workflow-run-result")).toBeNull();
+  expect(calls.writes).toHaveLength(0);
+  expect(calls.reads).toHaveLength(0);
+  fireEvent.change(inputs, { target: { value: '{"divisor":"2"}' } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.click(run);
+  expect(await screen.findByText(/Rule run completed/)).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(preparations).toBe(2);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.writes[0].program.arguments.bindings).toEqual({ divisor: "2" });
+});
+
+it("keeps the original request when a divisor error arrives after dispatch", async () => {
+  const calls = installRunFixture(
+    async () =>
+      new Response(
+        JSON.stringify({ code: "EXPRESSION_DIVISOR_UNSUPPORTED_OR_ZERO" }),
+        { status: 400 },
+      ),
+  );
+  render(<BuildRules app={app} catalog={catalog} />);
+  await startRunFixture();
+  expect(await screen.findByText(/Rule run outcome unknown/)).toBeVisible();
+  expect(screen.getByLabelText("Application rule parameters")).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Read original rule outcome" }),
+  ).toBeEnabled();
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+});
+
 it("reports the active submission and keeps the keyboard path through read-only recovery", async () => {
   let lose!: (error: Error) => void;
   let settle!: (value: unknown) => void;
@@ -1401,9 +2003,7 @@ it("reports the active submission and keeps the keyboard path through read-only 
   run.focus();
   fireEvent.click(run);
   await waitFor(() => expect(calls.writes).toHaveLength(1));
-  expect(
-    screen.getByText("Waiting for the rule run acknowledgement…"),
-  ).toBeVisible();
+  expect(screen.getByText("Submitting rule run…")).toBeVisible();
   expect(
     screen.queryByText(/Rule run outcome unknown/),
   ).not.toBeInTheDocument();
@@ -1429,11 +2029,11 @@ it("reports the active submission and keeps the keyboard path through read-only 
   await waitFor(() => expect(calls.reads).toHaveLength(1));
   expect(screen.getByText("Checking the original run status…")).toBeVisible();
   expect(check).toHaveFocus();
-  const find = screen.getByRole("textbox", { name: "Find calculation rule" });
-  find.focus();
+  const returnButton = screen.getByRole("button", { name: "All rules" });
+  returnButton.focus();
   await act(async () => settle(original));
-  expect(await screen.findByText(/Rule run published/)).toBeVisible();
-  expect(find).toHaveFocus();
+  expect(await screen.findByText(/Rule run completed/)).toBeVisible();
+  expect(returnButton).toHaveFocus();
   expect(calls.writes).toHaveLength(1);
   expect(calls.admissions()).toBe(1);
 });
@@ -1514,7 +2114,15 @@ it("retains default-parameter uncertainty across remount and expiry without anot
     });
     return nativeLineage(original, { status: "published" });
   });
-  const first = render(<BuildRules app={app} catalog={catalog} />);
+  const content = (
+    shown: boolean,
+    currentCatalog: ApplicationCatalog | null,
+  ) => (
+    <ViewMemoryProvider identity="actor">
+      {shown && <BuildRules app={app} catalog={currentCatalog} />}
+    </ViewMemoryProvider>
+  );
+  const first = render(content(true, catalog));
   await startRunFixture();
   await screen.findByText("Lost native acknowledgement");
   expect(unsavedWorkSnapshot()).toHaveLength(1);
@@ -1523,15 +2131,22 @@ it("retains default-parameter uncertainty across remount and expiry without anot
     "aria-disabled",
     "true",
   );
-  first.unmount();
+  first.rerender(content(false, catalog));
   vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7_200_000);
-  const reopened = render(<BuildRules app={app} catalog={null} />);
+  first.rerender(content(true, null));
   await act(async () => {});
-  reopened.rerender(<BuildRules app={app} catalog={catalog} />);
+  first.rerender(content(true, catalog));
+  await screen.findByRole("heading", { name: "forecast" });
+  expect(screen.getByRole("button", { name: "Run rule" })).toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
   fireEvent.click(
     await screen.findByRole("button", { name: "Read original rule outcome" }),
   );
-  await screen.findByText(/Rule run published/);
+  await screen.findByText(/Rule run completed/);
   expect(calls.writes).toHaveLength(1);
   expect(calls.reads).toHaveLength(1);
   expect(calls.admissions()).toBe(1);
@@ -1669,7 +2284,7 @@ it("reads known original lineage under read-only access after source change with
   fireEvent.click(
     await screen.findByRole("button", { name: "Refresh original run status" }),
   );
-  await screen.findByText(/Rule run published/);
+  await screen.findByText(/Rule run completed/);
   expect(
     screen.getByText(/source or dependencies are no longer current/),
   ).toBeVisible();
@@ -1683,7 +2298,7 @@ it("reads known original lineage under read-only access after source change with
 });
 it.each([
   ["cancel_requested", "cancellation requested"],
-  ["published", "published"],
+  ["published", "completed"],
 ])(
   "clears %s receipt evidence on a refused refresh and checks the same workflow again",
   async (status, label) => {
@@ -1718,8 +2333,8 @@ it.each([
     render(<BuildRules app={app} catalog={catalog} />);
     await startRunFixture();
     await screen.findByText(new RegExp(`Rule run ${label}`));
-    fireEvent.click(screen.getByText("Workflow checkpoint evidence"));
-    expect(screen.getByText("Committed with receipt")).toBeVisible();
+    fireEvent.click(screen.getByText("Run details"));
+    expect(screen.getByText("Completed")).toBeVisible();
     expect(unsavedWorkSnapshot()).toHaveLength(status === "published" ? 0 : 1);
     const refresh = screen.getByRole("button", {
       name: "Refresh original run status",
@@ -1730,9 +2345,7 @@ it.each([
       /Current access could not confirm the original run/,
     );
     expect(refresh).toHaveFocus();
-    expect(
-      screen.queryByText("Workflow checkpoint evidence"),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Step results")).not.toBeInTheDocument();
     expect(
       screen.queryByText(/receipt-confirmed committed units/),
     ).not.toBeInTheDocument();
@@ -1742,9 +2355,9 @@ it.each([
     expect(unsavedWorkSnapshot()).toHaveLength(status === "published" ? 0 : 1);
 
     fireEvent.click(refresh);
-    await screen.findByText(/Rule run published/);
-    fireEvent.click(screen.getByText("Workflow checkpoint evidence"));
-    expect(screen.getByText("Committed with receipt")).toBeVisible();
+    await screen.findByText(/Rule run completed/);
+    fireEvent.click(screen.getByText("Run details"));
+    expect(screen.getByText("Published")).toBeVisible();
     expect(
       screen.getByText(/source or dependencies are no longer current/),
     ).toBeVisible();
@@ -1845,7 +2458,7 @@ it("does not let an old mount's late terminal acknowledgement erase a newer unkn
   fireEvent.click(
     await screen.findByRole("button", { name: "Retry original rule request" }),
   );
-  await screen.findByText(/Rule run published/);
+  await screen.findByText(/Rule run completed/);
   expect(calls.writes).toHaveLength(3);
   expect(calls.writes[2]).toEqual(calls.writes[0]);
   expect(calls.admissions()).toBe(1);
@@ -1890,7 +2503,7 @@ it("does not let an old terminal status read overwrite a newer mount's running o
   fireEvent.click(
     await screen.findByRole("button", { name: "Refresh original run status" }),
   );
-  await screen.findByText(/Rule run published/);
+  await screen.findByText(/Rule run completed/);
   expect(calls.writes).toHaveLength(1);
   expect(calls.reads).toHaveLength(3);
   expect(calls.admissions()).toBe(1);
@@ -1992,7 +2605,9 @@ it.each(["running", "published"])(
     await act(async () => finish(expectedDigest));
     view.rerender(workspace(limited));
     expect(
-      screen.queryByText(new RegExp(`Rule run ${status}`)),
+      screen.queryByText(
+        new RegExp(`Rule run ${status === "published" ? "completed" : status}`),
+      ),
     ).not.toBeInTheDocument();
     expect(unsavedWorkSnapshot()).toHaveLength(1);
     const statusRead = screen.getByRole("button", {
@@ -2000,7 +2615,9 @@ it.each(["running", "published"])(
     });
     expect(statusRead).toHaveFocus();
     fireEvent.click(statusRead);
-    await screen.findByText(new RegExp(`Rule run ${status}`));
+    await screen.findByText(
+      new RegExp(`Rule run ${status === "published" ? "completed" : status}`),
+    );
     expect(
       screen.queryByRole("button", { name: "Retry original rule request" }),
     ).not.toBeInTheDocument();
@@ -2036,10 +2653,10 @@ it("distinguishes confirmed child receipts from an unfinished workflow publicati
   await waitFor(() => expect(run).not.toHaveAttribute("aria-disabled"));
   fireEvent.click(run);
   expect(
-    await screen.findByText(/every checkpoint committed/i),
-  ).toHaveTextContent(
-    "The workflow stopped before publishing its final receipt.",
-  );
+    await screen.findByText(/All steps have confirmed results/),
+  ).toHaveTextContent("the run stopped before recording its final outcome.");
+  expect(screen.getByText(/All steps have confirmed results/)).toBeVisible();
+  expect(screen.queryByText(/Rule run completed/)).not.toBeInTheDocument();
   expect(calls.writes).toHaveLength(1);
 });
 
@@ -2119,32 +2736,30 @@ it("keeps cancellation pending and opens only the committed step receipt", async
   fireEvent.click(run);
   await screen.findByText(/Rule run cancellation requested/);
   expect(screen.getByText(/Rule run cancellation requested/)).toHaveTextContent(
-    "1 receipt-confirmed committed units · 2 remaining units without a confirmed receipt",
+    "1 of 3 steps completed",
   );
   expect(
-    screen.getByText(/Cancellation reconciliation is still pending/),
+    screen.getByText(/Cancellation is still being processed/),
   ).toHaveTextContent(
-    "unstarted, cancelled or unresolved work, including any child whose effect may already have committed",
+    "A step without a recorded result may still have changed data",
   );
   expect(effects).toHaveLength(1);
   expect(receiptReads).toHaveLength(0);
-  fireEvent.click(screen.getByText("Workflow checkpoint evidence"));
-  expect(screen.getByText("Committed with receipt")).toBeVisible();
-  expect(
-    screen.getByText("Checkpoint recorded without a confirmed receipt"),
-  ).toBeVisible();
-  expect(screen.getByText("No checkpoint recorded")).toBeVisible();
+  fireEvent.click(screen.getByText("Run details"));
+  expect(screen.getByText("Completed")).toBeVisible();
+  expect(screen.getByText("Result not confirmed")).toBeVisible();
+  expect(screen.getByText("No recorded result")).toBeVisible();
   const inspect = screen.getByRole("button", {
-    name: "Inspect receipt for step 1",
+    name: "View outcome for step 1",
   });
   expect(
-    screen.getAllByRole("button", { name: /Inspect receipt for step/ }),
+    screen.getAllByRole("button", { name: /View outcome for step/ }),
   ).toEqual([inspect]);
   act(() => inspect.focus());
   fireEvent.click(inspect);
-  const receipt = screen.getByRole("region", { name: "Step 1 receipt" });
+  const receipt = screen.getByRole("region", { name: "Step 1 outcome" });
   expect(
-    within(receipt).getByRole("heading", { name: "Step 1 receipt" }),
+    within(receipt).getByRole("heading", { name: "Step 1 outcome" }),
   ).toHaveFocus();
   await within(receipt).findByText("Activity outcome loaded.");
   expect(receiptReads).toEqual([
@@ -2203,3 +2818,641 @@ it.each([
     expect(calls.admissions()).toBe(1);
   },
 );
+
+it("keeps failed group-owned drafts discoverable without treating them as runnable rules", async () => {
+  let available = true;
+  const functions: string[] = [];
+  const savedSource = {
+    programId: "draft-source",
+    sourceToken: "c".repeat(64),
+    sourceDigest: "b".repeat(64),
+    stateToken: "d".repeat(64),
+    status: "Inactive",
+    declaredOutput: { kind: "ApplicationRule", definitionId: "budget-uplift" },
+    validation: { status: "failed" },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const fn = JSON.parse(String(init?.body)).program.function;
+      functions.push(fn);
+      if (fn === "python.program.list")
+        return Response.json({
+          result: {
+            programs: available ? [savedSource] : [],
+            nextAfterProgramId: null,
+          },
+        });
+      if (fn === "application.rule.list")
+        return Response.json({ result: page([]) });
+      throw new Error(
+        "Draft discovery must not read or run a compiled rule: " + fn,
+      );
+    }),
+  );
+  const assigned = {
+    ...catalog,
+    applicationAccess: {
+      role: "Assigned",
+      workspaceAdministrator: false,
+      authorizationModel: "group_assignments",
+      issuer: "issuer",
+      subjectId: "designer",
+    },
+    functions: {
+      ...catalog.functions,
+      "python.program.list": {},
+      "python.program.read": {},
+    },
+  } as ApplicationCatalog;
+  const view = render(
+    <ViewMemoryProvider identity="designer">
+      <BuildRules app={app} catalog={assigned} />
+    </ViewMemoryProvider>,
+  );
+  await screen.findByRole("button", { name: "budget-uplift" });
+  expect(screen.getByText("Validation failed · edit source")).toBeVisible();
+  fireEvent.change(screen.getByLabelText("Find calculation rule"), {
+    target: { value: "budget" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "budget-uplift" }));
+  expect(screen.getByLabelText("Inline Python source")).toHaveTextContent(
+    "draft-source",
+  );
+  expect(screen.queryByRole("button", { name: "Run rule" })).toBeNull();
+  // Re-entry and a context refresh resolve the saved source through its own
+  // current permission, without requiring an Active compiled rule.
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Refresh rules" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "budget-uplift" }));
+  view.rerender(
+    <ViewMemoryProvider identity="designer">
+      <BuildRules
+        app={app}
+        catalog={{
+          ...assigned,
+          revisions: { ...assigned.revisions, policy: 3 },
+        }}
+      />
+    </ViewMemoryProvider>,
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Inline Python source")).toHaveTextContent(
+      "draft-source",
+    ),
+  );
+  available = false;
+  view.rerender(
+    <ViewMemoryProvider identity="other-user">
+      <BuildRules
+        app={app}
+        catalog={{
+          ...assigned,
+          applicationAccess: {
+            ...assigned.applicationAccess,
+            subjectId: "other-user",
+          },
+        }}
+      />
+    </ViewMemoryProvider>,
+  );
+  await screen.findByText("No current application rules.");
+  expect(screen.queryByLabelText("Inline Python source")).toBeNull();
+  expect(functions).not.toContain("application.rule.read");
+  expect(functions).not.toContain("application.rule.run");
+});
+
+it("updates an acknowledged run quietly and stops at completion without another admission", async () => {
+  let original!: ReturnType<typeof ruleRunBody>;
+  const calls = installRunFixture(async (body, count) => {
+    if (count > 0) {
+      original = body;
+      return nativeOutcome(body);
+    }
+    return nativeLineage(original, { status: "published" });
+  });
+  render(<BuildRules app={app} catalog={catalog} />);
+  await startRunFixture();
+  await screen.findByText(/Rule run running/);
+  const back = screen.getByRole("button", { name: "All rules" });
+  act(() => back.focus());
+  expect(
+    await screen.findByText(/Rule run completed/, {}, { timeout: 4000 }),
+  ).toHaveTextContent("1 of 1 step completed");
+  expect(back).toHaveFocus();
+  expect(calls.reads).toHaveLength(1);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+  expect(
+    screen.queryByText("Every unit has a confirmed receipt."),
+  ).not.toBeInTheDocument();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+  });
+  expect(calls.reads).toHaveLength(1);
+}, 7000);
+
+it.each(["manual", "other application"])(
+  "discards an old automatic status response after %s takes over",
+  async (next) => {
+    let original!: ReturnType<typeof ruleRunBody>;
+    let settle!: (value: unknown) => void;
+    const calls = installRunFixture(async (body, count) => {
+      if (count > 0) {
+        original = body;
+        return nativeOutcome(body);
+      }
+      if (count === -1)
+        return new Promise((resolve) => {
+          settle = resolve;
+        });
+      return nativeLineage(original, { status: "published" });
+    });
+    const view = render(<BuildRules app={app} catalog={catalog} />);
+    await startRunFixture();
+    await waitFor(() => expect(calls.reads).toHaveLength(1), { timeout: 4000 });
+    if (next === "manual") {
+      const check = screen.getByRole("button", {
+        name: "Refresh original run status",
+      });
+      act(() => check.focus());
+      fireEvent.click(check);
+      await screen.findByText(/Rule run completed/);
+      expect(check).toHaveFocus();
+    } else {
+      view.rerender(
+        <BuildRules
+          app={{ ...app, applicationId: "other" }}
+          catalog={catalog}
+        />,
+      );
+    }
+    await act(async () =>
+      settle(await nativeLineage(original, { status: "running" })),
+    );
+    expect(screen.queryByText(/Rule run running/)).not.toBeInTheDocument();
+    expect(calls.writes).toHaveLength(1);
+    expect(calls.admissions()).toBe(1);
+    if (next === "other application")
+      expect(screen.queryByText(/Rule run completed/)).not.toBeInTheDocument();
+  },
+  6000,
+);
+
+it("stops automatic observation on a current-access refusal without retrying the effect", async () => {
+  const calls = installRunFixture(async (body, count) =>
+    count > 0
+      ? nativeOutcome(body)
+      : new Response(
+          JSON.stringify({
+            code: "APPLICATION_RULE_WORKFLOW_AUTHORIZATION_SCOPE_CHANGED",
+          }),
+          { status: 403 },
+        ),
+  );
+  render(<BuildRules app={app} catalog={catalog} />);
+  await startRunFixture();
+  await screen.findByText(
+    /Current access could not confirm the original run/,
+    {},
+    { timeout: 4000 },
+  );
+  expect(screen.queryByText(/Rule run running/)).not.toBeInTheDocument();
+  expect(screen.getByText(/Automatic status updates paused/)).toBeVisible();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 2100));
+  });
+  expect(calls.reads).toHaveLength(1);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+}, 7000);
+
+it("keeps exact run inputs and the mounted source while changing rule views", async () => {
+  const calls = installRunFixture(async (body) => nativeOutcome(body));
+  const transition = vi.fn((action: () => void) => action());
+  render(
+    <BuildRules app={app} catalog={catalog} onRequestTransition={transition} />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  const runTab = await screen.findByRole("tab", { name: "Run" });
+  const source = screen.getByLabelText("Inline Python source");
+  const input = screen.getByLabelText("Application rule parameters");
+  const exact = '{"amount":"9007199254740993.12345678","entity":"North"}';
+  fireEvent.change(input, { target: { value: exact } });
+  expect(runTab).toHaveAttribute("aria-selected", "true");
+  expect(source).not.toBeVisible();
+  const transitions = transition.mock.calls.length;
+  const requests = vi.mocked(fetch).mock.calls.length;
+  fireEvent.click(screen.getByRole("tab", { name: "Source & test" }));
+  expect(source).toBeVisible();
+  expect(input).not.toBeVisible();
+  fireEvent.keyDown(screen.getByRole("tab", { name: "Source & test" }), {
+    key: "Home",
+  });
+  expect(runTab).toHaveFocus();
+  expect(runTab).toHaveAttribute("aria-selected", "true");
+  expect(screen.getByLabelText("Application rule parameters")).toBe(input);
+  expect(input).toHaveValue(exact);
+  expect(screen.getByLabelText("Inline Python source")).toBe(source);
+  expect(transition).toHaveBeenCalledTimes(transitions);
+  expect(fetch).toHaveBeenCalledTimes(requests);
+  expect(calls.writes).toHaveLength(0);
+});
+
+it("keeps the original run observable without moving the selected source view", async () => {
+  let finish!: (value: unknown) => void;
+  const calls = installRunFixture(async (_body, count) => {
+    if (count > 0)
+      return new Promise((resolve) => {
+        finish = resolve;
+      });
+    throw new Error("Unexpected automatic read after a completed run");
+  });
+  render(<BuildRules app={app} catalog={catalog} />);
+  await startRunFixture();
+  await waitFor(() => expect(finish).toBeDefined());
+  const sourceTab = screen.getByRole("tab", { name: "Source & test" });
+  act(() => sourceTab.focus());
+  fireEvent.click(sourceTab);
+  expect(screen.getByLabelText("Inline Python source")).toBeVisible();
+  expect(screen.getByRole("button", { name: "View run" })).toBeVisible();
+  await act(async () =>
+    finish(await nativeOutcome(calls.writes[0], { status: "published" })),
+  );
+  expect(await screen.findByText("Run: completed")).toBeVisible();
+  expect(sourceTab).toHaveAttribute("aria-selected", "true");
+  expect(sourceTab).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "View run" }));
+  expect(screen.getByText(/Rule run completed/)).toBeVisible();
+  expect(screen.getByRole("tab", { name: "Run" })).toHaveFocus();
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+});
+
+it("keeps completed run inputs exact and restores the form without resubmitting", async () => {
+  const calls = installRunFixture(async (body) =>
+    nativeOutcome(body, { status: "published" }),
+  );
+  render(<BuildRules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  const input = await screen.findByLabelText("Application rule parameters");
+  const parameters =
+    '{"amount":"9007199254740993.12345678","note":"Annual forecast\\nRegional inputs"}';
+  fireEvent.change(input, { target: { value: parameters } });
+  const run = screen.getByRole("button", { name: "Run rule" });
+  await waitFor(() => expect(run).not.toHaveAttribute("aria-disabled"));
+  run.focus();
+  fireEvent.click(run);
+  expect(await screen.findByText(/Rule run completed/)).toBeVisible();
+  expect(run).not.toBeVisible();
+  expect(input).not.toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Refresh original run status" }),
+  ).toHaveFocus();
+  fireEvent.click(screen.getByText("Run inputs", { selector: "summary" }));
+  expect(
+    within(screen.getByRole("region", { name: "Original inputs" })).getByText(
+      "9007199254740993.12345678",
+    ),
+  ).toBeVisible();
+  expect(calls.writes[0].program.arguments.bindings).toEqual(
+    JSON.parse(parameters),
+  );
+  const prepare = screen.getByRole("button", { name: "Prepare another run" });
+  prepare.focus();
+  fireEvent.click(prepare);
+  await waitFor(() => expect(run).toHaveFocus());
+  expect(screen.getByLabelText("Application rule parameters")).toBe(input);
+  expect(input).toBeVisible();
+  expect(input).toHaveValue(parameters);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+});
+
+it("shows a recorded rule failure before any step exists and preserves inputs for correction", async () => {
+  const calls = installRunFixture(async (body) =>
+    nativeOutcome(body, {
+      status: "failed",
+      errorCode: "NUMERIC_SEQUENCE_DIVISION_BY_ZERO",
+    }),
+  );
+  render(<BuildRules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  const input = await screen.findByLabelText("Application rule parameters");
+  const exact = '{"divisor":"0","amount":"9007199254740993.12345678"}';
+  fireEvent.change(input, { target: { value: exact } });
+  const run = screen.getByRole("button", { name: "Run rule" });
+  await waitFor(() => expect(run).not.toHaveAttribute("aria-disabled"));
+  fireEvent.click(run);
+  expect(
+    await screen.findByText("A calculation divided by zero."),
+  ).toBeVisible();
+  expect(
+    screen.getByText(/Correct the denominator in the rule or its input data/),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Inspect step/ })).toBeNull();
+  const prepare = screen.getByRole("button", { name: "Prepare another run" });
+  act(() => prepare.focus());
+  fireEvent.click(prepare);
+  await waitFor(() => expect(run).toHaveFocus());
+  expect(input).toHaveValue(exact);
+  expect(input).toBeEnabled();
+  expect(screen.queryByText("A calculation divided by zero.")).toBeNull();
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.reads).toHaveLength(0);
+  expect(calls.admissions()).toBe(1);
+});
+
+it("follows a long pending run past the old observation cutoff and resumes after hidden return", async () => {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  let original!: ReturnType<typeof ruleRunBody>;
+  let published = false;
+  let pending!: Awaited<ReturnType<typeof nativeLineage>>;
+  let terminal!: Awaited<ReturnType<typeof nativeLineage>>;
+  const calls = installRunFixture(async (body, count) => {
+    if (count > 0) {
+      original = body;
+      return nativeOutcome(body);
+    }
+    return published ? terminal : pending;
+  });
+  render(<BuildRules app={app} catalog={catalog} />);
+  await startRunFixture();
+  await screen.findByText(/Rule run running/);
+  pending = await nativeLineage(original);
+  terminal = await nativeLineage(original, { status: "published" });
+  const back = screen.getByRole("button", { name: "All rules" });
+  act(() => back.focus());
+  const realSetTimeout = globalThis.setTimeout;
+  async function tick() {
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    // WebCrypto settles on the real event loop. Finish this exact response
+    // and its new recovery lease before advancing another virtual interval.
+    for (let attempt = 0; attempt < 1000; attempt++) {
+      await act(
+        () => new Promise<void>((resolve) => realSetTimeout(resolve, 1)),
+      );
+      if (
+        vi.getTimerCount() ||
+        screen.queryByText(/Automatic status updates paused/) ||
+        screen.queryByText(/Rule run completed/)
+      )
+        return;
+    }
+    throw new Error("The original run read did not settle");
+  }
+  vi.useFakeTimers();
+  hidden.mockReturnValue(false);
+  fireEvent(document, new Event("visibilitychange"));
+  for (let i = 0; i < 75; i++) {
+    await tick();
+  }
+  expect(calls.reads).toHaveLength(75);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+  expect(unsavedWorkSnapshot()).toHaveLength(1);
+  expect(back).toHaveFocus();
+  hidden.mockReturnValue(true);
+  fireEvent(document, new Event("visibilitychange"));
+  published = true;
+  await act(() => vi.advanceTimersByTimeAsync(150000));
+  expect(calls.reads).toHaveLength(75);
+  hidden.mockReturnValue(false);
+  fireEvent(document, new Event("visibilitychange"));
+  await tick();
+  expect(calls.reads).toHaveLength(76);
+  expect(screen.getByText(/Rule run completed/)).toHaveTextContent(
+    "1 of 1 step completed",
+  );
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+  expect(back).toHaveFocus();
+  await act(() => vi.advanceTimersByTimeAsync(30000));
+  expect(calls.reads).toHaveLength(76);
+  expect(calls.writes).toHaveLength(1);
+  expect(calls.admissions()).toBe(1);
+  expect(
+    calls.reads.every(
+      (body) =>
+        JSON.stringify(body.program) ===
+        JSON.stringify({
+          languageVersion: 2,
+          function: "application.rule.run.read",
+          arguments: { workflowId: pending.workflowId },
+        }),
+    ),
+  ).toBe(true);
+});
+
+const inputDetail = {
+  ...detail,
+  program: {
+    languageVersion: 2,
+    function: "application.rule.plan",
+    arguments: {
+      format: "openepm-application-rule-v1",
+      name: "Forecast",
+      parameters: [
+        {
+          name: "Accounts",
+          type: "MemberList",
+          dimensionId: "Account",
+          sample: ["sample"],
+        },
+        { name: "Amount", type: "Amount", sample: "1.00000000" },
+      ],
+      units: [{ name: "calculate", operations: [] }],
+    },
+  },
+};
+function inputFailureFixture(overrides: Record<string, unknown> = {}) {
+  const calls = installRunFixture(async (body) =>
+    nativeOutcome(body, { status: "published" }),
+  );
+  const fetch = globalThis.fetch;
+  let failures = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (String(url) === "/api/operation-admission" && failures++ === 0)
+        return new Response(
+          JSON.stringify({
+            code: "DEFINITION_NOT_ACTIVE",
+            retryable: false,
+            message:
+              "Accounts: The member list is inactive. Choose an active member list.",
+            details: {
+              format: "openepm-rule-input-diagnostics-v1",
+              function: "application.rule.run",
+              code: "DEFINITION_NOT_ACTIVE",
+              parameter: "Accounts",
+              ...overrides,
+            },
+          }),
+          { status: 400 },
+        );
+      if (body.program.function === "application.rule.read")
+        return new Response(JSON.stringify({ result: inputDetail }));
+      return fetch(url, init);
+    }),
+  );
+  return calls;
+}
+async function enterFailedListInputs() {
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  fireEvent.change(await screen.findByLabelText("Accounts.listId"), {
+    target: { value: "operating" },
+  });
+  fireEvent.change(screen.getByLabelText("Amount"), {
+    target: { value: "12345678901234567890.12345678" },
+  });
+  const run = screen.getByRole("button", { name: "Run rule" });
+  await waitFor(() => expect(run).not.toHaveAttribute("aria-disabled"));
+  run.focus();
+  fireEvent.click(run);
+  await screen.findByRole("alert");
+  return run;
+}
+it("locates the failed input, preserves unrelated edits, and retires its error on correction without a new run", async () => {
+  const calls = inputFailureFixture();
+  render(<BuildRules app={app} catalog={catalog} />);
+  const run = await enterFailedListInputs();
+  expect(screen.getByRole("alert")).toHaveFocus();
+  expect(
+    screen.queryByRole("region", { name: "Original rule execution recovery" }),
+  ).toBeNull();
+  expect(screen.getByRole("group", { name: "Accounts" })).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Go to Accounts" }));
+  expect(screen.getByRole("group", { name: "Accounts" })).toHaveFocus();
+  fireEvent.change(screen.getByLabelText("Amount"), {
+    target: { value: "9.00000001" },
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "member list is inactive",
+  );
+  fireEvent.change(screen.getByLabelText("Accounts.listId"), {
+    target: { value: "current" },
+  });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(calls.writes).toHaveLength(0);
+  fireEvent.click(run);
+  expect(await screen.findByText(/Rule run completed/)).toBeVisible();
+  expect(calls.writes[0].program.arguments.bindings).toEqual({
+    Accounts: { listId: "current", parameters: {} },
+    Amount: "9.00000001",
+  });
+});
+it.each([
+  { parameter: "Private" },
+  { value: "secret" },
+  { function: "other.run" },
+  { code: "OTHER" },
+])("does not attribute an unmatched server diagnostic %j", async (invalid) => {
+  const calls = inputFailureFixture(invalid);
+  render(<BuildRules app={app} catalog={catalog} />);
+  await enterFailedListInputs();
+  expect(screen.queryByRole("button", { name: /Go to/ })).toBeNull();
+  expect(document.querySelector('[aria-invalid="true"]')).toBeNull();
+  expect(calls.writes).toHaveLength(0);
+});
+it("updates choices through the current catalogue while preserving exact inputs and requiring an explicit next run", async () => {
+  const calls = inputFailureFixture();
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  function Host() {
+    const [current, setCurrent] = useState(catalog);
+    return (
+      <ViewMemoryProvider identity="input-recovery-actor">
+        <BuildRules
+          app={app}
+          catalog={current}
+          onRefreshCatalog={async () => {
+            await pending;
+            const next = {
+              ...catalog,
+              revisions: { ...catalog.revisions, policy: 3 },
+            };
+            setCurrent(next);
+            return next;
+          }}
+        />
+      </ViewMemoryProvider>
+    );
+  }
+  render(<Host />);
+  await enterFailedListInputs();
+  fireEvent.click(screen.getByRole("button", { name: "Update choices" }));
+  expect(
+    screen.getByRole("button", { name: "Updating choices…" }),
+  ).toBeDisabled();
+  expect(screen.getByLabelText("Amount")).toBeDisabled();
+  await act(async () => finish());
+  const amount = await screen.findByLabelText("Amount");
+  await waitFor(() => expect(amount).toBeEnabled());
+  expect(amount).toHaveValue("12345678901234567890.12345678");
+  expect(screen.getByLabelText("Accounts.listId")).toHaveValue("operating");
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(calls.writes).toHaveLength(0);
+  expect(calls.admissions()).toBe(0);
+});
+
+it("retains the actual input error and a retry action when updating choices fails", async () => {
+  const calls = inputFailureFixture();
+  const refresh = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Connection unavailable"))
+    .mockResolvedValue(catalog);
+  render(<BuildRules app={app} catalog={catalog} onRefreshCatalog={refresh} />);
+  await enterFailedListInputs();
+  fireEvent.click(screen.getByRole("button", { name: "Update choices" }));
+  expect(
+    await screen.findByText(
+      /Choices could not be updated: Connection unavailable/,
+    ),
+  ).toBeVisible();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "member list is inactive",
+  );
+  expect(screen.getByLabelText("Accounts.listId")).toHaveValue("operating");
+  fireEvent.click(screen.getByRole("button", { name: "Update choices" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText(/Choices could not be updated/)).toBeNull();
+  expect(calls.writes).toHaveLength(0);
+});
+it("does not publish a late choices-refresh failure into another identity's form", async () => {
+  inputFailureFixture();
+  let reject!: (reason: Error) => void;
+  const pending = new Promise<ApplicationCatalog>((_resolve, fail) => {
+    reject = fail;
+  });
+  const view = render(
+    <BuildRules app={app} catalog={catalog} onRefreshCatalog={() => pending} />,
+  );
+  await enterFailedListInputs();
+  fireEvent.click(screen.getByRole("button", { name: "Update choices" }));
+  view.rerender(
+    <BuildRules
+      app={app}
+      catalog={{
+        ...catalog,
+        applicationAccess: {
+          ...catalog.applicationAccess,
+          subjectId: "another",
+        },
+      }}
+      onRefreshCatalog={() => pending}
+    />,
+  );
+  await act(async () => reject(new Error("Previous actor failure")));
+  fireEvent.click(await screen.findByRole("button", { name: "forecast" }));
+  expect(await screen.findByLabelText("Amount")).toHaveValue("");
+  expect(screen.queryByText(/Previous actor failure/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});

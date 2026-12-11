@@ -15,6 +15,8 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping
 
+from ._hierarchy_identity import hierarchy_identifier
+
 from .metadata_references import (MARKER, MetadataReference, identifier_reference,
                                   token_reference, reference_identity_key)
 
@@ -37,6 +39,12 @@ def _identifier(value: object, label: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
         raise ValueError(f"{label} must be a nonempty stable identifier")
     return value
+
+
+def _hierarchy_identifier(value: object, label: str) -> str:
+    if identifier_reference(value, label):
+        return value
+    return hierarchy_identifier(value, error=f"{label} must be a valid named hierarchy identifier")
 
 
 def _result_key(value: object) -> str:
@@ -647,7 +655,7 @@ class MemberSet:
             raise ValueError("include_self must be boolean")
         return cls(dimension_id, {"kind": kind, "rootMemberId": root_member_id,
             "includeSelf": include_self,
-            **({"hierarchyId": _identifier(hierarchy_id, "hierarchy_id")}
+            **({"hierarchyId": _hierarchy_identifier(hierarchy_id, "hierarchy_id")}
                if hierarchy_id is not None else {})})
 
     def __post_init__(self) -> None:

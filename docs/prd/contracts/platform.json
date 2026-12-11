@@ -1,0 +1,2227 @@
+{
+  "format": "openepm-prd-function-reference-v1",
+  "functions": {
+    "identity.directory.reconcile": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Review reconciliation for the configured provider. The response contains counts and a snapshot digest.",
+            "name": "Reconcile the current managed directory",
+            "program": {
+              "arguments": {},
+              "function": "identity.directory.reconcile",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Reconciliation reads the configured provider and replaces its directory projection. It preserves the cutoff on an unchanged identity."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {},
+            "required": [],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.directory.reconcile"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "current Keycloak authorization snapshot",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "directoryRevision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "groupCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "legacyGroupAuthorityRowsMigrated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "membershipCount": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshotDigest": {
+            "pattern": "^[0-9a-f]{64}(?![\\s\\S])",
+            "type": "string"
+          },
+          "userCount": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "issuer",
+          "directoryRevision",
+          "userCount",
+          "groupCount",
+          "membershipCount",
+          "legacyGroupAuthorityRowsMigrated",
+          "snapshotDigest"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.create": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Supply the new group name in groupId. Retain the immutable provider groupId returned in the result.",
+            "name": "Create a managed group",
+            "program": {
+              "arguments": {
+                "displayName": "Planning directory example",
+                "groupId": "example-group",
+                "semanticDescription": "",
+                "shortDescription": ""
+              },
+              "function": "identity.group.create",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Supply descriptive values without leading or trailing whitespace or NUL characters.",
+          "Display names cannot contain control characters under the database character classification. Descriptions may contain line breaks."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "groupId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "semanticDescription": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "shortDescription": {
+                "maxLength": 500,
+                "type": "string"
+              }
+            },
+            "required": [
+              "groupId",
+              "displayName",
+              "shortDescription",
+              "semanticDescription"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.create"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "stable group and mutable descriptions",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "groupId": {
+            "type": "string"
+          },
+          "groupName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          }
+        },
+        "required": [
+          "groupId",
+          "groupName",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.list": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Start at offset zero.",
+            "name": "List managed groups",
+            "program": {
+              "arguments": {
+                "limit": 25,
+                "offset": 0
+              },
+              "function": "identity.group.list",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Use the returned nextOffset, even after an empty page.",
+            "name": "Continue the group list",
+            "program": {
+              "arguments": {
+                "limit": 25,
+                "offset": 25
+              },
+              "function": "identity.group.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "Use the current platform catalogue to repair a malformed request. After an interrupted read, check current authority and retry the exact read or restart the list.",
+        "semanticRules": [
+          "This read requires current platform operator authority on the platform listener.",
+          "Offsets count provider entries before filtering. Continue until nextOffset is null."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "limit"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "bounded managed-group page",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "displayName": {
+                  "type": "string"
+                },
+                "groupId": {
+                  "type": "string"
+                },
+                "groupName": {
+                  "type": "string"
+                },
+                "semanticDescription": {
+                  "type": "string"
+                },
+                "shortDescription": {
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "Active",
+                    "Inactive"
+                  ]
+                }
+              },
+              "required": [
+                "groupId",
+                "groupName",
+                "displayName",
+                "shortDescription",
+                "semanticDescription",
+                "status"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "nextOffset": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextOffset"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.membership.list": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use null for both fields on the first page.",
+            "name": "List current memberships",
+            "program": {
+              "arguments": {
+                "afterGroupId": null,
+                "afterSubjectId": null,
+                "limit": 25
+              },
+              "function": "identity.group.membership.list",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Use both keys from the exact returned nextAfter pair.",
+            "name": "Continue the memberships list",
+            "program": {
+              "arguments": {
+                "afterGroupId": "example-group",
+                "afterSubjectId": "example-subject",
+                "limit": 25
+              },
+              "function": "identity.group.membership.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "Use the current platform catalogue to repair a malformed request. After an interrupted read, check current authority and retry the exact read or restart the list.",
+        "semanticRules": [
+          "This read requires current platform operator authority on the platform listener.",
+          "Membership pages list active rows from the current directory projection. Null nextAfter ends the listing."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "properties": {
+                  "afterGroupId": {
+                    "type": "null"
+                  },
+                  "afterSubjectId": {
+                    "type": "null"
+                  }
+                }
+              },
+              {
+                "properties": {
+                  "afterGroupId": {
+                    "type": "string"
+                  },
+                  "afterSubjectId": {
+                    "type": "string"
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "afterGroupId": {
+                "anyOf": [
+                  {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "pattern": "^[^\\x00]+(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "afterSubjectId": {
+                "anyOf": [
+                  {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "pattern": "^[^\\x00]+(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "afterGroupId",
+              "afterSubjectId",
+              "limit"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.membership.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "current bounded group-membership page",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "directoryRevision": {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "groupId": {
+                  "maxLength": 300,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00]+(?![\\s\\S])",
+                  "type": "string"
+                },
+                "subjectId": {
+                  "maxLength": 300,
+                  "minLength": 1,
+                  "pattern": "^[^\\x00]+(?![\\s\\S])",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "groupId",
+                "subjectId",
+                "directoryRevision"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "nextAfter": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "groupId": {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "pattern": "^[^\\x00]+(?![\\s\\S])",
+                    "type": "string"
+                  },
+                  "subjectId": {
+                    "maxLength": 300,
+                    "minLength": 1,
+                    "pattern": "^[^\\x00]+(?![\\s\\S])",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "groupId",
+                  "subjectId"
+                ],
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextAfter"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.membership.set": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list. Bind groupId to the immutable ID returned by the current group list or create result.",
+            "name": "Add managed membership",
+            "program": {
+              "arguments": {
+                "action": "add",
+                "groupId": "example-group",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.group.membership.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list. Bind groupId to the immutable ID returned by the current group list or create result.",
+            "name": "Remove managed membership",
+            "program": {
+              "arguments": {
+                "action": "remove",
+                "groupId": "example-group",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.group.membership.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Both changes fence existing sessions. Addition requires a current active group."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "add",
+                  "remove"
+                ]
+              },
+              "groupId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "subjectId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "groupId",
+              "action"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.membership.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "explicit user/group membership",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "groupId": {
+            "type": "string"
+          },
+          "membership": {
+            "type": "boolean"
+          },
+          "sessionsRevoked": {
+            "const": true
+          },
+          "subjectId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subjectId",
+          "groupId",
+          "membership",
+          "sessionsRevoked"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.read": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the exact groupId returned by current directory discovery.",
+            "name": "Inspect a managed group",
+            "program": {
+              "arguments": {
+                "groupId": "example-group"
+              },
+              "function": "identity.group.read",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "Use the current platform catalogue to repair a malformed request. After an interrupted read, check current authority and retry the exact read or restart the list.",
+        "semanticRules": [
+          "This read requires current platform operator authority on the platform listener."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "groupId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "groupId"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.read"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "one managed group",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "groupId": {
+            "type": "string"
+          },
+          "groupName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          }
+        },
+        "required": [
+          "groupId",
+          "groupName",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.status.set": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind groupId to the immutable ID returned by the current group list or create result.",
+            "name": "Set group status to Inactive",
+            "program": {
+              "arguments": {
+                "groupId": "example-group",
+                "status": "Inactive"
+              },
+              "function": "identity.group.status.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Bind groupId to the immutable ID returned by the current group list or create result.",
+            "name": "Set group status to Active",
+            "program": {
+              "arguments": {
+                "groupId": "example-group",
+                "status": "Active"
+              },
+              "function": "identity.group.status.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Deactivation fences existing authority. Reactivation does not restore prior sessions or removed memberships."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "groupId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "status": {
+                "enum": [
+                  "Active",
+                  "Inactive"
+                ]
+              }
+            },
+            "required": [
+              "groupId",
+              "status"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.status.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "group active status",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "groupId": {
+            "type": "string"
+          },
+          "groupName": {
+            "type": "string"
+          },
+          "membershipsRemoved": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "sessionsRevoked": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          }
+        },
+        "required": [
+          "groupId",
+          "groupName",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status",
+          "membershipsRemoved",
+          "sessionsRevoked"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.group.update": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind groupId to the immutable ID returned by the current group list or create result.",
+            "name": "Update group descriptions",
+            "program": {
+              "arguments": {
+                "displayName": "Planning directory example",
+                "groupId": "example-group",
+                "semanticDescription": "",
+                "shortDescription": ""
+              },
+              "function": "identity.group.update",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Supply descriptive values without leading or trailing whitespace or NUL characters.",
+          "Display names cannot contain control characters under the database character classification. Descriptions may contain line breaks."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "groupId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "semanticDescription": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "shortDescription": {
+                "maxLength": 500,
+                "type": "string"
+              }
+            },
+            "required": [
+              "groupId",
+              "displayName",
+              "shortDescription",
+              "semanticDescription"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.group.update"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "group descriptive fields",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "groupId": {
+            "type": "string"
+          },
+          "groupName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          }
+        },
+        "required": [
+          "groupId",
+          "groupName",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.create": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Choose an unused username. Retain subjectId from the result. Assign any temporary credential separately.",
+            "name": "Create a managed user",
+            "program": {
+              "arguments": {
+                "displayName": "Planning directory example",
+                "semanticDescription": "",
+                "shortDescription": "",
+                "username": "planning.example"
+              },
+              "function": "identity.native-user.create",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Supply descriptive values without leading or trailing whitespace or NUL characters.",
+          "Display names cannot contain control characters under the database character classification. Descriptions may contain line breaks."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "semanticDescription": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "shortDescription": {
+                "maxLength": 500,
+                "type": "string"
+              },
+              "username": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._@+-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "username",
+              "displayName",
+              "shortDescription",
+              "semanticDescription"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.create"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "native user without password material",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          },
+          "subjectId": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subjectId",
+          "username",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.list": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Start at offset zero.",
+            "name": "List managed users",
+            "program": {
+              "arguments": {
+                "limit": 25,
+                "offset": 0
+              },
+              "function": "identity.native-user.list",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Use the returned nextOffset, even after an empty page.",
+            "name": "Continue the user list",
+            "program": {
+              "arguments": {
+                "limit": 25,
+                "offset": 25
+              },
+              "function": "identity.native-user.list",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "Use the current platform catalogue to repair a malformed request. After an interrupted read, check current authority and retry the exact read or restart the list.",
+        "semanticRules": [
+          "This read requires current platform operator authority on the platform listener.",
+          "Offsets count provider entries before filtering. Continue until nextOffset is null."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "limit": {
+                "maximum": 100,
+                "minimum": 1,
+                "type": "integer"
+              },
+              "offset": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "offset",
+              "limit"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.list"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "bounded managed native-user page",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "displayName": {
+                  "type": "string"
+                },
+                "semanticDescription": {
+                  "type": "string"
+                },
+                "shortDescription": {
+                  "type": "string"
+                },
+                "status": {
+                  "enum": [
+                    "Active",
+                    "Inactive"
+                  ]
+                },
+                "subjectId": {
+                  "type": "string"
+                },
+                "username": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "subjectId",
+                "username",
+                "displayName",
+                "shortDescription",
+                "semanticDescription",
+                "status"
+              ],
+              "type": "object"
+            },
+            "maxItems": 100,
+            "type": "array"
+          },
+          "nextOffset": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "nextOffset"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.password.set": {
+      "arguments": "strict typed V2 arguments",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed. Inspect the receipt without the credential. An unresolved assignment can return DIRECTORY_PASSWORD_OUTCOME_UNKNOWN and stops before another reset.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Bind subjectId to the managed ID of an active user. Supply a new private temporary credential at dispatch.",
+          "Use 12 to 256 characters with ASCII lower and upper case letters, a digit and a non-alphanumeric character. Characters below U+0020 are refused. Keep the credential out of stored examples and recovery records."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "subjectId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              },
+              "temporaryPassword": {
+                "format": "password",
+                "type": "string",
+                "writeOnly": true
+              }
+            },
+            "required": [
+              "subjectId",
+              "temporaryPassword"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.password.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "temporary password replacement without retention",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "passwordChanged": {
+            "const": true
+          },
+          "sessionsRevoked": {
+            "const": true
+          },
+          "subjectId": {
+            "type": "string"
+          },
+          "temporary": {
+            "const": true
+          },
+          "tokensValidAfter": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "subjectId",
+          "passwordChanged",
+          "temporary",
+          "sessionsRevoked"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.read": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the exact subjectId returned by current directory discovery.",
+            "name": "Inspect a managed user",
+            "program": {
+              "arguments": {
+                "subjectId": "example-user"
+              },
+              "function": "identity.native-user.read",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "Use the current platform catalogue to repair a malformed request. After an interrupted read, check current authority and retry the exact read or restart the list.",
+        "semanticRules": [
+          "This read requires current platform operator authority on the platform listener."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "subjectId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.read"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "one managed native user",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          },
+          "subjectId": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subjectId",
+          "username",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.status.set": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list.",
+            "name": "Set user status to Inactive",
+            "program": {
+              "arguments": {
+                "status": "Inactive",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.native-user.status.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list.",
+            "name": "Set user status to Active",
+            "program": {
+              "arguments": {
+                "status": "Active",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.native-user.status.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Deactivation fences existing authority. Reactivation does not restore prior sessions or removed memberships."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "status": {
+                "enum": [
+                  "Active",
+                  "Inactive"
+                ]
+              },
+              "subjectId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "status"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.status.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "native user active status",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "semanticDescription": {
+                "type": "string"
+              },
+              "sessionsRevoked": {
+                "const": false
+              },
+              "shortDescription": {
+                "type": "string"
+              },
+              "status": {
+                "const": "Active"
+              },
+              "subjectId": {
+                "type": "string"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "username",
+              "displayName",
+              "shortDescription",
+              "semanticDescription",
+              "status",
+              "sessionsRevoked"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "type": "string"
+              },
+              "semanticDescription": {
+                "type": "string"
+              },
+              "sessionsRevoked": {
+                "const": true
+              },
+              "shortDescription": {
+                "type": "string"
+              },
+              "status": {
+                "const": "Inactive"
+              },
+              "subjectId": {
+                "type": "string"
+              },
+              "tokensValidAfter": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "username": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "username",
+              "displayName",
+              "shortDescription",
+              "semanticDescription",
+              "status",
+              "sessionsRevoked",
+              "tokensValidAfter"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.native-user.update": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list.",
+            "name": "Update user descriptions",
+            "program": {
+              "arguments": {
+                "displayName": "Planning directory example",
+                "semanticDescription": "",
+                "shortDescription": "",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.native-user.update",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Supply descriptive values without leading or trailing whitespace or NUL characters.",
+          "Display names cannot contain control characters under the database character classification. Descriptions may contain line breaks."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "displayName": {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              "semanticDescription": {
+                "maxLength": 10000,
+                "type": "string"
+              },
+              "shortDescription": {
+                "maxLength": 500,
+                "type": "string"
+              },
+              "subjectId": {
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "displayName",
+              "shortDescription",
+              "semanticDescription"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.native-user.update"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "native user descriptive fields",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "semanticDescription": {
+            "type": "string"
+          },
+          "shortDescription": {
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Active",
+              "Inactive"
+            ]
+          },
+          "subjectId": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "subjectId",
+          "username",
+          "displayName",
+          "shortDescription",
+          "semanticDescription",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "identity.server-administrator.access.set": {
+      "arguments": "strict typed V2 arguments",
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list.",
+            "name": "Grant Server Administrator access",
+            "program": {
+              "arguments": {
+                "access": "Grant",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.server-administrator.access.set",
+              "languageVersion": 2
+            }
+          },
+          {
+            "binding": "Bind subjectId to the exact managed ID returned by the current user list.",
+            "name": "Revoke Server Administrator access",
+            "program": {
+              "arguments": {
+                "access": "Revoke",
+                "subjectId": "example-subject"
+              },
+              "function": "identity.server-administrator.access.set",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresIdentityDirectory",
+        "recovery": "After an interrupted response, use platform.operation.receipt.read with operationId set to the original idempotency key under current operator authority. A Pending receipt leaves the outcome unconfirmed.",
+        "semanticRules": [
+          "Use this write on the platform listener under current platform operator authority.",
+          "Use execute_v2_platform_program with one unused idempotency_key for the reviewed program. Pass the original program and key for exact replay.",
+          "Server Administrator access is separate from application and workspace grants. The core checks target activity and protects the final administrator."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "access": {
+                "enum": [
+                  "Grant",
+                  "Revoke"
+                ]
+              },
+              "subjectId": {
+                "minLength": 1,
+                "pattern": "^[^\\x00]+(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "subjectId",
+              "access"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "identity.server-administrator.access.set"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "audited Server Administrator authority",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "access": {
+            "enum": [
+              "Granted",
+              "Revoked"
+            ]
+          },
+          "changed": {
+            "type": "boolean"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "subjectId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "issuer",
+          "subjectId",
+          "access",
+          "changed"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "platform.operation.receipt.read": {
+      "arguments": {
+        "operationId": "original exact operation key (1–200 characters)"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": false,
+      "mcpTools": [
+        "read_v2_platform_program"
+      ],
+      "mode": "read",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use the original operation key from your own request.",
+            "name": "Check the original platform request",
+            "program": {
+              "arguments": {
+                "operationId": "example-platform-request"
+              },
+              "function": "platform.operation.receipt.read",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresPlatformProvisioner",
+        "recovery": "Keep the original request key. Pending and Unavailable do not authorize a new effect.",
+        "semanticRules": [
+          "Pending leaves the outcome unconfirmed. An absent or foreign receipt returns Unavailable.",
+          "The receipt reports original settlement and carries no current workspace or directory state."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "operationId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00]+(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "operationId"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "platform.operation.receipt.read"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "committedAt": "UTC timestamp for Committed, otherwise null",
+        "function": "original function or null when unavailable",
+        "operationId": "requested operation key",
+        "status": "Pending | Committed | Unavailable"
+      },
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "properties": {
+              "committedAt": {
+                "format": "date-time",
+                "type": "string"
+              },
+              "function": {
+                "type": "string"
+              },
+              "status": {
+                "const": "Committed"
+              }
+            }
+          },
+          {
+            "properties": {
+              "committedAt": {
+                "type": "null"
+              },
+              "function": {
+                "type": "string"
+              },
+              "status": {
+                "const": "Pending"
+              }
+            }
+          },
+          {
+            "properties": {
+              "committedAt": {
+                "type": "null"
+              },
+              "function": {
+                "type": "null"
+              },
+              "status": {
+                "const": "Unavailable"
+              }
+            }
+          }
+        ],
+        "properties": {
+          "committedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "function": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "operationId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\x00]+(?![\\s\\S])",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "Committed",
+              "Pending",
+              "Unavailable"
+            ]
+          }
+        },
+        "required": [
+          "operationId",
+          "status",
+          "function",
+          "committedAt"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    },
+    "platform.workspace.create": {
+      "arguments": {
+        "name": "display name",
+        "workspaceId": "stable ID"
+      },
+      "exampleUse": "fixture-only",
+      "idempotencyRequired": true,
+      "mcpTools": [
+        "execute_v2_platform_program"
+      ],
+      "mode": "atomic_write",
+      "permission": "platform_operator",
+      "previewRequired": false,
+      "programContract": {
+        "examples": [
+          {
+            "binding": "Use an unused workspace ID and a new platform request key.",
+            "name": "Create a workspace",
+            "program": {
+              "arguments": {
+                "name": "Operating plans",
+                "workspaceId": "operating-plans"
+              },
+              "function": "platform.workspace.create",
+              "languageVersion": 2
+            }
+          }
+        ],
+        "owner": "PostgresPlatformProvisioner",
+        "recovery": "For an uncertain result, call platform.operation.receipt.read with the original key. Any retry must use the exact original program and key under current authority.",
+        "semanticRules": [
+          "Creates an empty workspace and its first Administrator grant for the current operator."
+        ]
+      },
+      "programSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "arguments": {
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00]*[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+                "type": "string"
+              },
+              "workspaceId": {
+                "maxLength": 200,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}(?![\\s\\S])",
+                "type": "string"
+              }
+            },
+            "required": [
+              "workspaceId",
+              "name"
+            ],
+            "type": "object"
+          },
+          "function": {
+            "const": "platform.workspace.create"
+          },
+          "languageVersion": {
+            "const": 2,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "languageVersion",
+          "function",
+          "arguments"
+        ],
+        "type": "object"
+      },
+      "result": "blank workspace and creator Administrator grant",
+      "resultSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000](?:[^\\x00]*[^\\x00\\x09-\\x0d\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000])?(?![\\s\\S])",
+            "type": "string"
+          },
+          "status": {
+            "const": "Active"
+          },
+          "workspaceId": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,199}(?![\\s\\S])",
+            "type": "string"
+          }
+        },
+        "required": [
+          "workspaceId",
+          "name",
+          "status"
+        ],
+        "type": "object"
+      },
+      "resultSchemaScope": "result",
+      "schemaCoverage": "program-and-result",
+      "schemaDialect": "https://json-schema.org/draft/2020-12/schema",
+      "workClass": "short"
+    }
+  },
+  "scope": "platform",
+  "sourceContractDigest": "aa7cb26e46c83d880698817793430f2050fb28b0478fc4d22e194d44939f2f4d"
+}

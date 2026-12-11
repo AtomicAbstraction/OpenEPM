@@ -1,5 +1,8 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import "./metadata-creation.css";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, readProgram } from "./api";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
 import { useGovernedEffectRecovery } from "./governed-effect-recovery";
 import {
   LayoutCancellation,
@@ -18,6 +21,9 @@ import {
   identifier,
   layoutReplacementRead,
   reviewReplacement,
+  replacementProgress,
+  type ReplacementExpectation,
+  type ReplacementProgress,
   type Acknowledgement,
   type ActivationReview,
   type LayoutActivationTarget,
@@ -56,9 +62,9 @@ function disposition(message: string) {
   if (staleReviews.has(message))
     return "The model or its dependencies changed after validation. Read the replacement and obtain a fresh private validation before requesting activation.";
   if (message === "LAYOUT_ACTIVATION_REQUEST_CONFLICT")
-    return "An activation conflicts with this request. Check layout activation tasks in Monitor before trying again.";
+    return "An activation conflicts with this request. Check layout activation tasks in Activity before trying again.";
   if (message === "LAYOUT_DEPENDENCY_CERTIFICATE_REQUIRED")
-    return "This validation certificate cannot authorize activation. Request a freshly reviewed private replacement.";
+    return "The replacement could not be validated for activation. Prepare it again.";
   return message;
 }
 
@@ -67,23 +73,23 @@ type Observation =
       kind: "review";
       result: ActivationReview | null;
       work: LayoutWorkState | null;
+      progress: ReplacementProgress;
     }
   | { kind: "outcome"; result: Outcome }
-  | { kind: "loading" }
   | { kind: "error"; message: string };
 
 export function LayoutActivation({
   scope,
   catalog,
   target,
-  replacementState,
-  onReplacementChanged,
+  replacementExpectation,
+  onActivated,
 }: {
   scope: Scope;
   catalog: ApplicationCatalog | null;
   target: LayoutActivationTarget;
-  replacementState?: LayoutWorkState | null;
-  onReplacementChanged?: () => void;
+  replacementExpectation?: ReplacementExpectation;
+  onActivated?: () => void;
 }) {
   const owner = JSON.stringify([
     scope.workspaceId,
@@ -106,7 +112,8 @@ export function LayoutActivation({
     owner,
     target.kind === "replacement" ? target.generationId : null,
     catalog?.revisions,
-    catalog?.applicationAccess.role,
+    catalog ? outcomeAuthorityKey(scope, catalog) : null,
+    replacementExpectation,
     canReview,
     canRead,
     canReadReplacement,
@@ -122,6 +129,7 @@ export function LayoutActivation({
     activationId: string;
   }>();
   const [page, setPage] = useState(0);
+  const [readingContext, setReadingContext] = useState<string | null>(null);
   const controller = useRef<AbortController | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const keyFor = useStableMutationIntentKey("layout-activation");
@@ -137,7 +145,7 @@ export function LayoutActivation({
       functions: [activationRequest],
       subject: "layout activation",
       closePrompt:
-        "Close this unconfirmed activation? Check layout activation tasks in Monitor before preparing another request.",
+        "Close this unconfirmed activation? Check layout activation tasks in Activity before preparing another request.",
       initialRefusal: (reason) =>
         reason instanceof ApiError &&
         (reason.kind === "authorization" ||
@@ -158,17 +166,19 @@ export function LayoutActivation({
         (linked?.owner === owner ? linked.activationId : undefined));
   const readContext = JSON.stringify([context, activationId]);
   const observation = entry?.context === readContext ? entry.value : undefined;
-  const review = observation?.kind === "review" ? observation.result : null;
-  const loading = observation?.kind === "loading";
+  const staleActivation = staleReviews.has(recovery.message);
+  const review =
+    observation?.kind === "review" && !staleActivation
+      ? observation.result
+      : null;
+  const loading = readingContext === readContext;
   const currentWork = activationId
     ? observation?.kind === "outcome"
       ? observation.result
       : null
     : observation?.kind === "review"
       ? observation.work
-      : observation
-        ? null
-        : (replacementState ?? null);
+      : null;
   const cancellation = useLayoutCancellation({
     scope,
     catalog,
@@ -178,28 +188,60 @@ export function LayoutActivation({
     state: currentWork,
     onRefreshNeeded: () => {
       setEntry(undefined);
-      if (!activationId) onReplacementChanged?.();
+      observer.resume();
     },
   });
   const cancelling = cancellation.pending || cancellation.busy;
 
-  useLayoutEffect(() => () => controller.current?.abort(), [readContext]);
+  const readable = Boolean(
+    identifier(target.id) && (activationId ? canRead : canReadReplacement),
+  );
+  const observing =
+    readable && !recovery.busy && !recovery.pending && !cancelling;
+  const observer = useTransferStatusObserver({
+    contextKey: readContext,
+    enabled: observing,
+    paused: false,
+    immediate: true,
+    read: inspect,
+  });
+  useLayoutEffect(
+    () => () => controller.current?.abort(),
+    [readContext, observing],
+  );
+  useLayoutEffect(() => setPage(0), [readContext]);
 
-  if (
-    !identifier(target.id) ||
-    (activationId
-      ? !canRead
-      : !canReadReplacement || (!canReview && !cancellation.canControl))
-  )
-    return null;
+  const notifiedActivation = useRef<string | null>(null);
+  const completedActivation =
+    readable &&
+    activationId &&
+    observation?.kind === "outcome" &&
+    observation.result.receipt
+      ? JSON.stringify([owner, activationId])
+      : null;
+  useEffect(() => {
+    if (
+      !completedActivation ||
+      !onActivated ||
+      notifiedActivation.current === completedActivation
+    )
+      return;
+    // A verified publication invalidates its parent model once. Catalogue
+    // refreshes and repeated reads of this receipt must not start another loop.
+    notifiedActivation.current = completedActivation;
+    onActivated();
+  }, [completedActivation, onActivated]);
 
-  async function inspect() {
-    if (loading || recovery.busy || recovery.pending || cancelling) return;
+  if (!readable) return null;
+
+  async function inspect(signal: AbortSignal) {
+    if (!observing || signal.aborted) return false;
     controller.current?.abort();
     const next = new AbortController();
     controller.current = next;
-    setEntry({ context: readContext, value: { kind: "loading" } });
-    setPage(0);
+    const abort = () => next.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    setReadingContext(readContext);
     try {
       let value: Observation;
       if (activationId) {
@@ -220,21 +262,33 @@ export function LayoutActivation({
           { requestId: target.id },
           next.signal,
         );
+        const progress = replacementProgress(
+          reply,
+          target,
+          replacementExpectation,
+        );
         const result = reviewReplacement(reply, target);
         if (result.activationId) {
           if (!next.signal.aborted) {
             setEntry(undefined);
             setLinked({ owner, activationId: result.activationId });
           }
-          return;
+          return false;
         }
         value = {
           kind: "review",
+          progress,
           result: result.review,
           work: layoutWorkState(reply, "replacement", target.id),
         };
-      } else return;
-      if (!next.signal.aborted) setEntry({ context: readContext, value });
+      } else return false;
+      if (next.signal.aborted) return false;
+      setEntry({ context: readContext, value });
+      return value.kind === "outcome"
+        ? ["Requested", "Activating"].includes(value.result.status)
+        : value.progress.automaticProgressionSupported &&
+            ["Accepted", "Staging", "Staged"].includes(value.progress.status) &&
+            value.progress.materializationStatus !== "Failed";
     } catch (reason) {
       if (!next.signal.aborted)
         setEntry({
@@ -242,11 +296,16 @@ export function LayoutActivation({
           value: {
             kind: "error",
             message:
-              reason instanceof ApiError
-                ? reason.message
+              reason instanceof Error
+                ? reason.message ||
+                  "The server did not confirm this layout activation state."
                 : "The server did not confirm this layout activation state.",
           },
         });
+      return false;
+    } finally {
+      signal.removeEventListener("abort", abort);
+      if (controller.current === next) setReadingContext(null);
     }
   }
 
@@ -254,6 +313,7 @@ export function LayoutActivation({
     if (
       !review ||
       !canReview ||
+      loading ||
       activationId ||
       recovery.busy ||
       recovery.pending ||
@@ -264,6 +324,7 @@ export function LayoutActivation({
       )
     )
       return;
+    observer.stop();
     const idempotencyKey = keyFor([owner, review]);
     heading.current?.focus();
     setEntry(undefined);
@@ -286,20 +347,58 @@ export function LayoutActivation({
   const pending = recovery.pending || recovery.busy;
   const outcome =
     observation?.kind === "outcome" ? observation.result : undefined;
+  const progress =
+    observation?.kind === "review" ? observation.progress : undefined;
+  const status = outcome?.status ?? progress?.status;
+  const completed = Boolean(outcome?.receipt);
+  const building = !activationId && !review;
+  const title = staleActivation
+    ? "Replacement needs fresh validation"
+    : observation?.kind === "error"
+      ? "Status unavailable"
+      : completed
+        ? "Model updated"
+        : status === "Cancelled"
+          ? "Model change cancelled"
+          : status === "Failed" ||
+              status === "ValidationFailed" ||
+              progress?.materializationStatus === "Failed"
+            ? "Model change needs attention"
+            : activationId
+              ? outcome
+                ? "Activating model"
+                : "Checking activation"
+              : review
+                ? "Ready to activate"
+                : status === "Validated"
+                  ? "Replacement is not eligible for activation"
+                  : progress && !progress.automaticProgressionSupported
+                    ? "Replacement requires a fresh request"
+                    : status === "Staging"
+                      ? "Preparing coordinates"
+                      : status === "Staged"
+                        ? progress?.materializationStatus === "Running"
+                          ? "Building model data"
+                          : "Validating replacement"
+                        : status === "Accepted"
+                          ? "Waiting to build replacement"
+                          : "Checking model change";
+  const stillWorking =
+    status === "Requested" ||
+    status === "Activating" ||
+    Boolean(
+      progress?.automaticProgressionSupported &&
+        ["Accepted", "Staging", "Staged"].includes(progress.status) &&
+        progress.materializationStatus !== "Failed",
+    );
   return (
     <section
       className="layout-activation-review"
       aria-label="Layout activation"
     >
       <h3 ref={heading} tabIndex={-1}>
-        Layout activation
+        Model change progress
       </h3>
-      {!recovery.busy && !recovery.pending && (
-        <LayoutCancellation
-          action={cancellation}
-          refreshAvailable={Boolean(currentWork)}
-        />
-      )}
       {!cancelling &&
         (pending ? (
           <>
@@ -344,86 +443,185 @@ export function LayoutActivation({
           </>
         ) : (
           <>
-            {activationId && (
-              <p>
-                Activation <code>{activationId}</code>
-              </p>
-            )}
-            {acknowledged && !outcome && (
-              <p role="status">
-                Acknowledged as {acknowledged.result.status}. Read the
-                activation status to confirm publication.
-              </p>
-            )}
-            {outcome && (
-              <p role="status">
-                {outcome.status}
-                {outcome.errorCode && ` · ${outcome.errorCode}`}
-              </p>
-            )}
-            {outcome?.receipt && (
-              <div role="status">
-                <strong>
-                  Layout published at revision{" "}
-                  {outcome.receipt.committedRevision}.
-                </strong>
-                <p>
-                  Schema epoch {outcome.receipt.schemaEpoch} · Projection
-                  generation {outcome.receipt.projectionGeneration}.
-                </p>
-                {outcome.receipt.addedDimensionId && (
-                  <p>Added dimension {outcome.receipt.addedDimensionId}.</p>
-                )}
-              </div>
-            )}
-            {observation?.kind === "review" && !review && (
-              <p role="status">
-                {observation.work?.status === "Cancelled"
-                  ? "This replacement is cancelled."
-                  : "This replacement has no eligible activation review. Read it again after private validation."}
-              </p>
-            )}
-            <button
-              type="button"
-              aria-disabled={loading || undefined}
-              onClick={() => void inspect()}
+            <ol
+              className="layout-progress-stages"
+              aria-label="Model change stages"
             >
-              {activationId
-                ? "Read activation status"
-                : canReview
-                  ? "Review layout activation"
-                  : "Read replacement work"}
-            </button>
-            {loading && (
-              <p role="status">Reading current activation evidence…</p>
-            )}
-            {observation?.kind === "error" && (
-              <p role="alert">{observation.message}</p>
-            )}
-            {!observation && recovery.message && (
-              <p role="alert">{disposition(recovery.message)}</p>
+              <li
+                data-state={activationId || review ? "complete" : "current"}
+                aria-current={building ? "step" : undefined}
+              >
+                <span aria-hidden="true">
+                  {activationId || review ? "✓" : "1"}
+                </span>
+                Build replacement
+              </li>
+              <li
+                data-state={
+                  completed
+                    ? "complete"
+                    : activationId || review
+                      ? "current"
+                      : "waiting"
+                }
+                aria-current={!building && !completed ? "step" : undefined}
+              >
+                <span aria-hidden="true">{completed ? "✓" : "2"}</span>
+                Activate model
+              </li>
+            </ol>
+            <div className="layout-progress-overview">
+              <div role="status" className="layout-progress-state">
+                <h4>{title}</h4>
+                {progress && (
+                  <>
+                    <p>
+                      {progress.stagedCoordinateCount.toLocaleString()} of{" "}
+                      {progress.expectedCoordinateCount.toLocaleString()}{" "}
+                      coordinates prepared
+                    </p>
+                    {progress.expectedCoordinateCount > 0 && (
+                      <progress
+                        aria-label="Coordinates prepared"
+                        value={progress.stagedCoordinateCount}
+                        max={progress.expectedCoordinateCount}
+                      />
+                    )}
+                    {progress.status === "Validated" && !review && (
+                      <p>
+                        Private validation did not produce an eligible
+                        activation review.
+                      </p>
+                    )}
+                    {!progress.automaticProgressionSupported && !review && (
+                      <p>
+                        This request cannot progress automatically. Create a
+                        fresh replacement from the current model.
+                      </p>
+                    )}
+                    {progress.errorCode && <p>{progress.errorCode}</p>}
+                  </>
+                )}
+                {review && (
+                  <p>
+                    The replacement is built and validated. Activation makes it
+                    the shared model.
+                  </p>
+                )}
+                {outcome?.errorCode && <p>{outcome.errorCode}</p>}
+                {completed && (
+                  <p>
+                    Layout published at revision{" "}
+                    {outcome!.receipt!.committedRevision}.
+                    {outcome!.receipt!.addedDimensionId && (
+                      <>
+                        {" "}
+                        Added dimension {outcome!.receipt!.addedDimensionId}.
+                      </>
+                    )}
+                  </p>
+                )}
+                {stillWorking && (
+                  <p>
+                    {activationId
+                      ? "Publication is in progress."
+                      : "The published model stays available while the replacement is prepared."}
+                  </p>
+                )}
+                {observation?.kind === "error" && (
+                  <p role="alert">{observation.message}</p>
+                )}
+                {observation?.kind !== "error" &&
+                  recovery.message &&
+                  !completed && (
+                    <p role="alert">{disposition(recovery.message)}</p>
+                  )}
+              </div>
+              {review &&
+                canReview &&
+                cancellation.result?.status !== "Cancelled" && (
+                  <div className="layout-progress-next">
+                    <button
+                      type="button"
+                      className="primary"
+                      disabled={loading || cancelling}
+                      onClick={submit}
+                    >
+                      Request activation
+                    </button>
+                    <p>
+                      Publishes the shared layout. Rebuild decisions require
+                      separate follow-up work.
+                    </p>
+                  </div>
+                )}
+            </div>
+            <div className="layout-progress-updates">
+              <span>
+                {loading && (!observation || observation.kind === "error")
+                  ? "Updating status…"
+                  : observer.phase === "watching" && stillWorking
+                    ? "Updates automatically"
+                    : stillWorking
+                      ? "Automatic updates paused"
+                      : ""}
+              </span>
+              <button
+                type="button"
+                aria-disabled={loading || cancelling || undefined}
+                onClick={() => {
+                  if (!loading && !cancelling) observer.resume();
+                }}
+              >
+                {observation?.kind === "error"
+                  ? "Retry status"
+                  : "Refresh status"}
+              </button>
+              {observer.phase === "watching" && stillWorking && (
+                <button type="button" onClick={() => observer.stop()}>
+                  Pause updates
+                </button>
+              )}
+            </div>
+            {activationId && (
+              <details className="layout-activation-technical">
+                <summary>Technical activation details</summary>
+                <p>
+                  Activation <code>{activationId}</code>
+                </p>
+                {outcome?.receipt && (
+                  <p>
+                    Schema epoch {outcome.receipt.schemaEpoch} · Projection
+                    generation {outcome.receipt.projectionGeneration}.
+                  </p>
+                )}
+              </details>
             )}
             {review &&
               canReview &&
               cancellation.result?.status !== "Cancelled" && (
                 <>
-                  <p>
-                    Validated layout <code>{review.targetGenerationId}</code>
-                  </p>
-                  <p>
-                    Certificate <code>{review.validationDigest}</code>
-                  </p>
-                  <p>
-                    Source revision {review.expectedPins.sourceCommitRevision} ·
-                    Schema epoch {review.expectedPins.schemaEpoch}.
-                  </p>
-                  <p>
-                    {review.dependencyDecisions.length} retained dependency
-                    decisions.
-                  </p>
+                  <details className="layout-activation-technical">
+                    <summary>Technical activation details</summary>
+                    <p>
+                      Request <code>{target.id}</code>
+                    </p>
+                    <p>
+                      Validated layout <code>{review.targetGenerationId}</code>
+                    </p>
+                    <p>
+                      Certificate <code>{review.validationDigest}</code>
+                    </p>
+                    <p>
+                      Source revision {review.expectedPins.sourceCommitRevision}{" "}
+                      · Schema epoch {review.expectedPins.schemaEpoch}.
+                    </p>
+                  </details>
                   {review.dependencyDecisions.length > 0 && (
                     <details>
-                      <summary>Read retained dependency decisions</summary>
+                      <summary>
+                        {review.dependencyDecisions.length} dependency decisions
+                      </summary>
                       <ul>
                         {review.dependencyDecisions
                           .slice(page * 25, page * 25 + 25)
@@ -456,17 +654,16 @@ export function LayoutActivation({
                       )}
                     </details>
                   )}
-                  <p>
-                    Activation publishes the shared layout. Rebuild decisions
-                    require separate follow-up work.
-                  </p>
-                  <button type="button" onClick={submit}>
-                    Request activation
-                  </button>
                 </>
               )}
           </>
         ))}
+      {!recovery.busy && !recovery.pending && (
+        <LayoutCancellation
+          action={cancellation}
+          refreshAvailable={Boolean(currentWork) && !loading}
+        />
+      )}
     </section>
   );
 }

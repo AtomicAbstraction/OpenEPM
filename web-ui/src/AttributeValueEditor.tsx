@@ -1,8 +1,21 @@
-import { useEffect, useMemo, useState } from "react";
-import { readProgram, requestAdmittedEffect } from "./api";
+import {
+  AttributeTextChoices,
+  allowedAttributeTextValues,
+} from "./AttributeTextChoices";
+import {
+  AttributeSaveRecovery,
+  attributeChange,
+  useAttributeRecovery,
+} from "./attribute-recovery";
+import {
+  attributeDraftValidationError,
+  parseAttributeValue,
+} from "./attribute-value";
+import { editTextareaText, textareaText } from "./metadata-text";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { readProgram } from "./api";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
-import { useUnsavedWork } from "./unsaved-work";
-import { useStableMutationIntentKey } from "./mutation-intent";
+import { usePreservedDraft } from "./unsaved-work";
 import { collectAllContinuations } from "./continuation";
 import { memberListArguments } from "./metadata-data";
 
@@ -19,6 +32,7 @@ type AttributeDefinition = {
   display_name: string;
   value_type: "Text" | "Decimal" | "Boolean" | "MemberReference";
   status: "Active" | "Inactive";
+  validation_constraints?: Record<string, unknown>;
 };
 
 type MemberObjectPage = {
@@ -93,61 +107,13 @@ export function collectAttributeRelationshipObjects(
   });
 }
 
-function valueMutationBody(
-  app: ApplicationSummary,
-  args: Record<string, unknown>,
-  idempotencyKey: string,
-) {
-  return {
-    workspaceId: app.workspaceId,
-    applicationId: app.applicationId,
-    confirmed: true,
-    idempotencyKey,
-    program: {
-      languageVersion: 2,
-      function: "metadata.attribute-value.set",
-      arguments: args,
-    },
-  };
-}
-
-export function parseAttributeValue(
-  type: AttributeDefinition["value_type"],
-  draft: string,
-  clear: boolean,
-) {
-  if (clear) return null;
-  if (type === "Boolean") {
-    if (draft !== "true" && draft !== "false")
-      throw new Error("Boolean values must be true or false.");
-    return draft === "true";
-  }
-  if (
-    type === "Decimal" &&
-    !/^[+-]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/.test(draft)
-  )
-    throw new Error("Enter an exact decimal without exponent notation.");
-  if (type === "MemberReference" && !draft)
-    throw new Error("Enter a stable member ID or choose Clear.");
-  return draft;
-}
-
 function displayValue(value: unknown) {
   if (value === null || value === undefined) return "";
   if (typeof value === "boolean") return value ? "true" : "false";
   return String(value);
 }
 
-export function AttributeValueEditor({
-  app,
-  catalog,
-  scope,
-  dimensionId,
-  definitions,
-  dimensions,
-  definitionRevision,
-  onChanged,
-}: {
+type AttributeValueEditorProps = {
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   scope: AttributeScope;
@@ -156,8 +122,32 @@ export function AttributeValueEditor({
   dimensions: { dimension_id: string; name: string; status: string }[];
   definitionRevision: number | null;
   onChanged: () => Promise<void>;
-}) {
-  const mutationIntentKey = useStableMutationIntentKey("attribute-value-ui");
+  showEditor?: boolean;
+};
+
+export function AttributeValueEditor(props: AttributeValueEditorProps) {
+  const owner = JSON.stringify([
+    props.app?.workspaceId,
+    props.app?.applicationId,
+    props.catalog?.applicationAccess.issuer,
+    props.catalog?.applicationAccess.subjectId,
+    props.scope,
+    props.dimensionId,
+  ]);
+  return <AttributeValueWorkspace key={owner} {...props} />;
+}
+
+function AttributeValueWorkspace({
+  app,
+  catalog,
+  scope,
+  dimensionId,
+  definitions,
+  dimensions,
+  definitionRevision,
+  onChanged,
+  showEditor = true,
+}: AttributeValueEditorProps) {
   const canRead = Boolean(catalog?.functions["metadata.attribute-value.read"]);
   const canWrite = Boolean(catalog?.functions["metadata.attribute-value.set"]);
   const [objects, setObjects] = useState<ObjectOption[]>([]);
@@ -167,8 +157,39 @@ export function AttributeValueEditor({
   const [draft, setDraft] = useState("");
   const [draftTouched, setDraftTouched] = useState(false);
   const [clear, setClear] = useState(false);
-  const [reviewed, setReviewed] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [validationAttempted, setValidationAttempted] = useState(false);
+  const valueControl = useRef<
+    HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null
+  >(null);
+  const inputHelpId = useId();
+
+  const [readingObjects, setReadingObjects] = useState(false);
+  const [readingValue, setReadingValue] = useState(false);
+  const [objectsAt, setObjectsAt] = useState("");
+  const [valueAt, setValueAt] = useState("");
+  const [readDefinition, setReadDefinition] =
+    useState<AttributeDefinition | null>(null);
+  const objectsRequest = useRef<AbortController | null>(null);
+  const valueRequest = useRef<AbortController | null>(null);
+  const active = useRef(true);
+  const authority = JSON.stringify([
+    catalog?.applicationAccess.role,
+    catalog?.accessContext,
+    catalog?.revisions.security,
+    catalog?.revisions.capability,
+    canRead,
+    canWrite,
+  ]);
+  const collectionKey = JSON.stringify([
+    authority,
+    definitionRevision,
+    scope === "Dimension"
+      ? dimensions.map((item) => [item.dimension_id, item.name, item.status])
+      : null,
+  ]);
+  const valueKey = JSON.stringify([collectionKey, objectId, attributeId]);
+  const current = useRef({ collectionKey, valueKey });
+  current.current = { collectionKey, valueKey };
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
   const activeDefinitions = useMemo(
@@ -179,50 +200,227 @@ export function AttributeValueEditor({
     (item) => item.attribute_id === attributeId,
   );
 
+  const displayDefinition =
+    draftTouched && readDefinition
+      ? readDefinition
+      : definition || readDefinition;
+  const stale = Boolean(readback && valueAt !== valueKey);
+  const validationError =
+    validationAttempted && displayDefinition
+      ? attributeDraftValidationError(displayDefinition, draft, clear)
+      : null;
+  const constraints = displayDefinition?.validation_constraints || {};
+  const inputHelp =
+    displayDefinition?.value_type === "Decimal"
+      ? [
+          "Use a decimal without exponent notation.",
+          typeof constraints.minimum === "string"
+            ? `Minimum ${constraints.minimum}.`
+            : "",
+          typeof constraints.maximum === "string"
+            ? `Maximum ${constraints.maximum}.`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : displayDefinition?.value_type === "Text" &&
+          typeof constraints.maximumLength === "number"
+        ? `Maximum ${constraints.maximumLength} characters.`
+        : displayDefinition?.value_type === "MemberReference"
+          ? "Enter a stable member ID."
+          : "";
+  const inputFeedback = {
+    ref: (
+      element:
+        | HTMLInputElement
+        | HTMLTextAreaElement
+        | HTMLSelectElement
+        | null,
+    ) => {
+      valueControl.current = element;
+    },
+    "aria-describedby":
+      [
+        inputHelp ? inputHelpId : "",
+        validationError ? `${inputHelpId}-error` : "",
+      ]
+        .filter(Boolean)
+        .join(" ") || undefined,
+    "aria-invalid": validationError ? true : undefined,
+  };
+  const recovery = useAttributeRecovery(
+    app,
+    catalog,
+    collectionKey,
+    `attribute-value-save:${scope}:${dimensionId}`,
+    () => {
+      setDraftTouched(false);
+      setValidationAttempted(false);
+      setResult("The attribute value was saved.");
+      void onChanged().catch(() => {
+        if (active.current)
+          setError(
+            "The save was confirmed. Refresh the value to read its current state.",
+          );
+      });
+    },
+  );
+  const mutating = recovery.busy || recovery.pending;
+  const draftMemory = usePreservedDraft(
+    app?.workspaceId || "",
+    app?.applicationId || "",
+    `attribute-value-draft:${scope}:${dimensionId}`,
+    "Unsaved metadata attribute value",
+    Boolean(readback && draftTouched),
+    {
+      objectId,
+      attributeId,
+      readback,
+      draft,
+      draftTouched,
+      clear,
+      validationAttempted,
+      readDefinition,
+      valueAt,
+    },
+    (saved) => {
+      setObjectId(saved.objectId);
+      setAttributeId(saved.attributeId);
+      setReadback(saved.readback);
+      setDraft(saved.draft);
+      setDraftTouched(saved.draftTouched);
+      setClear(saved.clear);
+      setValidationAttempted(Boolean(saved.validationAttempted));
+      setReadDefinition(saved.readDefinition);
+      setValueAt(saved.valueAt);
+    },
+  );
+  const busy = !draftMemory.ready || readingObjects || readingValue || mutating;
+
   useEffect(() => {
-    setAttributeId((current) =>
-      activeDefinitions.some((item) => item.attribute_id === current)
-        ? current
-        : activeDefinitions[0]?.attribute_id || "",
-    );
+    let frame: number | undefined;
+    const viewport = window.visualViewport;
+    const revealFocusedValue = () => {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        const field = valueControl.current;
+        if (!field || document.activeElement !== field) return;
+        const bounds = field.getBoundingClientRect();
+        const top = viewport?.offsetTop || 0;
+        const bottom = top + (viewport?.height || window.innerHeight);
+        if (bounds.top < top || bounds.bottom > bottom)
+          field.scrollIntoView({ block: "center", inline: "nearest" });
+      });
+    };
+    window.addEventListener("resize", revealFocusedValue);
+    viewport?.addEventListener("resize", revealFocusedValue);
+    return () => {
+      window.removeEventListener("resize", revealFocusedValue);
+      viewport?.removeEventListener("resize", revealFocusedValue);
+      if (frame !== undefined) cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+      objectsRequest.current?.abort();
+      valueRequest.current?.abort();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!draftTouched)
+      setAttributeId((current) =>
+        activeDefinitions.some((item) => item.attribute_id === current)
+          ? current
+          : activeDefinitions[0]?.attribute_id || "",
+      );
   }, [activeDefinitions]);
 
   useEffect(() => {
-    setObjects([]);
-    setObjectId("");
-    setReadback(null);
-    setDraft("");
-    setDraftTouched(false);
-    setClear(false);
-    setReviewed(false);
-    setError("");
-    setResult("");
-    if (app && canRead && definitionRevision !== null) void readObjects();
-  }, [
-    app?.workspaceId,
-    app?.applicationId,
-    scope,
-    dimensionId,
-    definitionRevision,
-    canRead,
-  ]);
+    objectsRequest.current?.abort();
+    valueRequest.current?.abort();
+    setReadingValue(false);
+
+    // Restore a retained edit before reads decide whether to replace its value.
+    if (!draftMemory.ready) return;
+
+    if (!showEditor) {
+      setReadingObjects(false);
+      return;
+    }
+    if (!canRead) {
+      setObjects([]);
+      setReadback(null);
+      setDraft("");
+      setDraftTouched(false);
+      return;
+    }
+    if (app && definitionRevision !== null && objectsAt !== collectionKey)
+      void readObjects();
+    return () => objectsRequest.current?.abort();
+  }, [collectionKey, showEditor, draftMemory.ready]);
 
   useEffect(() => {
+    valueRequest.current?.abort();
+    setReadingValue(false);
+
+    if (
+      showEditor &&
+      draftMemory.ready &&
+      canRead &&
+      objectsAt === collectionKey &&
+      objectId &&
+      attributeId &&
+      definition &&
+      objects.some((item) => item.id === objectId) &&
+      !draftTouched &&
+      valueAt !== valueKey
+    )
+      void readValue();
+    return () => valueRequest.current?.abort();
+  }, [valueKey, objectsAt, showEditor, draftMemory.ready]);
+
+  function choose(kind: "object" | "attribute", value: string) {
+    if (
+      draftTouched &&
+      !window.confirm(
+        "Discard this unsaved attribute value and change selection?",
+      )
+    )
+      return;
+    valueRequest.current?.abort();
     setReadback(null);
+    setReadDefinition(null);
     setDraft("");
     setDraftTouched(false);
     setClear(false);
-    setReviewed(false);
+    setValidationAttempted(false);
+
     setResult("");
-  }, [objectId, attributeId]);
+    setError("");
+    if (kind === "object") setObjectId(value);
+    else setAttributeId(value);
+  }
 
   function contextArguments() {
     return scope === "Dimension" ? { scope } : { scope, dimensionId };
   }
 
   async function readObjects() {
-    if (!app || definitionRevision === null) return;
-    setBusy(true);
+    if (!draftMemory.ready || !app || definitionRevision === null) return;
+    objectsRequest.current?.abort();
+    const request = new AbortController();
+    objectsRequest.current = request;
+    const owns = () =>
+      active.current &&
+      !request.signal.aborted &&
+      objectsRequest.current === request &&
+      current.current.collectionKey === collectionKey;
+    setReadingObjects(true);
     setError("");
     try {
       const appScope = {
@@ -239,7 +437,12 @@ export function AttributeValueEditor({
           dimensionId,
           definitionRevision,
           (arguments_) =>
-            readProgram(appScope, "metadata.member.list", arguments_),
+            readProgram(
+              appScope,
+              "metadata.member.list",
+              arguments_,
+              request.signal,
+            ),
         );
         found = collected.rows.map((row) => ({
           id: row.member_id,
@@ -250,20 +453,29 @@ export function AttributeValueEditor({
           dimensionId,
           definitionRevision,
           (arguments_) =>
-            readProgram(appScope, "metadata.relationship.list", arguments_),
+            readProgram(
+              appScope,
+              "metadata.relationship.list",
+              arguments_,
+              request.signal,
+            ),
         );
         found = collected.rows.map((row) => ({
           id: row.relationship_id,
           name: row.relationship_id,
         }));
       }
+      if (!owns()) return;
       setObjects(found);
-      setObjectId((current) =>
-        found.some((item) => item.id === current)
-          ? current
-          : found[0]?.id || "",
-      );
+      setObjectsAt(collectionKey);
+      if (!draftTouched)
+        setObjectId((current) =>
+          found.some((item) => item.id === current)
+            ? current
+            : found[0]?.id || "",
+        );
     } catch (reason) {
+      if (!owns()) return;
       setObjects([]);
       setObjectId("");
       setError(
@@ -272,39 +484,76 @@ export function AttributeValueEditor({
           : "Unable to read attribute objects",
       );
     } finally {
-      setBusy(false);
+      if (objectsRequest.current === request) {
+        objectsRequest.current = null;
+        if (active.current) setReadingObjects(false);
+      }
     }
   }
 
-  async function readValue() {
-    if (!app || !objectId || !attributeId || !canRead) return;
-    setBusy(true);
+  async function readValue(preserveDraft = draftTouched) {
+    if (
+      !draftMemory.ready ||
+      !app ||
+      !objectId ||
+      !attributeId ||
+      !definition ||
+      !canRead ||
+      objectsAt !== collectionKey ||
+      !objects.some((item) => item.id === objectId)
+    )
+      return;
+    valueRequest.current?.abort();
+    const request = new AbortController();
+    valueRequest.current = request;
+    const owns = () =>
+      active.current &&
+      !request.signal.aborted &&
+      valueRequest.current === request &&
+      current.current.valueKey === valueKey;
+    setReadingValue(true);
     setError("");
     setResult("");
+
     try {
       const value = await readProgram<ValueReadback>(
         { workspaceId: app.workspaceId, applicationId: app.applicationId },
         "metadata.attribute-value.read",
         { ...contextArguments(), attributeId, objectId },
+        request.signal,
       );
+      if (!owns()) return;
+      if (value.objectId !== objectId)
+        throw new Error(
+          "The attribute value does not match the selected object.",
+        );
       if (value.metadataRevision !== definitionRevision)
         throw new Error("Metadata changed while reading the attribute value.");
       setReadback(value);
-      setDraft(displayValue(value.value));
-      setDraftTouched(false);
-      setClear(false);
-      setReviewed(false);
+      setReadDefinition(definition);
+      setValueAt(valueKey);
+      if (!preserveDraft) {
+        setDraft(displayValue(value.value));
+        setDraftTouched(false);
+        setClear(false);
+        setValidationAttempted(false);
+      }
     } catch (reason) {
-      setReadback(null);
-      if (!draftTouched) setDraft("");
-      setReviewed(false);
+      if (!owns()) return;
+      if (!preserveDraft) {
+        setReadback(null);
+        setDraft("");
+      }
       setError(
         reason instanceof Error
           ? reason.message
           : "Unable to read the attribute value",
       );
     } finally {
-      setBusy(false);
+      if (valueRequest.current === request) {
+        valueRequest.current = null;
+        if (active.current) setReadingValue(false);
+      }
     }
   }
 
@@ -313,61 +562,49 @@ export function AttributeValueEditor({
     return parseAttributeValue(definition.value_type, draft, clear);
   }
 
-  function draftValid() {
-    try {
-      parsedValue();
-      return Boolean(readback);
-    } catch {
-      return false;
-    }
+  function canAttemptSave() {
+    return Boolean(
+      readback &&
+        !stale &&
+        !error &&
+        definition &&
+        objectsAt === collectionKey &&
+        objects.some((item) => item.id === objectId),
+    );
   }
 
-  useUnsavedWork(
-    `attribute-value:${app?.workspaceId || "none"}:${app?.applicationId || "none"}:${scope}:${dimensionId || "all"}:${objectId || "none"}:${attributeId || "none"}`,
-    "Unsaved metadata attribute value",
-    Boolean(readback && draftTouched),
-  );
-
   async function save() {
-    if (!app || !readback || !canWrite || !reviewed || !draftValid()) return;
-    if (!window.confirm(`Save ${attributeId} for ${objectId}?`)) return;
-    setBusy(true);
+    if (
+      !app ||
+      !readback ||
+      !canWrite ||
+      busy ||
+      !canAttemptSave() ||
+      !definition
+    )
+      return;
+    setValidationAttempted(true);
+    if (attributeDraftValidationError(definition, draft, clear)) {
+      valueControl.current?.focus();
+      return;
+    }
     setError("");
     setResult("");
-    try {
-      const args = {
-        ...contextArguments(),
-        attributeId,
-        objectId,
-        value: parsedValue(),
-        expectedMetadataRevision: readback.metadataRevision,
-      };
-      await requestAdmittedEffect(
-        "/api/metadata-action",
-        valueMutationBody(
-          app,
-          args,
-          mutationIntentKey({
-            workspaceId: app.workspaceId,
-            applicationId: app.applicationId,
-            functionName: "metadata.attribute-value.set",
-            args,
-          }),
-        ),
-      );
-      setReviewed(false);
-      setDraftTouched(false);
-      await onChanged();
-      setResult("The fixed metadata service applied the reviewed value.");
-    } catch (reason) {
-      setError(
-        reason instanceof Error
-          ? reason.message
-          : "Unable to save the attribute value",
-      );
-    } finally {
-      setBusy(false);
-    }
+    const args = {
+      ...contextArguments(),
+      attributeId,
+      objectId,
+      value: parsedValue(),
+      expectedMetadataRevision: readback.metadataRevision,
+    };
+    await recovery.submit(
+      attributeChange(app, "metadata.attribute-value.set", args),
+      {
+        kind: "single",
+        metadataRevision: readback.metadataRevision,
+        commitRevision: catalog?.revisions.commit ?? 0,
+      },
+    );
   }
 
   if (!canRead) return null;
@@ -379,8 +616,7 @@ export function AttributeValueEditor({
     >
       <div className="metadata-sheet-heading">
         <div>
-          <small>ATTRIBUTE VALUES</small>
-          <h3 id="attribute-values-heading">Object value editor</h3>
+          <h3 id="attribute-values-heading">{scope} attribute values</h3>
           <p>
             Select an object and active definition. Clear remains distinct from
             an empty Text value.
@@ -388,6 +624,12 @@ export function AttributeValueEditor({
         </div>
         <span>{objects.length} active objects</span>
       </div>
+      <AttributeSaveRecovery
+        recovery={recovery}
+        onClose={() => {
+          if (recovery.closeRecovery()) void readValue(true);
+        }}
+      />
       {error && (
         <div className="inline-error" role="alert">
           {error}
@@ -399,9 +641,12 @@ export function AttributeValueEditor({
           <select
             aria-label="Attribute object"
             value={objectId}
-            disabled={busy || objects.length === 0}
-            onChange={(event) => setObjectId(event.target.value)}
+            disabled={readingObjects || mutating || objects.length === 0}
+            onChange={(event) => choose("object", event.target.value)}
           >
+            {objectId && !objects.some((item) => item.id === objectId) && (
+              <option value={objectId}>{objectId} (unavailable)</option>
+            )}
             {objects.map((item) => (
               <option key={item.id} value={item.id}>
                 {item.name} ({item.id})
@@ -414,9 +659,14 @@ export function AttributeValueEditor({
           <select
             aria-label="Value attribute"
             value={attributeId}
-            disabled={busy || activeDefinitions.length === 0}
-            onChange={(event) => setAttributeId(event.target.value)}
+            disabled={
+              readingObjects || mutating || activeDefinitions.length === 0
+            }
+            onChange={(event) => choose("attribute", event.target.value)}
           >
+            {attributeId && !definition && (
+              <option value={attributeId}>{attributeId} (unavailable)</option>
+            )}
             {activeDefinitions.map((item) => (
               <option key={item.attribute_id} value={item.attribute_id}>
                 {item.display_name} ({item.attribute_id})
@@ -425,79 +675,146 @@ export function AttributeValueEditor({
           </select>
         </label>
         <button
-          disabled={busy || !objectId || !attributeId}
+          disabled={
+            busy ||
+            !objectId ||
+            !attributeId ||
+            !definition ||
+            objectsAt !== collectionKey ||
+            !objects.some((item) => item.id === objectId)
+          }
           onClick={() => void readValue()}
         >
-          Read value
+          {readingValue
+            ? "Reading value…"
+            : error
+              ? "Retry value read"
+              : "Refresh value"}
         </button>
       </div>
-      {readback && definition && (
-        <div className="program-inspector">
-          <p>
-            {readback.present ? "Present" : "Not set"} · {definition.value_type}
-          </p>
-          <label>
-            Typed value
-            {definition.value_type === "Boolean" ? (
-              <select
-                aria-label="Typed attribute value"
-                value={draft}
-                disabled={clear}
-                onChange={(event) => {
-                  setDraft(event.target.value);
-                  setDraftTouched(true);
-                  setReviewed(false);
-                }}
+      {!activeDefinitions.length && (
+        <p role="status">
+          No active attribute definition matches the current filters.
+        </p>
+      )}
+      {objectsAt === collectionKey && !readingObjects && !objects.length && (
+        <p role="status">
+          No active {scope.toLowerCase()} objects are available.
+        </p>
+      )}
+      {stale && draftTouched && (
+        <p role="alert">
+          The model changed. Your draft is retained. Refresh this value before
+          reviewing it again.
+        </p>
+      )}
+      {readback &&
+        displayDefinition &&
+        (draftTouched || valueAt === valueKey) && (
+          <div className="program-inspector">
+            <p>
+              {readback.present ? "Present" : "Not set"} ·{" "}
+              {displayDefinition.value_type}
+            </p>
+            <label>
+              Typed value
+              {displayDefinition.value_type === "Boolean" ? (
+                <select
+                  {...inputFeedback}
+                  aria-label="Typed attribute value"
+                  value={draft}
+                  disabled={clear || busy || !canWrite}
+                  onChange={(event) => {
+                    setDraft(event.target.value);
+                    setDraftTouched(true);
+                  }}
+                >
+                  <option value="true">True</option>
+                  <option value="false">False</option>
+                </select>
+              ) : displayDefinition.value_type === "Text" ? (
+                <textarea
+                  {...inputFeedback}
+                  rows={3}
+                  aria-label="Typed attribute value"
+                  value={textareaText(draft)}
+                  disabled={clear || busy}
+                  readOnly={!canWrite}
+                  onChange={(event) => {
+                    setDraft(editTextareaText(draft, event.target.value));
+                    setDraftTouched(true);
+                  }}
+                />
+              ) : (
+                <input
+                  {...inputFeedback}
+                  aria-label="Typed attribute value"
+                  value={draft}
+                  disabled={clear || busy || !canWrite}
+                  onChange={(event) => {
+                    setDraft(event.target.value);
+                    setDraftTouched(true);
+                  }}
+                />
+              )}
+            </label>
+            {inputHelp && (
+              <p id={inputHelpId} className="attribute-value-hint">
+                {inputHelp}
+              </p>
+            )}
+            {validationError && (
+              <p
+                id={`${inputHelpId}-error`}
+                className="attribute-value-error"
+                role="alert"
               >
-                <option value="true">True</option>
-                <option value="false">False</option>
-              </select>
-            ) : (
-              <input
-                aria-label="Typed attribute value"
-                value={draft}
-                disabled={clear}
-                onChange={(event) => {
-                  setDraft(event.target.value);
+                {validationError}
+              </p>
+            )}
+            {displayDefinition.value_type === "Text" && (
+              <AttributeTextChoices
+                choices={allowedAttributeTextValues(displayDefinition)}
+                maximumLength={
+                  displayDefinition.validation_constraints?.maximumLength
+                }
+                name={displayDefinition.display_name}
+                context={`${scope} · ${objects.find((item) => item.id === objectId)?.name || objectId}`}
+                value={
+                  clear || (!draftTouched && !readback.present) ? null : draft
+                }
+                disabled={busy || !canWrite || stale}
+                onChange={(value) => {
+                  setDraft(value);
+                  setClear(false);
                   setDraftTouched(true);
-                  setReviewed(false);
                 }}
               />
             )}
-          </label>
-          <label className="review-check">
-            <input
-              type="checkbox"
-              checked={clear}
-              onChange={(event) => {
-                setClear(event.target.checked);
-                setDraftTouched(true);
-                setReviewed(false);
-              }}
-            />
-            Clear value (absence)
-          </label>
-          {canWrite && (
-            <div className="reviewed-inline-action">
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={reviewed}
-                  disabled={!draftValid()}
-                  onChange={(event) => setReviewed(event.target.checked)}
-                />
-                I reviewed this exact object, definition and typed value.
-              </label>
-              <button
-                disabled={busy || !reviewed || !draftValid()}
-                onClick={() => void save()}
-              >
-                Save reviewed value
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+            <label className="review-check">
+              <input
+                type="checkbox"
+                checked={clear}
+                disabled={busy || !canWrite}
+                onChange={(event) => {
+                  setClear(event.target.checked);
+                  setDraftTouched(true);
+                }}
+              />
+              Clear value (absence)
+            </label>
+            {canWrite && (
+              <div className="reviewed-inline-action">
+                <button
+                  disabled={busy || !canAttemptSave()}
+                  onClick={() => void save()}
+                >
+                  Save value
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       {result && <p role="status">{result}</p>}
     </section>
   );

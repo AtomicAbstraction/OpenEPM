@@ -5,12 +5,14 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "./App";
 import {
   resetUnsavedWorkForTests,
+  setUnsavedWork,
   usePreservedDraft,
   unsavedWorkSnapshot,
   type DraftRecovery,
@@ -183,7 +185,7 @@ it("keeps a draft through same-tab navigation and expiry recovery while guarding
   fireEvent.click(screen.getByRole("button", { name: "Account" }));
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   expect(
-    screen.getByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    screen.getByRole("alertdialog", { name: "Discard changes and sign out?" }),
   ).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(screen.getByLabelText("Shell Python draft")).toHaveValue(
@@ -246,14 +248,85 @@ it("keeps pinned recovery through same-tab navigation and explicitly abandons it
   fireEvent.click(screen.getByRole("button", { name: "Account" }));
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   expect(screen.getByRole("alertdialog")).toHaveTextContent(
-    "Unconfirmed requests may already have completed",
+    "Signing out clears the local details used to check or retry this work",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+  fireEvent.click(
+    within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Stay here",
+    }),
+  );
   expect(unsavedWorkSnapshot()).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
-  fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+  fireEvent.click(
+    within(screen.getByRole("alertdialog")).getByRole("button", {
+      name: "Sign out",
+    }),
+  );
   expect(unsavedWorkSnapshot()).toEqual([]);
   expect(() =>
     captured.retain({ source: "late private packet" }, lease),
   ).toThrow("no longer current");
+});
+
+it("separates discarded edits from exact request details retained during navigation", async () => {
+  fixture();
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText("Shell Python draft"), {
+    target: { value: "original exact packet" },
+  });
+  const { lease } = await retainOriginalSource();
+  act(() => setUnsavedWork("another-editor", "Unsaved member list", true));
+  fireEvent.click(screen.getByRole("button", { name: "Home" }));
+  let dialog = within(screen.getByRole("alertdialog"));
+  expect(
+    dialog.getByRole("list", { name: "Edits to discard" }),
+  ).toHaveTextContent("Unsaved member list");
+  expect(
+    dialog.getByRole("list", { name: "Edits to discard" }),
+  ).not.toHaveTextContent("Unsaved Python source");
+  expect(
+    dialog.getByRole("region", { name: "Work kept in this tab" }),
+  ).toHaveTextContent("Unsaved Python source");
+  expect(dialog.queryByText(/Signing out|Reloading/)).not.toBeInTheDocument();
+  fireEvent.click(dialog.getByRole("button", { name: "Keep editing" }));
+  expect(unsavedWorkSnapshot()).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Home" }));
+  dialog = within(screen.getByRole("alertdialog"));
+  fireEvent.click(dialog.getByRole("button", { name: "Discard and continue" }));
+  expect(unsavedWorkSnapshot()).toHaveLength(1);
+  expect(unsavedWorkSnapshot()[0].retainedOperation).toBe(true);
+  sourceRoute();
+  await waitFor(() =>
+    expect(screen.getByLabelText("Shell Python draft")).toHaveValue(
+      "original exact packet",
+    ),
+  );
+  expect(currentRecovery?.lease).toEqual(lease);
+});
+
+it("updates an open sign-out prompt when an operation settles into an ordinary draft", async () => {
+  fixture();
+  render(<App />);
+  fireEvent.change(await screen.findByLabelText("Shell Python draft"), {
+    target: { value: "original exact packet" },
+  });
+  const { recovery, lease } = await retainOriginalSource();
+  fireEvent.click(screen.getByRole("button", { name: "Account" }));
+  fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+  expect(screen.getByRole("alertdialog")).toHaveTextContent(
+    "Signing out clears",
+  );
+  act(() => recovery.release(lease, { source: "original exact packet" }, true));
+  const dialog = screen.getByRole("alertdialog", {
+    name: "Discard changes and sign out?",
+  });
+  expect(dialog).not.toHaveTextContent("Unconfirmed work");
+  expect(dialog).not.toHaveTextContent("check or retry");
+  expect(
+    within(dialog).getByRole("list", { name: "Edits to discard" }),
+  ).toHaveTextContent("Unsaved Python source");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText("Shell Python draft")).toHaveValue(
+    "original exact packet",
+  );
 });

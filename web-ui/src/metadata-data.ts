@@ -80,7 +80,7 @@ export function collectCapabilityAttributeDefinitions<
         count += page.rows.length;
         if (count > maximumRows)
           throw new Error(
-            `The attribute catalogue exceeds its governed ${maximumRows}-column bound.`,
+            `The attribute catalogue exceeds its ${maximumRows}-column limit.`,
           );
       }
       return page.rows;
@@ -127,23 +127,28 @@ export function dimensionListArguments(
     : { limit: 100 };
 }
 
+// Complete model catalogues use the existing bounded read contract. Smaller
+// consumers retain their default; continuation pages keep the initial size.
+export const COMPLETE_METADATA_PAGE_SIZE = 500;
+
 export function memberListArguments(
   dimension: string,
   afterMemberId?: string | null,
   expectedMetadataRevision?: number,
   expectedPageToken?: string | null,
+  pageSize = 100,
 ) {
   return afterMemberId
     ? {
         dimension,
-        limit: 100,
+        limit: pageSize,
         afterMemberId,
         expectedMetadataRevision,
         ...(expectedPageToken ? { expectedPageToken } : {}),
       }
     : {
         dimension,
-        limit: 100,
+        limit: pageSize,
         ...(expectedMetadataRevision === undefined
           ? {}
           : { expectedMetadataRevision }),
@@ -155,6 +160,7 @@ type DimensionPage = {
   nextAfterDimensionId: string | null;
   metadataRevision: number;
   nextPageToken?: string | null;
+  readContext?: string;
 };
 
 type MemberPage = {
@@ -162,7 +168,21 @@ type MemberPage = {
   nextAfterMemberId: string | null;
   metadataRevision: number;
   nextPageToken?: string | null;
+  readContext?: string;
 };
+
+function metadataPageIdentity(page: {
+  metadataRevision: number;
+  readContext?: string;
+}) {
+  if (
+    page.readContext !== undefined &&
+    (typeof page.readContext !== "string" ||
+      !/^[0-9a-f]{64}$/.test(page.readContext))
+  )
+    throw new Error("Invalid metadata read context.");
+  return JSON.stringify([page.metadataRevision, page.readContext]);
+}
 
 export function collectCapabilityDimensions(
   readPage: (
@@ -184,7 +204,7 @@ export function collectCapabilityDimensions(
     rows: (page) => page.rows,
     nextCursor: (page) => page.nextAfterDimensionId,
     rowIdentity: (row) => row.dimension_id,
-    consistencyIdentity: (page) => page.metadataRevision,
+    consistencyIdentity: metadataPageIdentity,
   });
 }
 
@@ -194,6 +214,7 @@ export function collectCapabilityMembers(
     arguments_: ReturnType<typeof memberListArguments>,
   ) => Promise<MemberPage>,
   expectedMetadataRevision?: number,
+  pageSize = 100,
 ) {
   let revision: number | undefined = expectedMetadataRevision;
   let token: string | null | undefined;
@@ -201,7 +222,7 @@ export function collectCapabilityMembers(
     label: "Metadata members",
     readPage: async (cursor) => {
       const page = await readPage(
-        memberListArguments(dimension, cursor, revision, token),
+        memberListArguments(dimension, cursor, revision, token, pageSize),
       );
       revision = page.metadataRevision;
       token = page.nextPageToken;
@@ -218,7 +239,7 @@ export function collectCapabilityMembers(
         throw new Error(
           "Metadata changed while reading members. Refresh the model before editing.",
         );
-      return page.metadataRevision;
+      return metadataPageIdentity(page);
     },
   });
 }

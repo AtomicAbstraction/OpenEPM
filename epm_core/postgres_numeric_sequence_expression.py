@@ -120,6 +120,10 @@ def evaluate_partitions(db, tape, partitions, *, exact_results=False):
         "(registers->-1->>'n')::numeric numerator,"
         "(registers->-1->>'d')::numeric denominator,error" if exact_results else
         "partition_key,statement_ordinal ordinal,amount,before_amount,error")
+    # Each instruction's value feeds registers, errors and boundary rounding.
+    # Materialize that single value so PostgreSQL does not expand the whole
+    # expression at every reference, inflating planning and JIT compilation.
+    # The fence is per instruction and partition; no business state is cached.
     try:
         trace = db.execute(f'''WITH RECURSIVE input AS (
             SELECT * FROM jsonb_to_recordset(%s::jsonb) i(step int,local_index int,
@@ -157,7 +161,7 @@ def evaluate_partitions(db, tape, partitions, *, exact_results=False):
                     WHEN 'le' THEN prior.an*prior.bd<=prior.bn*prior.ad
                     WHEN 'gt' THEN prior.an*prior.bd>prior.bn*prior.ad
                     WHEN 'ge' THEN prior.an*prior.bd>=prior.bn*prior.ad END boolean) arithmetic
-            CROSS JOIN LATERAL (SELECT CASE
+            CROSS JOIN LATERAL (WITH cell_value AS MATERIALIZED (SELECT CASE
                 WHEN i.op IN ('AmountLiteral','RatioLiteral') THEN jsonb_build_object('n',i.n,'d',i.d,'error','')
                 WHEN i.op IN ('StatementPresent','CurrentPresent') THEN jsonb_build_object('boolean',
                     coalesce((CASE WHEN i.op='StatementPresent' THEN registers.statement ELSE registers.current END->>'present')::boolean,false),'error','')
@@ -171,7 +175,8 @@ def evaluate_partitions(db, tape, partitions, *, exact_results=False):
                 ELSE jsonb_build_object('n',arithmetic.n,'d',arithmetic.d,'boolean',arithmetic.boolean,
                     'error',CASE WHEN coalesce(registers.a->>'error','')<>'' THEN registers.a->>'error'
                     WHEN coalesce(registers.b->>'error','')<>'' THEN registers.b->>'error'
-                    WHEN i.op='Divide' AND prior.bn=0 THEN 'division' ELSE '' END) END cell) value
+                    WHEN i.op='Divide' AND prior.bn=0 THEN 'division' ELSE '' END) END cell)
+                SELECT cell FROM cell_value) value
             CROSS JOIN LATERAL (SELECT (value.cell->>'n')::numeric*100000000+
                 CASE WHEN i.mutation='add' THEN prior.amount*100000000*(value.cell->>'d')::numeric ELSE 0 END n,
                 (value.cell->>'d')::numeric d) scaled

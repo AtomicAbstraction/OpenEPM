@@ -453,6 +453,11 @@ class PostgresMCPRouter:
         return self._application(workspace_id,application_id).job(
             assertion,job_id,operation_id=operation_id)
 
+    def jobs(self,assertion: str,workspace_id: str,application_id: str,*,
+             before_sequence: int=0,limit: int=100) -> dict:
+        return self._application(workspace_id,application_id).jobs(
+            assertion,before_sequence=before_sequence,limit=limit)
+
     def events(self,assertion: str,workspace_id: str,application_id: str,*,
                after_sequence: int=0,limit: int=100) -> dict:
         return self._application(workspace_id,application_id).events(
@@ -464,10 +469,11 @@ class PostgresMCPRouter:
             assertion,job_id)
 
     def tasks(self,assertion: str,workspace_id: str,application_id: str,*,
-              after_sequence: int=0,limit: int=100,attention_only: bool=False) -> dict:
+              after_sequence: int=0,limit: int=100,attention_only: bool=False,
+              include_calculation_steps: bool=True, task_ids: list[str] | None=None) -> dict:
         return self._application(workspace_id,application_id).tasks(
             assertion,after_sequence=after_sequence,limit=limit,
-            attention_only=attention_only)
+            attention_only=attention_only,include_calculation_steps=include_calculation_steps,task_ids=task_ids)
 
     def task(self,assertion: str,workspace_id: str,application_id: str,
              task_id: str,*,after_event: int=0,event_limit: int=100) -> dict:
