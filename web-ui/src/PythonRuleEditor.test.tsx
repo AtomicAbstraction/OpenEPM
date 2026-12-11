@@ -40,6 +40,11 @@ function runtime() {
         return { dispose: result.contentDispose };
       },
       getWordUntilPosition: () => ({ word: "", startColumn: 1, endColumn: 1 }),
+      getWordAtPosition: (): {
+        word: string;
+        startColumn: number;
+        endColumn: number;
+      } | null => null,
     };
     return result;
   }
@@ -136,6 +141,122 @@ afterEach(() => {
 });
 
 describe("PythonRuleEditor", () => {
+  it.each(["saved", "editor", "fallback"])(
+    "navigates a runtime point diagnostic in the %s source without changing text",
+    async (mode) => {
+      const fake = runtime();
+      if (mode === "fallback")
+        vi.mocked(loadPythonEditor).mockRejectedValue(new Error("offline"));
+      else vi.mocked(loadPythonEditor).mockResolvedValue(fake.loaded);
+      const value = "first\r\nsecond\r\nlast";
+      const details = await diagnostics(value);
+      details.diagnostics[0].span = {
+        startLine: 2,
+        startColumn: 1,
+        endLine: 2,
+        endColumn: 1,
+      };
+      const onChange = vi.fn();
+      render(
+        <PythonRuleEditor
+          value={value}
+          onChange={onChange}
+          readOnly={mode === "saved"}
+          diagnostics={details}
+        />,
+      );
+      const button = await screen.findByRole("button", {
+        name: /Line 2, column 1/,
+      });
+      await waitFor(() => expect(button).toBeEnabled());
+      fireEvent.click(button);
+      if (mode === "saved") {
+        const source = screen.getByRole("region", {
+          name: "Python rule source",
+        });
+        expect(source).toHaveFocus();
+        expect(source.textContent).toBe(value);
+        expect(source.querySelector("mark")).toHaveClass(
+          "python-rule-editor__point",
+        );
+        expect(source.querySelector("mark")?.textContent).toBe("");
+        expect(source).toHaveAccessibleDescription(button.textContent!);
+        expect(loadPythonEditor).not.toHaveBeenCalled();
+      } else if (mode === "editor") {
+        expect(fake.view.setSelection).toHaveBeenCalledWith({
+          startLineNumber: 2,
+          startColumn: 1,
+          endLineNumber: 2,
+          endColumn: 1,
+        });
+        expect(fake.view.focus).toHaveBeenCalled();
+        expect(fake.models[0].getValue()).toBe(value);
+      } else {
+        const field = screen.getByRole<HTMLTextAreaElement>("textbox", {
+          name: "Python rule source",
+        });
+        expect(field).toHaveFocus();
+        expect(field.selectionStart).toBe(6);
+        expect(field.selectionEnd).toBe(6);
+        expect(field.value).toBe("first\nsecond\nlast");
+      }
+      expect(onChange).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([0, 3, 7])(
+    "replaces an existing word with the caret at offset %i without changing the surrounding expression",
+    async (offset) => {
+      const fake = runtime();
+      vi.mocked(loadPythonEditor).mockResolvedValue(fake.loaded);
+      const source = "value = Revenue + 1";
+      render(
+        <PythonRuleEditor
+          value={source}
+          onChange={vi.fn()}
+          completions={[
+            {
+              label: "Revenue",
+              insertText: 'context.app.dimension("Revenue")',
+              kind: "field",
+            },
+          ]}
+        />,
+      );
+      await waitFor(() => expect(fake.providers).toHaveLength(1));
+      fake.models[0].getWordUntilPosition = () => ({
+        word: "Revenue".slice(0, offset),
+        startColumn: 9,
+        endColumn: 9 + offset,
+      });
+      fake.models[0].getWordAtPosition = () => ({
+        word: "Revenue",
+        startColumn: 9,
+        endColumn: 16,
+      });
+      const result = await fake.providers[0].provideCompletionItems(
+        fake.models[0] as never,
+        { lineNumber: 1, column: 9 + offset } as never,
+        {} as never,
+        {} as never,
+      );
+      expect(result?.suggestions).toHaveLength(1);
+      const item = result!.suggestions[0];
+      expect(item.range).toEqual({
+        startLineNumber: 1,
+        endLineNumber: 1,
+        startColumn: 9,
+        endColumn: 16,
+      });
+      const range = item.range as { startColumn: number; endColumn: number };
+      expect(
+        source.slice(0, range.startColumn - 1) +
+          item.insertText +
+          source.slice(range.endColumn - 1),
+      ).toBe('value = context.app.dimension("Revenue") + 1');
+    },
+  );
+
   it("shows read-only source immediately without waiting for the enhanced editor", () => {
     vi.mocked(loadPythonEditor).mockReturnValue(new Promise(() => undefined));
     render(
@@ -150,6 +271,145 @@ describe("PythonRuleEditor", () => {
       screen.getByRole("region", { name: "Authorized Python source" }),
     ).toHaveTextContent("def build(): return 1");
     expect(screen.queryByText("Loading Python editor…")).toBeNull();
+    expect(loadPythonEditor).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, "Inspect tested source"])(
+    "reveals exact saved-source diagnostics with disclosure %s and clears outdated highlights",
+    async (sourceDisclosure) => {
+      const onChange = vi.fn();
+      const value = 'first\r\namount = "😀"\r\nlast';
+      const details = await diagnostics(value);
+      details.diagnostics[0].span = {
+        startLine: 2,
+        startColumn: 11,
+        endLine: 2,
+        endColumn: 13,
+      };
+      const props = {
+        value,
+        onChange,
+        readOnly: true,
+        diagnostics: details,
+        sourceDisclosure,
+      };
+      const { rerender } = render(<PythonRuleEditor {...props} />);
+      const button = await screen.findByRole("button", {
+        name: /Line 2, column 11/,
+      });
+      expect(button).toBeEnabled();
+      if (sourceDisclosure) {
+        expect(
+          screen.getByRole("region", { name: "Python rule source" }),
+        ).not.toBeVisible();
+        expect(
+          screen.getByText(sourceDisclosure).closest("details"),
+        ).not.toHaveAttribute("open");
+      }
+      fireEvent.click(button);
+      const source = screen.getByRole("region", { name: "Python rule source" });
+      expect(source).toHaveFocus();
+      expect(source.textContent).toBe(value);
+      expect(source.querySelector("mark")?.textContent).toBe("😀");
+      expect(source).toHaveAccessibleDescription(button.textContent!);
+      expect(loadPythonEditor).not.toHaveBeenCalled();
+      expect(onChange).not.toHaveBeenCalled();
+      rerender(
+        <PythonRuleEditor
+          {...props}
+          diagnostics={{ ...details, diagnostics: [] }}
+        />,
+      );
+      expect(source.querySelector("mark")).toBeNull();
+      if (sourceDisclosure) expect(source).not.toBeVisible();
+      rerender(<PythonRuleEditor {...props} />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: /Line 2, column 11/ }),
+      );
+      rerender(<PythonRuleEditor {...props} value="different source" />);
+      expect(source.querySelector("mark")).toBeNull();
+      await screen.findByText(/Diagnostics do not match/);
+      rerender(<PythonRuleEditor {...props} />);
+      await screen.findByRole("button", { name: /Line 2, column 11/ });
+      expect(source.querySelector("mark")).toBeNull();
+    },
+  );
+
+  it("starts authoring with the latest inspected source and retains the model across read-only transitions", async () => {
+    const fake = runtime();
+    vi.mocked(loadPythonEditor).mockResolvedValue(fake.loaded);
+    const { rerender } = render(
+      <PythonRuleEditor value="old" onChange={vi.fn()} readOnly />,
+    );
+    rerender(<PythonRuleEditor value="current" onChange={vi.fn()} readOnly />);
+    expect(loadPythonEditor).not.toHaveBeenCalled();
+    rerender(<PythonRuleEditor value="current" onChange={vi.fn()} />);
+    await waitFor(() => expect(fake.models).toHaveLength(1));
+    expect(fake.models[0].getValue()).toBe("current");
+    rerender(<PythonRuleEditor value="current" onChange={vi.fn()} readOnly />);
+    rerender(<PythonRuleEditor value="current" onChange={vi.fn()} />);
+    expect(fake.models).toHaveLength(1);
+    expect(fake.models[0].setValue).not.toHaveBeenCalled();
+    expect(fake.models[0].dispose).not.toHaveBeenCalled();
+  });
+
+  it("keeps source readable while the enhanced editor is loading", async () => {
+    let complete!: (loaded: Loaded) => void;
+    vi.mocked(loadPythonEditor).mockReturnValue(
+      new Promise((done) => {
+        complete = done;
+      }),
+    );
+    const fake = runtime();
+    render(
+      <PythonRuleEditor value="source remains visible" onChange={vi.fn()} />,
+    );
+    expect(
+      screen.getByRole("region", { name: "Python rule source" }),
+    ).toHaveTextContent("source remains visible");
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Loading Python editor",
+    );
+    expect(
+      document.querySelector(".python-rule-editor__canvas"),
+    ).not.toBeVisible();
+    await act(async () => complete(fake.loaded));
+    expect(
+      screen.queryByRole("region", { name: "Python rule source" }),
+    ).toBeNull();
+    expect(document.querySelector(".python-rule-editor__canvas")).toBeVisible();
+    expect(fake.models[0].getValue()).toBe("source remains visible");
+  });
+
+  it("takes a diagnostic to the fallback textarea using normalized line endings after module failure", async () => {
+    vi.mocked(loadPythonEditor).mockRejectedValue(new Error("offline"));
+    const value = 'first\r\namount = "😀"\r\nlast';
+    const details = await diagnostics(value);
+    details.diagnostics[0].span = {
+      startLine: 2,
+      startColumn: 11,
+      endLine: 2,
+      endColumn: 13,
+    };
+    render(
+      <PythonRuleEditor
+        value={value}
+        onChange={vi.fn()}
+        diagnostics={details}
+      />,
+    );
+    const field = await screen.findByRole<HTMLTextAreaElement>("textbox", {
+      name: "Python rule source",
+    });
+    const button = await screen.findByRole("button", {
+      name: /Line 2, column 11/,
+    });
+    expect(button).toBeEnabled();
+    fireEvent.click(button);
+    expect(field).toHaveFocus();
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe(
+      "😀",
+    );
   });
 
   it("binds UTF-16 markers to the exact source and immediately clears stale diagnostics on editing", async () => {
@@ -263,6 +523,14 @@ describe("PythonRuleEditor", () => {
     );
     expect(await screen.findByText("arguments.fieldId")).toBeInTheDocument();
     expect(screen.getByText(details.diagnostics[0].hint!)).toBeInTheDocument();
+    const message = screen.getByText("Unknown field");
+    expect(message).toHaveTextContent("error: Unknown field");
+    expect(message.closest("details")).toBeNull();
+    expect(message.closest("button")).toBeNull();
+    expect(
+      screen.getByText("UNKNOWN_FIELD").closest("details"),
+    ).not.toHaveAttribute("open");
+    expect(screen.getByText("Technical details")).toBeInTheDocument();
     expect(container.querySelector("img")).toBeNull();
     await waitFor(() =>
       expect(fake.monaco.editor.setModelMarkers).toHaveBeenLastCalledWith(
@@ -366,6 +634,48 @@ describe("PythonRuleEditor", () => {
 });
 
 describe("Python diagnostic positions", () => {
+  it("accepts exact point positions including line ends and rejects missing coordinates", () => {
+    expect(
+      contract.diagnosticOffsets("first\r\n😀", {
+        startLine: 2,
+        startColumn: 3,
+        endLine: 2,
+        endColumn: 3,
+      }),
+    ).toEqual({ start: 9, end: 9 });
+    expect(
+      contract.diagnosticOffsets("", {
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 1,
+      }),
+    ).toEqual({ start: 0, end: 0 });
+    expect(
+      contract.diagnosticSpan("x", {
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+      } as never),
+    ).toBeUndefined();
+  });
+  it("converts validated UTF-16 spans without normalizing CRLF, CR or LF source", () => {
+    const source = "first\r\n😀second\rlast\nend";
+    const span = { startLine: 2, startColumn: 1, endLine: 3, endColumn: 3 };
+    const offsets = contract.diagnosticOffsets(source, span)!;
+    expect(source.slice(offsets.start, offsets.end)).toBe("😀second\rla");
+    expect(
+      contract.diagnosticOffsets(source, { ...span, endLine: 20 }),
+    ).toBeUndefined();
+    expect(
+      contract.diagnosticOffsets(source, {
+        startLine: 1,
+        startColumn: 1,
+        endLine: 1,
+        endColumn: 3,
+      }),
+    ).toEqual({ start: 0, end: 2 });
+  });
   it("uses UTF-16 columns and rejects reversed or out-of-source ranges", () => {
     expect(
       contract.diagnosticSpan("😀x", {

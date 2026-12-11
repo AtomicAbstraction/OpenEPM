@@ -1,4 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ApiError, readSecurityProgram, request } from "./api";
 import {
   RequesterBenefitAudit,
@@ -11,7 +19,17 @@ import { useApplicationSecurityChange } from "./application-security-change";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { useUnsavedWork } from "./unsaved-work";
 import { useStableMutationIntentKey } from "./mutation-intent";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
+import { useViewMemory } from "./view-memory";
+import { SecurityTableViewport } from "./SecurityTableViewport";
+import "./security-workspaces.css";
+import { DimensionalAccessTags } from "./DimensionalAccessTags";
+import {
+  ACCESS_FUNCTIONS,
+  type PrincipalKind,
+} from "./security-access-functions";
 import { collectAllContinuations } from "./continuation";
+import { prepareAuditWorkbook } from "./audit-export";
 import {
   collectSecuritySubjectOptions,
   readDirectoryGroups,
@@ -35,24 +53,6 @@ type GroupGrant = Omit<Grant, "principalId" | "username"> & {
   groupId: string;
   groupName: string | null;
 };
-
-type PrincipalKind = "user" | "group";
-const ACCESS_FUNCTIONS = {
-  user: {
-    list: "security.application.access.list",
-    write: "security.application.access.set",
-    ruleWrite: "security.rule.access.set",
-    dimensionRead: "security.application.dimension-access.read",
-    dimensionWrite: "security.application.dimension-access.set",
-  },
-  group: {
-    list: "security.application.group-access.list",
-    write: "security.application.group-access.set",
-    ruleWrite: "security.rule.group-access.set",
-    dimensionRead: "security.application.group-dimension-access.read",
-    dimensionWrite: "security.application.group-dimension-access.set",
-  },
-} as const;
 
 function principalSelection(kind: PrincipalKind, id: string) {
   return kind === "group" ? { groupId: id } : { subjectId: id };
@@ -86,6 +86,65 @@ const POLICY_CHOICES = {
 
 type PolicyKey = keyof typeof POLICY_CHOICES;
 type PolicyAction = "save" | "activate" | "deactivate";
+
+const POLICY_LABELS: Record<PolicyKey, string> = {
+  acrossDimensions: "Across protected dimensions",
+  withinDimension: "Tags within a dimension",
+  untaggedMember: "Members without tags",
+  untaggedDenyPrecedence: "When an untagged member is denied",
+  memberTagCardinality: "Tags on a protected member",
+  hierarchyTags: "Hierarchy tag source",
+  writeReadRelationship: "Read access before writing",
+  mixedSelection: "Selections with allowed and denied cells",
+  administratorTreatment: "Administrator access",
+  factSideAuthority: "Fact-side security fields",
+};
+const POLICY_VALUE_LABELS: Record<string, string> = {
+  every_protected: "Require a match in every protected dimension",
+  any_protected: "Require a match in at least one protected dimension",
+  any_tag: "Match at least one member tag",
+  all_tags: "Match every member tag",
+  allow: "Allow untagged members",
+  deny: "Deny untagged members",
+  absolute: "Deny the whole coordinate",
+  dimension_result: "Include the denial in the dimension-combination rule",
+  multiple: "Allow multiple tags",
+  exactly_one_when_protected: "Require exactly one tag when protected",
+  selected_member_only: "Use the selected member's own tags",
+  effective_tags_resolved_by_server:
+    "Use server-resolved effective tags (cannot activate)",
+  require_read: "Require read access as well as write access",
+  independent: "Evaluate write access independently",
+  filter_reads_reject_writes: "Filter denied reads; reject mixed writes",
+  filter_reads_and_writes: "Filter denied cells from reads and writes",
+  reject_all: "Reject mixed reads and writes",
+  require_assignment: "Require dimensional assignments",
+  bypass: "Bypass dimensional checks for administrators",
+  derived_query_aid_only: "Query aid only; never an authorization source",
+};
+const POLICY_GROUPS: { name: string; fields: PolicyKey[] }[] = [
+  {
+    name: "Matching dimensions and tags",
+    fields: [
+      "acrossDimensions",
+      "withinDimension",
+      "memberTagCardinality",
+      "hierarchyTags",
+    ],
+  },
+  {
+    name: "Untagged members",
+    fields: ["untaggedMember", "untaggedDenyPrecedence"],
+  },
+  {
+    name: "Reading and writing",
+    fields: ["writeReadRelationship", "mixedSelection"],
+  },
+  {
+    name: "Administrator and query behavior",
+    fields: ["administratorTreatment", "factSideAuthority"],
+  },
+];
 
 type DimensionAccess = Pick<
   Grant,
@@ -235,24 +294,26 @@ function csvValue(value: string | number | null) {
 }
 
 export function securityAuditCsv(events: SecurityAuditEvent[]) {
-  const rows = events.map((event) =>
-    [
-      event.occurredAt,
-      event.actorName,
-      event.requesterBenefit
-        ? [
-            event.action,
-            event.authorizationMode === "legacy" ? "Staged" : "Applied",
-            requesterBenefitSummary(event.requesterBenefit),
-          ].join(" · ")
-        : event.action,
-      event.targetName,
-      event.outcome,
-    ]
-      .map(csvValue)
-      .join(","),
-  );
-  return ["occurredAt,actor,action,target,outcome", ...rows].join("\r\n");
+  return securityAuditRows(events)
+    .map((row) => row.map(csvValue).join(","))
+    .join("\r\n");
+}
+
+export function securityAuditRows(events: SecurityAuditEvent[]) {
+  const rows = events.map((event) => [
+    event.occurredAt,
+    event.actorName,
+    event.requesterBenefit
+      ? [
+          event.action,
+          event.authorizationMode === "legacy" ? "Staged" : "Applied",
+          requesterBenefitSummary(event.requesterBenefit),
+        ].join(" · ")
+      : event.action,
+    event.targetName,
+    event.outcome,
+  ]);
+  return [["occurredAt", "actor", "action", "target", "outcome"], ...rows];
 }
 
 function grantLabel(
@@ -266,6 +327,23 @@ function grantLabel(
     });
   return (
     grant.displayName || grant.username || "Unavailable directory identity"
+  );
+}
+
+function GrantIdentity({
+  grant,
+  kind,
+}: {
+  grant: Pick<Grant, "displayName" | "username">;
+  kind: PrincipalKind;
+}) {
+  if (kind !== "group" || !grant.displayName || !grant.username)
+    return grantLabel(grant, kind);
+  return (
+    <>
+      <span className="security-record-name">{grant.displayName}</span>{" "}
+      <span className="security-record-alias">({grant.username})</span>
+    </>
   );
 }
 
@@ -327,17 +405,22 @@ export function ruleAccessMutationBody(
   };
 }
 
-export function parseSecurityTags(value: string, available: string[]) {
-  const tags = value
+function securityTagTokens(value: string) {
+  return value
     .split(";")
     .map((tag) => tag.trim())
-    .filter(Boolean);
+    .filter(Boolean)
+    .sort();
+}
+
+export function parseSecurityTags(value: string, available: string[]) {
+  const tags = securityTagTokens(value);
   if (tags.length !== new Set(tags).size)
     throw new Error("Duplicate dimensional-security tag.");
   const unknown = tags.filter((tag) => !available.includes(tag));
   if (unknown.length)
     throw new Error(`Unknown dimensional-security tag: ${unknown.join(", ")}.`);
-  return tags.sort();
+  return tags;
 }
 
 export function dimensionAccessMutationBody(
@@ -407,17 +490,18 @@ function enabledPermissions(grant: Grant) {
   return enabled.length ? enabled.join(", ") : "None";
 }
 
-function assignment(tags: Record<string, string[]>, dimensionId: string) {
-  return tags[dimensionId]?.join(", ") || "Unassigned";
-}
-
 type SecurityView = "access" | "groups" | "policy" | "audit";
 type SecurityProps = {
+  headingActions?: ReactNode;
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   view?: SecurityView;
   canReadDirectoryGroups?: boolean;
   onRequestTransition?: (action: () => void) => void;
+  targetGrantId?: string;
+  onCloseTarget?: () => void;
+  onGrantLocationChange?: (principalId?: string) => void;
+  onReturnToPerson?: () => void;
 };
 
 export function AdministrationSecurity(props: SecurityProps) {
@@ -431,7 +515,13 @@ export function AdministrationSecurity(props: SecurityProps) {
   if (!props.catalog?.functions[readFunction]) return null;
   return (
     <SecurityWorkspace
-      key={`${props.app?.workspaceId || "none"}:${props.app?.applicationId || "none"}:${view}`}
+      key={JSON.stringify([
+        props.app?.workspaceId,
+        props.app?.applicationId,
+        view,
+        props.catalog.applicationAccess.issuer,
+        props.catalog.applicationAccess.subjectId,
+      ])}
       {...props}
     />
   );
@@ -443,7 +533,13 @@ function SecurityWorkspace({
   view = "access",
   canReadDirectoryGroups = false,
   onRequestTransition,
+  headingActions,
+  targetGrantId,
+  onCloseTarget,
+  onGrantLocationChange,
+  onReturnToPerson,
 }: SecurityProps) {
+  const Heading = headingActions ? "h1" : "h2";
   const kind = view === "groups" ? "group" : "user";
   const accessView = view === "access" || view === "groups";
   const functions = ACCESS_FUNCTIONS[kind];
@@ -454,29 +550,57 @@ function SecurityWorkspace({
   const [readState, setReadState] = useState<
     "idle" | "loading" | "ready" | "error"
   >("idle");
-  const snapshotReady = readState === "ready";
+  const readContext = JSON.stringify([
+    catalog?.accessContext,
+    catalog?.revisions.security,
+    catalog?.revisions.metadata,
+  ]);
+  const currentContext = useRef(readContext);
+  const previousContext = useRef(readContext);
+  useLayoutEffect(() => {
+    currentContext.current = readContext;
+  }, [readContext]);
+  const [snapshotContext, setSnapshotContext] = useState<string | null>(null);
+  const snapshotStale =
+    snapshotContext !== null && snapshotContext !== readContext;
+  const snapshotReady = readState === "ready" && !snapshotStale;
   const [operationResult, setOperationResult] = useState("");
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
+  const [rosterView, setRosterView] = useViewMemory(
+    app && catalog
+      ? JSON.stringify([
+          outcomeAuthorityKey(app, catalog),
+          catalog.revisions.metadata,
+          catalog.revisions.policy,
+        ])
+      : "",
+    `application-security-roster:${view}`,
+    { query: "", page: 0 },
+  );
+  const { query, page } = rosterView;
+  function setQuery(query: string) {
+    setRosterView({ query, page: 0 });
+  }
+  function setPage(page: number) {
+    setRosterView((current) => ({ ...current, page }));
+  }
   const readButton = useRef<HTMLButtonElement | null>(null);
   const editorHeading = useRef<HTMLHeadingElement | null>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const restoreReturnFocus = useRef(false);
   const scopeGeneration = useRef(0);
   const readController = useRef<AbortController | null>(null);
   const exportController = useRef<AbortController | null>(null);
   const [grants, setGrants] = useState<Grant[]>([]);
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [policyDraft, setPolicyDraft] = useState<Record<string, string>>({});
-  const [policyReviewed, setPolicyReviewed] = useState<PolicyAction | null>(
-    null,
-  );
+
   const [selected, setSelected] = useState<DimensionAccess | null>(null);
   const [dimensions, setDimensions] = useState<DimensionTag[]>([]);
   const [dimensionDraft, setDimensionDraft] = useState<{
     readTags: Record<string, string>;
     writeTags: Record<string, string>;
   }>({ readTags: {}, writeTags: {} });
-  const [dimensionReviewed, setDimensionReviewed] = useState(false);
+
   const [reading, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [accessSubject, setAccessSubject] = useState("");
@@ -484,15 +608,29 @@ function SecurityWorkspace({
   const [accessRole, setAccessRole] = useState<
     "Reader" | "Editor" | "Administrator"
   >("Reader");
-  const [accessReviewed, setAccessReviewed] = useState(false);
+
+  const [accessOriginal, setAccessOriginal] = useState<{
+    subject: string;
+    action: "grant" | "revoke";
+    role: string;
+  } | null>(null);
+  const accessChanged =
+    Boolean(accessSubject.trim()) &&
+    (!accessOriginal ||
+      accessSubject !== accessOriginal.subject ||
+      accessAction !== accessOriginal.action ||
+      accessRole !== accessOriginal.role);
+
   const [ruleSubject, setRuleSubject] = useState("");
-  const [ruleAction, setRuleAction] = useState<"set" | "revoke">("set");
+  const rulePermissionId = useId();
   const [rulePermissions, setRulePermissions] = useState({
     design: false,
     publish: false,
     run: false,
   });
-  const [ruleReviewed, setRuleReviewed] = useState(false);
+  const hasRulePermissions = Object.values(rulePermissions).some(Boolean);
+  const ruleAction = hasRulePermissions ? "set" : "revoke";
+
   const [auditEvents, setAuditEvents] = useState<SecurityAuditEvent[]>([]);
   const [securitySubjects, setSecuritySubjects] = useState<SecuritySubject[]>(
     [],
@@ -500,6 +638,7 @@ function SecurityWorkspace({
   const [directoryGroups, setDirectoryGroups] = useState<SecuritySubject[]>([]);
   const [auditCursor, setAuditCursor] = useState<number | null>(null);
   const [exportingAudit, setExportingAudit] = useState(false);
+  const [auditFormat, setAuditFormat] = useState<"xlsx" | "csv">("xlsx");
   const mutationKey = useStableMutationIntentKey("security-ui");
   const securityChange = useApplicationSecurityChange(
     app,
@@ -509,9 +648,30 @@ function SecurityWorkspace({
       resetDrafts();
       void readSecurity();
     },
+    (reason, original) => {
+      if (
+        view !== "policy" ||
+        typeof original.program.function !== "string" ||
+        !original.program.function.startsWith(
+          "security.application.dimension-policy.",
+        ) ||
+        ![
+          "STALE_DIMENSIONAL_SECURITY_POLICY_STATE_TOKEN",
+          "SECURITY_REVISION_CHANGED",
+        ].includes(reason.code)
+      )
+        return false;
+      setReadState("error");
+      setError(
+        "The policy or application access changed since it was read. Your change was not applied. " +
+          (policyOpen ? "Your draft is retained. " : "") +
+          "Reload current policy to continue.",
+      );
+      return true;
+    },
   );
   const busy = reading || securityChange.busy;
-  const changeLocked = busy || securityChange.original;
+  const changeLocked = busy || securityChange.original || !snapshotReady;
 
   const canListSubjects = Boolean(
     catalog?.functions["security.application.subject.list"],
@@ -535,9 +695,13 @@ function SecurityWorkspace({
     catalog?.functions["security.application.dimension-policy.deactivate"],
   );
   const policyBaseline = policy?.policy || {};
+  const policyActivationUnsupported =
+    policyBaseline.hierarchyTags === "effective_tags_resolved_by_server";
   const policyChanged =
     Boolean(policy) &&
-    JSON.stringify(policyDraft) !== JSON.stringify(policyBaseline);
+    (Object.keys(POLICY_CHOICES) as PolicyKey[]).some(
+      (name) => policyDraft[name] !== policyBaseline[name],
+    );
   const dimensionBaseline = selected
     ? {
         readTags: Object.fromEntries(
@@ -556,8 +720,30 @@ function SecurityWorkspace({
     : { readTags: {}, writeTags: {} };
   const dimensionChanged =
     Boolean(selected) &&
-    JSON.stringify(dimensionDraft) !== JSON.stringify(dimensionBaseline);
+    dimensions.some((dimension) =>
+      (["readTags", "writeTags"] as const).some(
+        (kind) =>
+          JSON.stringify(
+            securityTagTokens(
+              dimensionDraft[kind][dimension.dimensionId] || "",
+            ),
+          ) !==
+          JSON.stringify(
+            securityTagTokens(
+              dimensionBaseline[kind][dimension.dimensionId] || "",
+            ),
+          ),
+      ),
+    );
   const ruleGrant = grants.find((grant) => grant.principalId === ruleSubject);
+  const inspectedGrant =
+    editor === "dimensions"
+      ? grants.find((grant) => grant.principalId === selected?.principalId)
+      : editor === "rules"
+        ? ruleGrant
+        : editor === "grant"
+          ? grants.find((grant) => grant.principalId === accessSubject)
+          : undefined;
   const canSetRule = kind === "user" || ruleGrant?.directoryStatus === "Active";
   const groupOptions = grants
     .filter((grant) => grant.displayName && grant.username)
@@ -595,6 +781,13 @@ function SecurityWorkspace({
   const reviewAccessReady = Boolean(
     accessSubject.trim() && (kind === "user" || accessSubjectOption),
   );
+  const accessGrant = grants.find(
+    (grant) => grant.principalId === accessSubject,
+  );
+  const accessHasChange =
+    accessAction === "revoke" ||
+    !accessGrant ||
+    accessGrant.role !== accessRole;
   const ruleBaseline = {
     design: Boolean(ruleGrant?.rulePermissions?.design),
     publish: Boolean(ruleGrant?.rulePermissions?.publish),
@@ -602,23 +795,19 @@ function SecurityWorkspace({
   };
   const ruleChanged = Boolean(
     ruleSubject &&
-      (ruleAction === "revoke" ||
-        JSON.stringify(rulePermissions) !== JSON.stringify(ruleBaseline)),
+      JSON.stringify(rulePermissions) !== JSON.stringify(ruleBaseline),
   );
   useUnsavedWork(
     `application-security:${app?.workspaceId || "none"}:${app?.applicationId || "none"}`,
     "Unsaved application security changes",
     !securityChange.original &&
       Boolean(
-        policyChanged ||
-          dimensionChanged ||
-          accessSubject.trim() ||
-          ruleChanged,
+        policyChanged || dimensionChanged || accessChanged || ruleChanged,
       ),
   );
 
   const dirty = Boolean(
-    policyChanged || dimensionChanged || accessSubject.trim() || ruleChanged,
+    policyChanged || dimensionChanged || accessChanged || ruleChanged,
   );
   const filteredGrants = useMemo(
     () =>
@@ -634,9 +823,53 @@ function SecurityWorkspace({
     Math.max(0, Math.ceil(filteredGrants.length / 50) - 1) * 50,
   );
   const visibleGrants = filteredGrants.slice(first, first + 50);
-  useEffect(() => setPage(0), [query]);
+  const targetOpened = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!targetGrantId) {
+      targetOpened.current = undefined;
+      return;
+    }
+    if (targetOpened.current === targetGrantId || changeLocked || !accessView)
+      return;
+    targetOpened.current = targetGrantId;
+    transition(() => {
+      const grant = grants.find((row) => row.principalId === targetGrantId);
+      if (
+        !grant ||
+        (kind === "group" && (!grant.displayName || !grant.username))
+      ) {
+        setError(
+          `The requested ${kind} grant is not available in the current application access list.`,
+        );
+        return;
+      }
+      if (kind === "user" && canReadAssignments) void readAssignments(grant);
+      else if (canWriteAccess && canChooseAccess) chooseGrant(grant);
+      else if (canReadAssignments) void readAssignments(grant);
+      else if (canWriteRuleAccess) {
+        chooseRuleGrant(grant);
+        setEditor("rules");
+      } else
+        setError(
+          `Inspection of this ${kind} grant is not available with current access.`,
+        );
+    }, false);
+  }, [
+    targetGrantId,
+    snapshotReady,
+    busy,
+    accessView,
+    grants,
+    kind,
+    canReadAssignments,
+    canWriteAccess,
+    canChooseAccess,
+    canWriteRuleAccess,
+    changeLocked,
+  ]);
   useEffect(() => {
     const generation = ++scopeGeneration.current;
+    void readSecurity();
     return () => {
       if (scopeGeneration.current === generation) scopeGeneration.current += 1;
       readController.current?.abort();
@@ -644,36 +877,56 @@ function SecurityWorkspace({
     };
   }, []);
   useEffect(() => {
+    if (previousContext.current === readContext) return;
+    previousContext.current = readContext;
+    readController.current?.abort();
+    exportController.current?.abort();
+    setBusy(false);
+    setExportingAudit(false);
+    if (!editor && !policyOpen) {
+      void readSecurity();
+      return;
+    }
+    setReadState("error");
+    setError(
+      "Access or model context changed. Reload the current information before continuing; unsaved fields are retained until you choose to discard them.",
+    );
+  }, [readContext]);
+  useEffect(() => {
     if (editor || policyOpen) editorHeading.current?.focus();
+    else if (restoreReturnFocus.current) {
+      restoreReturnFocus.current = false;
+      if (returnFocus.current?.isConnected) returnFocus.current.focus();
+    }
   }, [editor, policyOpen, selected?.principalId, ruleSubject]);
 
   function resetDrafts() {
     setEditor(null);
     setPolicyOpen(false);
     setPolicyDraft(policyBaseline);
-    setPolicyReviewed(null);
+
     setSelected(null);
     setDimensions([]);
     setDimensionDraft({ readTags: {}, writeTags: {} });
-    setDimensionReviewed(false);
+
     setAccessSubject("");
+    setAccessOriginal(null);
     setAccessAction("grant");
     setAccessRole("Reader");
-    setAccessReviewed(false);
+
     setRuleSubject("");
-    setRuleAction("set");
     setRulePermissions({ design: false, publish: false, run: false });
-    setRuleReviewed(false);
   }
 
   function transition(action: () => void, rememberFocus = true) {
     if (busy || exportingAudit) return;
-    if (rememberFocus)
+    if (rememberFocus && !editor && !policyOpen)
       returnFocus.current =
         document.activeElement instanceof HTMLElement
           ? document.activeElement
           : null;
     const accepted = () => {
+      setOperationResult("");
       resetDrafts();
       setError("");
       action();
@@ -685,7 +938,8 @@ function SecurityWorkspace({
 
   function closeEditor() {
     transition(() => {
-      if (returnFocus.current?.isConnected) returnFocus.current.focus();
+      restoreReturnFocus.current = true;
+      onCloseTarget?.();
     }, false);
   }
 
@@ -694,10 +948,12 @@ function SecurityWorkspace({
     const controller = new AbortController();
     readController.current = controller;
     const generation = scopeGeneration.current;
+    const context = currentContext.current;
     return {
       signal: controller.signal,
       current: () =>
         generation === scopeGeneration.current &&
+        context === currentContext.current &&
         !controller.signal.aborted &&
         readController.current === controller,
     };
@@ -831,7 +1087,6 @@ function SecurityWorkspace({
         if (!owned.current()) return;
         setPolicy(current);
         setPolicyDraft(current.policy || {});
-        setPolicyReviewed(null);
       } else {
         const result = validatedAuditPage(
           await readSecurityProgram<SecurityAuditPage>(
@@ -847,6 +1102,7 @@ function SecurityWorkspace({
         setAuditCursor(result.nextBeforeAuditId);
       }
       setReadState("ready");
+      setSnapshotContext(readContext);
     } catch (reason) {
       if (!owned.current()) return;
       reportReadFailure(reason, "Unable to read application security", true);
@@ -892,9 +1148,14 @@ function SecurityWorkspace({
     exportController.current?.abort();
     exportController.current = controller;
     const generation = scopeGeneration.current;
+    const context = currentContext.current;
     const current = () =>
-      generation === scopeGeneration.current && !controller.signal.aborted;
+      generation === scopeGeneration.current &&
+      context === currentContext.current &&
+      exportController.current === controller &&
+      !controller.signal.aborted;
     setExportingAudit(true);
+    setOperationResult("");
     setError("");
     try {
       const scope = {
@@ -910,13 +1171,27 @@ function SecurityWorkspace({
         ),
       );
       if (!current()) return;
-      const blob = new Blob([securityAuditCsv(events)], {
-        type: "text/csv;charset=utf-8",
-      });
+      const blob =
+        auditFormat === "xlsx"
+          ? new Blob(
+              [
+                await prepareAuditWorkbook(
+                  securityAuditRows(events),
+                  controller.signal,
+                ),
+              ],
+              {
+                type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              },
+            )
+          : new Blob([securityAuditCsv(events)], {
+              type: "text/csv;charset=utf-8",
+            });
+      if (!current()) return;
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `${app.name.replace(/[^A-Za-z0-9._-]+/g, "-")}-security-audit.csv`;
+      anchor.download = `${app.name.replace(/[^A-Za-z0-9._-]+/g, "-")}-security-audit.${auditFormat}`;
       anchor.click();
       URL.revokeObjectURL(url);
     } catch (reason) {
@@ -934,17 +1209,19 @@ function SecurityWorkspace({
   }
 
   function updatePolicyDraft(name: PolicyKey, value: string) {
-    if (busy) return;
+    if (changeLocked || !canSavePolicy) return;
     setPolicyDraft((current) => ({ ...current, [name]: value }));
-    setPolicyReviewed(null);
   }
 
   async function applyPolicyMutation(action: PolicyAction) {
-    if (changeLocked || !app || !policy || policyReviewed !== action) return;
+    if (changeLocked || !app || !policy) return;
     if (
-      (action === "save" && (!canSavePolicy || !policyDraftValid())) ||
+      (action === "save" &&
+        (!canSavePolicy || !policyChanged || !policyDraftValid())) ||
+      (action !== "save" && (policyOpen || policyChanged)) ||
       (action === "activate" &&
         (!canActivatePolicy ||
+          policyActivationUnsupported ||
           !policy.stateToken ||
           policy.status !== "Saved")) ||
       (action === "deactivate" &&
@@ -953,13 +1230,15 @@ function SecurityWorkspace({
           policy.status !== "Active"))
     )
       return;
-    const wording =
-      action === "save"
-        ? "Save the current dimensional policy?"
-        : action === "activate"
-          ? "Activate the current dimensional policy?"
-          : "Deactivate the current dimensional policy?";
-    if (!window.confirm(wording)) return;
+    if (
+      (action !== "save" || policy.status === "Active") &&
+      !window.confirm(
+        action === "save"
+          ? `Save these changes and deactivate the dimensional policy for ${app.name}?`
+          : `${action === "activate" ? "Activate" : "Deactivate"} the dimensional policy for ${app.name}?`,
+      )
+    )
+      return;
     setOperationResult("");
     setError("");
     await securityChange.submit(
@@ -989,6 +1268,7 @@ function SecurityWorkspace({
       applicationId: app.applicationId,
     };
     const owned = beginRead();
+    setEditor("dimensions");
     setBusy(true);
     setError("");
     try {
@@ -1041,9 +1321,10 @@ function SecurityWorkspace({
           ]),
         ),
       });
-      setDimensionReviewed(false);
     } catch (reason) {
       if (!owned.current()) return;
+      setEditor(null);
+      restoreReturnFocus.current = true;
       const discarded = reportReadFailure(
         reason,
         "Unable to read dimensional assignments",
@@ -1065,7 +1346,6 @@ function SecurityWorkspace({
       ...current,
       [kind]: { ...current[kind], [dimensionId]: value },
     }));
-    setDimensionReviewed(false);
   }
 
   function collectDimensionDraft() {
@@ -1102,11 +1382,9 @@ function SecurityWorkspace({
       !app ||
       !selected ||
       !canWriteDimensionAccess ||
-      !dimensionReviewed ||
       !dimensionDraftValid()
     )
       return;
-    if (!window.confirm("Save these exact dimensional assignments?")) return;
     setOperationResult("");
     setError("");
     const assignments = collectDimensionDraft();
@@ -1130,9 +1408,22 @@ function SecurityWorkspace({
   }
 
   function updateAccessSubject(value: string) {
-    if (busy) return;
-    setAccessSubject(value);
-    setAccessReviewed(false);
+    if (busy || changeLocked || value === accessSubject) return;
+    transition(() => {
+      const grant = grants.find((item) => item.principalId === value);
+      if (grant) chooseGrant(grant);
+      else {
+        setAccessSubject(value);
+        setAccessAction("grant");
+        setAccessRole("Reader");
+        setAccessOriginal(null);
+        setEditor("grant");
+      }
+      if (targetGrantId && onGrantLocationChange) {
+        targetOpened.current = grant?.principalId;
+        onGrantLocationChange(grant?.principalId);
+      }
+    });
   }
 
   async function loadGroupChoices() {
@@ -1141,7 +1432,7 @@ function SecurityWorkspace({
     setBusy(true);
     setError("");
     setDirectoryGroups([]);
-    setAccessReviewed(false);
+
     try {
       const { rows } = await readDirectoryGroups(owned.signal);
       if (!owned.current()) return;
@@ -1168,10 +1459,15 @@ function SecurityWorkspace({
     }
   }
 
-  function chooseGroupGrant(grant: Grant) {
+  function chooseGrant(grant: Grant) {
+    const action =
+      kind === "group" && grant.directoryStatus !== "Active"
+        ? "revoke"
+        : "grant";
     setAccessSubject(grant.principalId);
-    setAccessAction(grant.directoryStatus === "Active" ? "grant" : "revoke");
+    setAccessAction(action);
     setAccessRole(grant.role as "Reader" | "Editor" | "Administrator");
+    setAccessOriginal({ subject: grant.principalId, action, role: grant.role });
     setEditor("grant");
   }
 
@@ -1181,15 +1477,15 @@ function SecurityWorkspace({
       changeLocked ||
       !app ||
       !canWriteAccess ||
+      !accessHasChange ||
       !subjectId ||
-      !accessReviewed ||
       (kind === "group" && !accessSubjectOption)
     )
       return;
     const wording =
       accessAction === "grant"
-        ? `Grant or update ${accessRole} access for this exact ${kind}?`
-        : `Revoke application access for this exact ${kind}?`;
+        ? `Give ${kind} ${subjectId} ${accessRole} access to ${app.name}?`
+        : `Remove ${kind} ${subjectId}'s application access to ${app.name}?`;
     if (!window.confirm(wording)) return;
     setOperationResult("");
     setError("");
@@ -1213,42 +1509,38 @@ function SecurityWorkspace({
 
   function chooseRuleGrant(grant: Grant) {
     setRuleSubject(grant.principalId);
-    setRuleAction(
-      kind === "group" && grant.directoryStatus !== "Active" ? "revoke" : "set",
-    );
     setRulePermissions({
       design: Boolean(grant.rulePermissions?.design),
       publish: Boolean(grant.rulePermissions?.publish),
       run: Boolean(grant.rulePermissions?.run),
     });
-    setRuleReviewed(false);
   }
 
   function updateRulePermission(
     name: "design" | "publish" | "run",
     value: boolean,
   ) {
-    if (busy) return;
+    if (changeLocked || !canSetRule) return;
     setRulePermissions((current) => ({ ...current, [name]: value }));
-    setRuleReviewed(false);
   }
 
   async function applyRuleMutation() {
-    const validSet = Object.values(rulePermissions).some(Boolean);
     if (
       changeLocked ||
       !app ||
       !canWriteRuleAccess ||
       !ruleSubject ||
-      !ruleReviewed ||
-      (ruleAction === "set" && (!validSet || !canSetRule))
+      !ruleChanged ||
+      (ruleAction === "set" && !canSetRule)
     )
       return;
-    const wording =
-      ruleAction === "set"
-        ? "Save these exact rule permissions for the selected identity?"
-        : "Revoke all rule permissions for the selected identity?";
-    if (!window.confirm(wording)) return;
+    if (
+      ruleAction !== "set" &&
+      !window.confirm(
+        `Remove all rule permissions for ${ruleGrant ? securitySubjectLabel({ displayName: ruleGrant.displayName || "", username: ruleGrant.username || "" }) || `this ${kind}` : `this ${kind}`} in ${app.name}?`,
+      )
+    )
+      return;
     setOperationResult("");
     setError("");
     await securityChange.submit(
@@ -1276,49 +1568,66 @@ function SecurityWorkspace({
     >
       <div className="section-heading-row">
         <div>
-          <h2 id="application-security-heading" tabIndex={-1}>
-            {accessView
-              ? kind === "group"
-                ? "Application groups and roles"
-                : "Application users and roles"
-              : view === "policy"
-                ? "Dimensional policy"
-                : "Security audit"}
-          </h2>
-          <p>
-            {accessView
-              ? kind === "group"
-                ? "Review group roles, rule permissions and dimensional assignments in this application."
-                : "Inspect application access, then choose the user or permission you want to change."
-              : view === "policy"
-                ? "Inspect the current policy before making a reviewed change."
-                : "Inspect security events and the receipts for committed changes."}
-          </p>
+          <Heading id="application-security-heading" tabIndex={-1}>
+            {accessView && inspectedGrant
+              ? grantLabel(inspectedGrant, kind)
+              : accessView
+                ? kind === "group"
+                  ? "Application groups and roles"
+                  : "Application users and roles"
+                : view === "policy"
+                  ? "Dimensional policy"
+                  : "Security audit"}
+          </Heading>
+          {accessView && inspectedGrant?.username && (
+            <p>{inspectedGrant.username}</p>
+          )}
         </div>
         <div className="security-heading-actions">
+          {accessView && onReturnToPerson && (
+            <button
+              disabled={busy || exportingAudit}
+              onClick={onReturnToPerson}
+            >
+              Return to access report
+            </button>
+          )}
           <button
             ref={readButton}
             aria-disabled={busy || exportingAudit}
-            onClick={() => transition(() => void readSecurity())}
+            onClick={() =>
+              transition(() => {
+                // An explicit refresh retries the selected location after a
+                // failed inspection. Automatic post-change reads keep it consumed.
+                if (targetGrantId) targetOpened.current = undefined;
+                void readSecurity();
+              })
+            }
           >
-            {accessView
-              ? "Read access"
-              : view === "policy"
-                ? "Read policy"
-                : "Read audit"}
+            {view === "policy" && policy && readState === "error"
+              ? "Reload current policy"
+              : `${readState === "error" ? "Retry" : "Refresh"} ${accessView ? "access" : view === "policy" ? "policy" : "audit"}`}
           </button>
           {accessView && canWriteAccess && canChooseAccess && (
             <button
               className="primary"
+              hidden={editor !== null}
               disabled={changeLocked || exportingAudit || readState !== "ready"}
               aria-expanded={editor === "grant"}
               aria-controls="application-access-editor"
-              onClick={() => transition(() => setEditor("grant"))}
+              onClick={() =>
+                transition(() => {
+                  setEditor("grant");
+                  if (kind === "group" && canReadDirectoryGroups)
+                    void loadGroupChoices();
+                })
+              }
             >
               {kind === "group" ? "Review group access" : "Grant access"}
             </button>
           )}
         </div>
+        {headingActions}
       </div>
       <SecurityChangeOutcome securityChange={securityChange} busy={busy} />
       {operationResult && (
@@ -1337,6 +1646,9 @@ function SecurityWorkspace({
           …
         </p>
       )}
+      {reading && readState !== "loading" && (
+        <p role="status">Loading selected access…</p>
+      )}
       {error && (
         <div className="inline-error" role="alert">
           {error}
@@ -1345,55 +1657,102 @@ function SecurityWorkspace({
       {view === "policy" && !policy && readState !== "loading" && (
         <p className="empty-state">
           {readState === "error"
-            ? "The policy could not be loaded. Use Read policy to retry."
-            : "Read the dimensional policy to inspect its current state."}
+            ? "The policy could not be loaded. Use Retry policy."
+            : "Loading dimensional policy…"}
         </p>
       )}
-      {view === "policy" && snapshotReady && policy && (
-        <div aria-label="Active policy">
-          <div className="security-policy-summary">
-            <div>
-              <small>DIMENSIONAL POLICY</small>
-              <strong>{policy.status}</strong>
-            </div>
-            <div>
-              <small>CURRENT POLICY</small>
-              <strong>{policy.stateToken ? "Saved" : "None"}</strong>
-            </div>
-            <div>
-              <small>POLICY INFORMATION</small>
-              <strong>Current</strong>
-            </div>
-            <div>
-              <small>AUTHORIZATION EFFECT</small>
+      {view === "policy" &&
+        (snapshotReady || policyOpen || readState === "error") &&
+        policy && (
+          <div role="group" aria-label="Dimensional policy state">
+            <div className="security-policy-state">
               <strong>
-                {policy.authorizationEffect ? "Active" : "Inactive"}
+                {(!snapshotReady || securityChange.original) && "Last read: "}
+                {policy.status === "Absent" ? "No saved policy" : policy.status}
               </strong>
+              <span>
+                {!snapshotReady || securityChange.original
+                  ? "Current status is unconfirmed."
+                  : policy.authorizationEffect
+                    ? "Used to evaluate dimensional access"
+                    : "Not active for dimensional access"}
+              </span>
             </div>
-          </div>
-          {(canSavePolicy || canActivatePolicy || canDeactivatePolicy) && (
-            <button
-              disabled={changeLocked || readState !== "ready"}
-              aria-expanded={policyOpen}
-              aria-controls="dimensional-policy-editor"
-              onClick={() =>
-                policyOpen
-                  ? editorHeading.current?.focus()
-                  : transition(() => setPolicyOpen(true))
-              }
-            >
-              Change dimensional policy
-            </button>
-          )}
-          {(canSavePolicy || canActivatePolicy || canDeactivatePolicy) &&
-            policyOpen && (
+            <div className="security-policy-actions" hidden={policyOpen}>
+              {canSavePolicy && (
+                <button
+                  disabled={changeLocked || readState !== "ready"}
+                  aria-expanded={false}
+                  aria-controls="dimensional-policy-editor"
+                  onClick={() => transition(() => setPolicyOpen(true))}
+                >
+                  Change dimensional policy
+                </button>
+              )}
+              {canActivatePolicy &&
+                policy.stateToken &&
+                policy.status === "Saved" && (
+                  <button
+                    disabled={
+                      changeLocked ||
+                      policyChanged ||
+                      policyActivationUnsupported
+                    }
+                    onClick={() => void applyPolicyMutation("activate")}
+                  >
+                    Activate saved policy
+                  </button>
+                )}
+              {canDeactivatePolicy &&
+                policy.stateToken &&
+                policy.status === "Active" && (
+                  <button
+                    className="danger"
+                    disabled={changeLocked || policyChanged}
+                    onClick={() => void applyPolicyMutation("deactivate")}
+                  >
+                    Deactivate policy
+                  </button>
+                )}
+            </div>
+            {!policyOpen &&
+              policy.status === "Saved" &&
+              policyActivationUnsupported && (
+                <p role="status">
+                  The saved hierarchy tag source cannot be activated by the
+                  current engine. Change the policy to use the selected member's
+                  own tags.
+                </p>
+              )}
+            {policy.policy && !policyOpen && (
+              <div className="security-policy-definition">
+                {POLICY_GROUPS.map((group) => (
+                  <section key={group.name}>
+                    <h3>{group.name}</h3>
+                    <dl>
+                      {group.fields.map((name) => (
+                        <div key={name}>
+                          <dt>{POLICY_LABELS[name]}</dt>
+                          <dd>
+                            {POLICY_VALUE_LABELS[policy.policy?.[name] || ""] ||
+                              policy.policy?.[name] ||
+                              "Not specified"}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </section>
+                ))}
+              </div>
+            )}
+            {canSavePolicy && policyOpen && (
               <article
                 id="dimensional-policy-editor"
                 className="program-inspector access-editor"
               >
                 <div className="section-heading-row">
                   <h3 tabIndex={-1} ref={editorHeading}>
-                    Reviewed dimensional policy
+                    Edit policy definition
                   </h3>
                   <button disabled={busy} onClick={closeEditor}>
                     Close policy editor
@@ -1404,115 +1763,101 @@ function SecurityWorkspace({
                   disabled={changeLocked}
                 >
                   <p>
-                    Save the current definition, activate that exact saved
-                    state, or explicitly deactivate it.
+                    {policy.status === "Active"
+                      ? "Saving changes deactivates this policy. Activate the saved definition to use it again."
+                      : "Save the definition, then activate the saved policy."}
                   </p>
-                  <div className="policy-choice-grid">
-                    {(Object.keys(POLICY_CHOICES) as PolicyKey[]).map(
-                      (name) => (
-                        <label key={name}>
-                          {name}
-                          <select
-                            aria-label={`Policy ${name}`}
-                            value={policyDraft[name] || ""}
-                            onChange={(event) =>
-                              updatePolicyDraft(name, event.target.value)
-                            }
-                          >
-                            <option value="">Choose…</option>
-                            {POLICY_CHOICES[name].map((value) => (
-                              <option key={value} value={value}>
-                                {value}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      ),
+                  <div className="security-policy-editor-groups">
+                    {POLICY_GROUPS.map((group) => (
+                      <fieldset key={group.name}>
+                        <legend>{group.name}</legend>
+                        <div className="policy-choice-grid">
+                          {group.fields.map((name) => (
+                            <label
+                              key={name}
+                              data-changed={
+                                policyDraft[name] !== policyBaseline[name] ||
+                                undefined
+                              }
+                            >
+                              {POLICY_LABELS[name]}
+                              <select
+                                aria-label={`Policy ${name}`}
+                                value={policyDraft[name] || ""}
+                                onChange={(event) =>
+                                  updatePolicyDraft(name, event.target.value)
+                                }
+                              >
+                                <option value="">Choose…</option>
+                                {POLICY_CHOICES[name].map((value) => (
+                                  <option key={value} value={value}>
+                                    {POLICY_VALUE_LABELS[value] || value}
+                                  </option>
+                                ))}
+                              </select>
+                              {policyDraft[name] !== policyBaseline[name] &&
+                                policyBaseline[name] && (
+                                  <small className="policy-previous-value">
+                                    Saved:{" "}
+                                    {POLICY_VALUE_LABELS[
+                                      policyBaseline[name]
+                                    ] || policyBaseline[name]}
+                                  </small>
+                                )}
+                              {policyDraft[name] && (
+                                <span
+                                  className="policy-selected-value"
+                                  aria-hidden="true"
+                                >
+                                  {POLICY_VALUE_LABELS[policyDraft[name]] ||
+                                    policyDraft[name]}
+                                </span>
+                              )}
+                            </label>
+                          ))}
+                        </div>
+                      </fieldset>
+                    ))}
+                  </div>
+                  {policyDraft.hierarchyTags ===
+                    "effective_tags_resolved_by_server" && (
+                    <p role="status">
+                      This hierarchy option can be saved, but the current engine
+                      cannot activate it.
+                    </p>
+                  )}
+                  <div className="security-policy-actions">
+                    <button
+                      disabled={
+                        changeLocked || !policyChanged || !policyDraftValid()
+                      }
+                      onClick={() => void applyPolicyMutation("save")}
+                    >
+                      {policy.status === "Active"
+                        ? "Save and deactivate"
+                        : "Save changes"}
+                    </button>
+                    {policyChanged ? (
+                      <button
+                        type="button"
+                        disabled={changeLocked}
+                        onClick={() => {
+                          if (!changeLocked) setPolicyDraft(policyBaseline);
+                        }}
+                      >
+                        Reset changes
+                      </button>
+                    ) : (
+                      <span className="muted-copy">No changes</span>
                     )}
                   </div>
-                  {canSavePolicy && (
-                    <div className="reviewed-inline-action">
-                      <label className="review-check">
-                        <input
-                          type="checkbox"
-                          checked={policyReviewed === "save"}
-                          disabled={!policyDraftValid()}
-                          onChange={(event) =>
-                            setPolicyReviewed(
-                              event.target.checked ? "save" : null,
-                            )
-                          }
-                        />
-                        I reviewed all ten choices for this current policy.
-                      </label>
-                      <button
-                        disabled={
-                          busy ||
-                          policyReviewed !== "save" ||
-                          !policyDraftValid()
-                        }
-                        onClick={() => void applyPolicyMutation("save")}
-                      >
-                        Save current policy
-                      </button>
-                    </div>
-                  )}
-                  {canActivatePolicy &&
-                    policy.stateToken &&
-                    policy.status === "Saved" && (
-                      <div className="reviewed-inline-action">
-                        <label className="review-check">
-                          <input
-                            type="checkbox"
-                            checked={policyReviewed === "activate"}
-                            onChange={(event) =>
-                              setPolicyReviewed(
-                                event.target.checked ? "activate" : null,
-                              )
-                            }
-                          />
-                          I reviewed this exact saved state.
-                        </label>
-                        <button
-                          disabled={busy || policyReviewed !== "activate"}
-                          onClick={() => void applyPolicyMutation("activate")}
-                        >
-                          Activate current policy
-                        </button>
-                      </div>
-                    )}
-                  {canDeactivatePolicy &&
-                    policy.stateToken &&
-                    policy.status === "Active" && (
-                      <div className="reviewed-inline-action">
-                        <label className="review-check">
-                          <input
-                            type="checkbox"
-                            checked={policyReviewed === "deactivate"}
-                            onChange={(event) =>
-                              setPolicyReviewed(
-                                event.target.checked ? "deactivate" : null,
-                              )
-                            }
-                          />
-                          I reviewed deactivation of the current policy.
-                        </label>
-                        <button
-                          className="danger"
-                          disabled={busy || policyReviewed !== "deactivate"}
-                          onClick={() => void applyPolicyMutation("deactivate")}
-                        >
-                          Deactivate current policy
-                        </button>
-                      </div>
-                    )}
                 </fieldset>
               </article>
             )}
-        </div>
-      )}
+          </div>
+        )}
       {accessView && (
-        <>
+        <div className="security-access-catalogue" hidden={editor !== null}>
           {snapshotReady && grants.length > 0 && (
             <label className="form-field security-catalog-search">
               Find an application {kind}
@@ -1526,14 +1871,9 @@ function SecurityWorkspace({
             </label>
           )}
           {snapshotReady && grants.length ? (
-            <div
-              className="react-grid-scroll"
-              role="region"
-              aria-label="Scrollable security records"
-              tabIndex={0}
-            >
+            <SecurityTableViewport>
               <table
-                className="react-cube-grid security-grant-grid"
+                className={`react-cube-grid security-grant-grid ${kind === "group" ? "security-group-grid" : ""}`}
                 aria-label={
                   kind === "group"
                     ? "Application group access"
@@ -1542,62 +1882,107 @@ function SecurityWorkspace({
               >
                 <thead>
                   <tr>
-                    <th>{kind === "group" ? "Group" : "User"}</th>
-                    {kind === "group" && <th>Directory status</th>}
-                    <th>Role</th>
-                    <th>Rule permissions</th>
-                    <th>Granted</th>
-                    <th>Dimensional access</th>
-                    {canWriteRuleAccess && <th>Rule access</th>}
-                    {kind === "group" && canWriteAccess && (
-                      <th>Application access</th>
+                    <th scope="col">{kind === "group" ? "Group" : "User"}</th>
+                    <th scope="col" className="security-grant-role">
+                      Role
+                    </th>
+                    <th scope="col" className="security-grant-rules">
+                      Rule permissions
+                    </th>
+                    {kind === "group" && (
+                      <th scope="col" className="security-grant-directory">
+                        Directory status
+                      </th>
+                    )}
+                    <th scope="col" className="security-grant-time">
+                      Granted
+                    </th>
+                    {kind === "user" && (
+                      <th scope="col" className="security-grant-action">
+                        Dimensional access
+                      </th>
+                    )}
+                    {kind === "user" && canWriteRuleAccess && (
+                      <th scope="col" className="security-grant-action">
+                        Rule access
+                      </th>
                     )}
                   </tr>
                 </thead>
                 <tbody>
                   {visibleGrants.map((grant) => (
                     <tr key={grant.principalId}>
-                      <th scope="row">{grantLabel(grant, kind)}</th>
-                      {kind === "group" && (
-                        <td>{grant.directoryStatus || "Unavailable"}</td>
-                      )}
-                      <td>{grant.role}</td>
-                      <td>{enabledPermissions(grant)}</td>
-                      <td>{new Date(grant.grantedAt).toLocaleString()}</td>
-                      <td>
-                        <button
-                          aria-label={
-                            kind === "group"
-                              ? `Inspect dimensional access for ${grantLabel(grant, kind)}`
-                              : undefined
-                          }
-                          aria-disabled={busy}
-                          disabled={
-                            !canReadAssignments ||
-                            (kind === "group" &&
-                              (!grant.displayName || !grant.username))
-                          }
-                          onClick={() =>
-                            transition(() => void readAssignments(grant))
-                          }
-                        >
-                          Inspect
-                        </button>
-                      </td>
-                      {canWriteRuleAccess && (
-                        <td>
+                      <th
+                        scope="row"
+                        aria-label={
+                          kind === "group" ? grantLabel(grant, kind) : undefined
+                        }
+                      >
+                        {kind === "group" &&
+                        (canWriteAccess ||
+                          canReadAssignments ||
+                          canWriteRuleAccess) ? (
                           <button
-                            aria-label={
-                              kind === "group"
-                                ? `Manage rule permissions for ${grantLabel(grant, kind)}`
-                                : undefined
-                            }
+                            className="security-record-link"
+                            aria-label={`Open access for ${grantLabel(grant, kind)}`}
                             disabled={
                               busy ||
-                              readState !== "ready" ||
-                              (kind === "group" &&
-                                (!grant.displayName || !grant.username))
+                              !snapshotReady ||
+                              !grant.displayName ||
+                              !grant.username
                             }
+                            onClick={() =>
+                              transition(() => {
+                                if (canWriteAccess) chooseGrant(grant);
+                                else if (canReadAssignments)
+                                  void readAssignments(grant);
+                                else {
+                                  chooseRuleGrant(grant);
+                                  setEditor("rules");
+                                }
+                              })
+                            }
+                          >
+                            <GrantIdentity grant={grant} kind={kind} />
+                          </button>
+                        ) : (
+                          <GrantIdentity grant={grant} kind={kind} />
+                        )}
+                        {kind === "user" && grant.username && (
+                          <span className="security-identity-secondary">
+                            {grant.username}
+                          </span>
+                        )}
+                      </th>
+                      <td className="security-grant-role">{grant.role}</td>
+                      <td className="security-grant-rules">
+                        {enabledPermissions(grant)}
+                      </td>
+                      {kind === "group" && (
+                        <td className="security-grant-directory">
+                          {grant.directoryStatus || "Unavailable"}
+                        </td>
+                      )}
+                      <td className="security-grant-time">
+                        {new Date(grant.grantedAt).toLocaleString()}
+                      </td>
+                      {kind === "user" && (
+                        <td>
+                          <button
+                            aria-disabled={busy}
+                            disabled={!canReadAssignments}
+                            onClick={() =>
+                              transition(() => void readAssignments(grant))
+                            }
+                          >
+                            Inspect
+                          </button>
+                        </td>
+                      )}
+                      {kind === "user" && canWriteRuleAccess && (
+                        <td>
+                          <button
+                            disabled={busy || readState !== "ready"}
                             onClick={() =>
                               transition(() => {
                                 chooseRuleGrant(grant);
@@ -1609,37 +1994,19 @@ function SecurityWorkspace({
                           </button>
                         </td>
                       )}
-                      {kind === "group" && canWriteAccess && (
-                        <td>
-                          <button
-                            aria-label={`Manage role for ${grantLabel(grant, kind)}`}
-                            disabled={
-                              busy ||
-                              readState !== "ready" ||
-                              !grant.displayName ||
-                              !grant.username
-                            }
-                            onClick={() =>
-                              transition(() => chooseGroupGrant(grant))
-                            }
-                          >
-                            Manage role
-                          </button>
-                        </td>
-                      )}
                     </tr>
                   ))}
                 </tbody>
               </table>
-            </div>
+            </SecurityTableViewport>
           ) : (
             readState !== "loading" && (
               <p className="empty-state">
                 {readState === "ready"
                   ? `No application ${kind}s were returned.`
                   : readState === "error"
-                    ? "Application access could not be loaded. Use Read access to retry."
-                    : "Read current application access to begin."}
+                    ? "Application access could not be loaded. Use Retry access."
+                    : "Loading application access…"}
               </p>
             )
           )}
@@ -1673,28 +2040,58 @@ function SecurityWorkspace({
                 this application and the server directory.
               </p>
             )}
-        </>
+        </div>
       )}
       {view === "audit" && (
         <article className="program-inspector" aria-label="Security audit">
           <div className="section-heading-row">
             <div>
-              <small>IMMUTABLE SECURITY EVIDENCE</small>
               <h3>Application security audit</h3>
-              <p>
-                Newest first. This view shows the governed action and outcome
-                without exposing backend correlation values.
-              </p>
+              <p>Security actions and their outcomes, newest first.</p>
             </div>
-            <button
-              aria-disabled={busy || exportingAudit}
-              onClick={() => void exportCompleteAudit()}
-            >
-              {exportingAudit
-                ? "Exporting complete audit…"
-                : "Export complete CSV"}
-            </button>
+            <div className="security-heading-actions">
+              <label>
+                Export format
+                <select
+                  aria-label="Audit export format"
+                  value={auditFormat}
+                  disabled={exportingAudit}
+                  onChange={(event) =>
+                    setAuditFormat(event.target.value as "xlsx" | "csv")
+                  }
+                >
+                  <option value="xlsx">Excel workbook (.xlsx)</option>
+                  <option value="csv">CSV for data tools (.csv)</option>
+                </select>
+              </label>
+              <button
+                aria-disabled={busy || exportingAudit}
+                onClick={() => void exportCompleteAudit()}
+              >
+                {exportingAudit
+                  ? "Exporting complete audit…"
+                  : "Export complete audit"}
+              </button>
+              {exportingAudit && (
+                <button
+                  onClick={() => {
+                    exportController.current?.abort();
+                    setExportingAudit(false);
+                    setOperationResult("Audit export cancelled.");
+                  }}
+                >
+                  Cancel export
+                </button>
+              )}
+            </div>
           </div>
+          {auditFormat === "csv" && (
+            <p>
+              Choose Excel workbook for spreadsheet viewing. CSV preserves raw
+              values for data tools; a spreadsheet may interpret them as
+              formulas.
+            </p>
+          )}
           {snapshotReady && auditEvents.length ? (
             <div
               className="react-grid-scroll"
@@ -1762,8 +2159,8 @@ function SecurityWorkspace({
               {snapshotReady
                 ? "No application security audit events were returned."
                 : readState === "error"
-                  ? "Security audit could not be loaded. Use Read audit to retry."
-                  : "Read the security audit to inspect events."}
+                  ? "Security audit could not be loaded. Use Retry audit."
+                  : "Loading security audit…"}
             </p>
           ) : null}
           {snapshotReady && auditCursor && (
@@ -1776,115 +2173,92 @@ function SecurityWorkspace({
           )}
         </article>
       )}
+      {accessView && inspectedGrant && (
+        <nav
+          className="security-person-navigation"
+          aria-label={`Access for ${grantLabel(inspectedGrant, kind)}`}
+        >
+          <div>
+            {canWriteAccess && canChooseAccess && (
+              <button
+                aria-current={editor === "grant" ? "page" : undefined}
+                disabled={busy}
+                onClick={() =>
+                  editor !== "grant" &&
+                  transition(() => chooseGrant(inspectedGrant))
+                }
+              >
+                Application role
+              </button>
+            )}
+            {canReadAssignments && (
+              <button
+                aria-current={editor === "dimensions" ? "page" : undefined}
+                disabled={busy}
+                onClick={() =>
+                  editor !== "dimensions" &&
+                  transition(() => void readAssignments(inspectedGrant))
+                }
+              >
+                Data scope
+              </button>
+            )}
+            {canWriteRuleAccess && (
+              <button
+                aria-current={editor === "rules" ? "page" : undefined}
+                disabled={busy}
+                onClick={() =>
+                  editor !== "rules" &&
+                  transition(() => {
+                    chooseRuleGrant(inspectedGrant);
+                    setEditor("rules");
+                  })
+                }
+              >
+                Rule permissions
+              </button>
+            )}
+          </div>
+        </nav>
+      )}
       {accessView && editor === "dimensions" && selected && (
         <article className="program-inspector" aria-label="Dimensional access">
           <div className="section-heading-row">
             <h3 tabIndex={-1} ref={editorHeading}>
-              {grantLabel(selected, kind)}
+              Data scope
             </h3>
+            <span className="dimensional-access-role">
+              Current role: {selected.role}
+            </span>
             <button disabled={busy} onClick={closeEditor}>
               Close dimensional access
             </button>
           </div>
           <fieldset className="security-editor-fields" disabled={changeLocked}>
-            <p>{selected.role} · current access</p>
             {dimensions.length ? (
-              <div
-                className="react-grid-scroll"
-                role="region"
-                aria-label="Scrollable security records"
-                tabIndex={0}
-              >
-                <table className="react-cube-grid">
-                  <thead>
-                    <tr>
-                      <th>Dimension</th>
-                      <th>Available read tags</th>
-                      <th>Assigned read tags</th>
-                      <th>Available write tags</th>
-                      <th>Assigned write tags</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {dimensions.map((dimension) => (
-                      <tr key={dimension.dimensionId}>
-                        <th>{dimension.name}</th>
-                        <td>{dimension.readTags.join(", ") || "None"}</td>
-                        <td>
-                          {canWriteDimensionAccess ? (
-                            <input
-                              aria-label={`${dimension.name} assigned read tags`}
-                              value={
-                                dimensionDraft.readTags[
-                                  dimension.dimensionId
-                                ] || ""
-                              }
-                              onChange={(event) =>
-                                updateDimensionDraft(
-                                  "readTags",
-                                  dimension.dimensionId,
-                                  event.target.value,
-                                )
-                              }
-                            />
-                          ) : (
-                            assignment(selected.readTags, dimension.dimensionId)
-                          )}
-                        </td>
-                        <td>{dimension.writeTags.join(", ") || "None"}</td>
-                        <td>
-                          {canWriteDimensionAccess ? (
-                            <input
-                              aria-label={`${dimension.name} assigned write tags`}
-                              value={
-                                dimensionDraft.writeTags[
-                                  dimension.dimensionId
-                                ] || ""
-                              }
-                              onChange={(event) =>
-                                updateDimensionDraft(
-                                  "writeTags",
-                                  dimension.dimensionId,
-                                  event.target.value,
-                                )
-                              }
-                            />
-                          ) : (
-                            assignment(
-                              selected.writeTags,
-                              dimension.dimensionId,
-                            )
-                          )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <DimensionalAccessTags
+                key={JSON.stringify([
+                  kind,
+                  selected.principalId,
+                  selected.securityRevision,
+                ])}
+                dimensions={dimensions}
+                value={dimensionDraft}
+                current={selected}
+                readOnly={!canWriteDimensionAccess}
+                disabled={changeLocked}
+                onChange={updateDimensionDraft}
+              />
             ) : (
               <p className="muted-copy">No tagged dimensions are configured.</p>
             )}
             {canWriteDimensionAccess && dimensions.length > 0 && (
               <div className="reviewed-inline-action">
-                <p>Separate multiple tags with semicolons.</p>
-                <label className="review-check">
-                  <input
-                    type="checkbox"
-                    checked={dimensionReviewed}
-                    disabled={!dimensionDraftValid()}
-                    onChange={(event) =>
-                      setDimensionReviewed(event.target.checked)
-                    }
-                  />
-                  I reviewed this exact {kind} and dimensional assignment.
-                </label>
                 <button
-                  disabled={
-                    busy || !dimensionReviewed || !dimensionDraftValid()
-                  }
+                  disabled={busy || !dimensionDraftValid()}
                   onClick={() => void applyDimensionMutation()}
                 >
-                  Apply reviewed dimensional access
+                  Apply dimensional access
                 </button>
               </div>
             )}
@@ -1901,7 +2275,7 @@ function SecurityWorkspace({
           >
             <div className="section-heading-row">
               <h3 tabIndex={-1} ref={editorHeading}>
-                Reviewed application access
+                Application access
               </h3>
               <button disabled={busy} onClick={closeEditor}>
                 Close access editor
@@ -1917,7 +2291,7 @@ function SecurityWorkspace({
                   still apply after you revoke it.
                 </p>
               ) : (
-                <p>Grant, update or revoke access for one verified identity.</p>
+                <p>Grant, update or revoke access for one person.</p>
               )}
               {kind === "group" &&
                 canReadDirectoryGroups &&
@@ -1952,7 +2326,6 @@ function SecurityWorkspace({
                     value={accessAction}
                     onChange={(event) => {
                       setAccessAction(event.target.value as "grant" | "revoke");
-                      setAccessReviewed(false);
                     }}
                   >
                     <option value="grant">Grant or update</option>
@@ -1971,7 +2344,6 @@ function SecurityWorkspace({
                           | "Editor"
                           | "Administrator",
                       );
-                      setAccessReviewed(false);
                     }}
                   >
                     <option>Reader</option>
@@ -1987,20 +2359,15 @@ function SecurityWorkspace({
                     : `${accessSubjectOption ? securitySubjectLabel(accessSubjectOption) : "Current user"} · ${kind === "group" ? "revoke this group grant" : "revoke all application access"}`
                   : `Choose a current ${kind} to review.`}
               </p>
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={accessReviewed}
-                  disabled={!reviewAccessReady}
-                  onChange={(event) => setAccessReviewed(event.target.checked)}
-                />
-                I reviewed this {kind}, action and role.
-              </label>
+
+              {reviewAccessReady && !accessHasChange && (
+                <p className="muted">No changes to apply</p>
+              )}
               <button
-                disabled={busy || !reviewAccessReady || !accessReviewed}
+                disabled={busy || !reviewAccessReady || !accessHasChange}
                 onClick={() => void applyAccessMutation()}
               >
-                Apply reviewed access
+                Apply access
               </button>
             </fieldset>
           </article>
@@ -2016,11 +2383,11 @@ function SecurityWorkspace({
             <div className="section-heading-row">
               <h3
                 id="role-data-security-heading"
+                aria-label={`Rule permissions · ${ruleGrant ? grantLabel(ruleGrant, kind) : `Current ${kind}`}`}
                 tabIndex={-1}
                 ref={editorHeading}
               >
-                Rule permissions ·{" "}
-                {ruleGrant ? grantLabel(ruleGrant, kind) : `Current ${kind}`}
+                Rule permissions
               </h3>
               <button disabled={busy} onClick={closeEditor}>
                 Close rule permissions
@@ -2030,65 +2397,95 @@ function SecurityWorkspace({
               className="security-editor-fields"
               disabled={changeLocked}
             >
-              <p>
-                Set or revoke design, publish and run permissions for this
-                application {kind}.
-              </p>
-              <label className="form-field security-rule-action">
-                Action
-                <select
-                  value={ruleAction}
-                  onChange={(event) => {
-                    setRuleAction(event.target.value as "set" | "revoke");
-                    setRuleReviewed(false);
-                  }}
-                >
-                  <option value="set" disabled={!canSetRule}>
-                    Set permissions
-                  </option>
-                  <option value="revoke">Revoke all</option>
-                </select>
-              </label>
-              <div className="permission-checks" aria-label="Rule permissions">
-                {(["design", "publish", "run"] as const).map((name) => (
-                  <label key={name}>
-                    <input
-                      type="checkbox"
-                      checked={rulePermissions[name]}
-                      disabled={ruleAction === "revoke"}
-                      onChange={(event) =>
-                        updateRulePermission(name, event.target.checked)
-                      }
-                    />
-                    {name[0].toUpperCase() + name.slice(1)}
-                  </label>
+              {!canSetRule && (
+                <p className="muted-copy">
+                  This group is inactive. Existing permissions can be removed.
+                </p>
+              )}
+              <div
+                className="security-rule-permissions"
+                role="group"
+                aria-label="Rule permissions"
+              >
+                {(
+                  [
+                    ["design", "Design", "Rule authoring"],
+                    ["publish", "Publish", "Rule publication"],
+                    ["run", "Run", "Rule execution"],
+                  ] as const
+                ).map(([name, title, description]) => (
+                  <div
+                    className="security-rule-permission"
+                    key={name}
+                    data-change={
+                      rulePermissions[name] !== ruleBaseline[name] || undefined
+                    }
+                  >
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={rulePermissions[name]}
+                        disabled={!canSetRule}
+                        aria-describedby={`${rulePermissionId}-${name}`}
+                        onChange={(event) =>
+                          updateRulePermission(name, event.target.checked)
+                        }
+                      />
+                      {title}
+                    </label>
+                    <span id={`${rulePermissionId}-${name}`}>
+                      {description}
+                    </span>
+                    {rulePermissions[name] !== ruleBaseline[name] && (
+                      <small>
+                        {rulePermissions[name] ? "Added" : "Removed"}
+                      </small>
+                    )}
+                  </div>
                 ))}
               </div>
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={ruleReviewed}
+              <div className="security-rule-actions">
+                <button
                   disabled={
-                    !ruleSubject ||
-                    (ruleAction === "set" &&
-                      !Object.values(rulePermissions).some(Boolean))
+                    changeLocked ||
+                    !ruleChanged ||
+                    (hasRulePermissions && !canSetRule)
                   }
-                  onChange={(event) => setRuleReviewed(event.target.checked)}
-                />
-                I reviewed this exact {kind}, action and permission set.
-              </label>
-              <button
-                disabled={busy || !ruleSubject || !ruleReviewed}
-                onClick={() => void applyRuleMutation()}
-              >
-                Apply reviewed rule permissions
-              </button>
+                  onClick={() => void applyRuleMutation()}
+                >
+                  {hasRulePermissions
+                    ? "Apply rule permissions"
+                    : "Remove rule permissions"}
+                </button>
+                <button
+                  type="button"
+                  disabled={changeLocked || !hasRulePermissions}
+                  onClick={() => {
+                    if (!changeLocked)
+                      setRulePermissions({
+                        design: false,
+                        publish: false,
+                        run: false,
+                      });
+                  }}
+                >
+                  Clear permissions
+                </button>
+                {ruleChanged && (
+                  <button
+                    type="button"
+                    disabled={changeLocked}
+                    onClick={() => {
+                      if (!changeLocked) setRulePermissions(ruleBaseline);
+                    }}
+                  >
+                    Reset changes
+                  </button>
+                )}
+              </div>
             </fieldset>
           </article>
         )}
-      <p className="authority-note">
-        Changes apply only to the reviewed application, identity and version.
-      </p>
     </section>
   );
 }

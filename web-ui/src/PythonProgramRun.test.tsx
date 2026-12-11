@@ -121,22 +121,41 @@ it("builds the active source under the read authority and runs only that sealed 
     }),
   );
   installOperationAdmissionFixture("8");
-  render(<PythonProgramRun {...props} />);
+  const openView = vi.fn();
+  const openActivity = vi.fn();
+  const view = {
+    viewId: "budget",
+    viewDigest: "b".repeat(64),
+    analyticalRead: { semantics: "stored" as const },
+    name: "Budget inputs",
+  };
+  render(
+    <PythonProgramRun
+      {...props}
+      runNavigation={{
+        view,
+        onOpenView: openView,
+        onOpenActivity: openActivity,
+      }}
+    />,
+  );
   fireEvent.click(
     screen.getByRole("button", { name: "Run current saved source" }),
   );
-  await screen.findByText(/Run: published/);
-  expect(screen.getByText(/0 remaining units/)).toBeInTheDocument();
-  expect(screen.getByText(/Run: published/)).toHaveTextContent(
-    "1 receipt-confirmed committed units",
+  await screen.findByText(/Run: completed/);
+  expect(screen.getByText(/1 of 1 step completed/)).toBeInTheDocument();
+  expect(screen.getByText(/Run: completed/)).toHaveTextContent(
+    "1 of 1 step completed",
   );
   expect(
-    screen.queryByText(/Cancellation reconciliation is still pending/),
+    screen.queryByText(/Cancellation is still being processed/),
   ).not.toBeInTheDocument();
-  expect(screen.getByText("Every unit has a confirmed receipt.")).toBeVisible();
+  expect(
+    screen.queryByText("Every unit has a confirmed receipt."),
+  ).not.toBeInTheDocument();
   expect(screen.queryByText(/unresolved work/)).not.toBeInTheDocument();
   expect(
-    screen.queryByText(/These counts do not claim rollback/),
+    screen.queryByText(/Completed steps remain applied/),
   ).not.toBeInTheDocument();
   expect(calls.map((call) => [call.path, call.body.action])).toEqual([
     ["/api/python-build", "request"],
@@ -171,6 +190,17 @@ it("builds the active source under the read authority and runs only that sealed 
   expect(
     screen.queryByRole("button", { name: "Resume exact execution request" }),
   ).not.toBeInTheDocument();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Return to Budget inputs" }),
+  );
+  expect(openView).toHaveBeenCalledExactlyOnceWith({
+    viewId: view.viewId,
+    viewDigest: view.viewDigest,
+    analyticalRead: view.analyticalRead,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Open Activity" }));
+  expect(openActivity).toHaveBeenCalledOnce();
+  expect(calls).toHaveLength(4);
   fireEvent.click(screen.getByRole("button", { name: "Run again" }));
   await waitFor(() => expect(calls.length).toBe(8));
   expect(calls[0].body.idempotencyKey).toMatch(/_8{32}_/);
@@ -214,7 +244,7 @@ it.each(["build", "run"])(
         name: "Resume exact execution request",
       }),
     );
-    await screen.findByText(/Run: published/);
+    await screen.findByText(/Run: completed/);
     const retried = mutations.filter(
       (item) => item.path === `/api/python-${lost}`,
     );
@@ -314,7 +344,7 @@ it.each([
     expect(
       screen.queryByRole("button", { name: "Resume exact execution request" }),
     ).not.toBeInTheDocument();
-    expect(screen.queryByText(/Plan: sealed/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Plan: complete/)).not.toBeInTheDocument();
   },
 );
 
@@ -403,7 +433,7 @@ it.each(["result", "error"])(
     ).not.toBeInTheDocument();
     expect(screen.queryByText(/Run: accepted/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Original actor/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Run: published/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Run: completed/)).not.toBeInTheDocument();
     expect(calls).toHaveLength(3);
   },
 );
@@ -430,12 +460,12 @@ it("refuses a workflow response for another sealed build and keeps the original 
   await screen.findByText(
     "Run returned a different build identity or invalid workflow outcome.",
   );
-  expect(screen.queryByText(/Run: published/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Run: completed/)).not.toBeInTheDocument();
   mismatched = false;
   fireEvent.click(
     screen.getByRole("button", { name: "Resume exact execution request" }),
   );
-  await screen.findByText(/Run: published/);
+  await screen.findByText(/Run: completed/);
   expect(mutations).toHaveLength(2);
   expect(mutations[1]).toEqual(originalReferenceRead(mutations[0]));
 });
@@ -549,7 +579,7 @@ it("reads the original accepted build after source and authority change without 
   fireEvent.click(
     screen.getByRole("button", { name: "Reconcile original execution" }),
   );
-  await screen.findByText(/Original Plan: sealed/);
+  await screen.findByText(/Original Plan: complete/);
   expect(calls.filter((call) => call.path === "/api/python-run")).toHaveLength(
     0,
   );
@@ -667,7 +697,7 @@ it("keeps an accepted workflow across remount and reads its exact original ident
   fireEvent.click(
     screen.getByRole("button", { name: "Reconcile original execution" }),
   );
-  await screen.findByText(/Original run: published/);
+  await screen.findByText(/Original run: completed/);
   expect(calls.filter((call) => call.body.action === "request")).toHaveLength(
     2,
   );
@@ -733,7 +763,7 @@ it.each(["build", "run"] as const)(
       }),
     );
     await screen.findByText(
-      lost === "build" ? /Original Plan: sealed/ : /Original run: published/,
+      lost === "build" ? /Original Plan: complete/ : /Original run: completed/,
     );
     const original = effects.find(
       (effect) => effect.path === `/api/python-${lost}`,
@@ -876,7 +906,7 @@ it.each([
     if (expired) await screen.findByText("OPERATION_ADMISSION_EXPIRED");
     else
       await screen.findByText(
-        lost === "build" ? /Plan: sealed/ : /Run: published/,
+        lost === "build" ? /Plan: complete/ : /Run: completed/,
       );
     expect(effects.at(-1)).toEqual(original);
     expect(effects).toHaveLength(lost === "build" ? 2 : 3);
@@ -958,7 +988,7 @@ it("rejects an old missing-reference reply after a remounted owner has recovered
   fireEvent.click(
     await screen.findByRole("button", { name: "Reconcile original execution" }),
   );
-  await screen.findByText(/Run: published/);
+  await screen.findByText(/Run: completed/);
   expect(reads.slice(0, 2)).toEqual([
     originalReferenceRead(effects[1]),
     originalReferenceRead(effects[1]),
@@ -1111,7 +1141,7 @@ it("never recreates a private attempt from a late build response after explicit 
   expect(
     screen.queryByLabelText("Original execution recovery"),
   ).not.toBeInTheDocument();
-  expect(screen.queryByText(/Plan: sealed/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/Plan: complete/)).not.toBeInTheDocument();
   expect(calls).toHaveLength(1);
 });
 
@@ -1131,9 +1161,10 @@ it("accepts native partial publication after the last committed unit without rer
   fireEvent.click(
     screen.getByRole("button", { name: "Run current saved source" }),
   );
-  expect(await screen.findByText(/Run: partially published/)).toHaveRole(
-    "status",
-  );
+  expect(await screen.findByText(/Run: partly completed/)).toHaveRole("status");
+  expect(
+    screen.queryByText(/No execution was started/),
+  ).not.toBeInTheDocument();
   expect(unsavedWorkSnapshot()).toEqual([]);
   expect(screen.getByRole("button", { name: "Run again" })).toBeEnabled();
 });
@@ -1191,7 +1222,7 @@ it.each(["capability", "source kind"] as const)(
     fireEvent.click(
       screen.getByRole("button", { name: "Reconcile original execution" }),
     );
-    await screen.findByText(/Original Plan: sealed/);
+    await screen.findByText(/Original Plan: complete/);
     // The aborted transport discards its late response; recovery selects the
     // original signed reference before any known-ID read is possible.
     expect(calls[1]).toEqual({
@@ -1279,7 +1310,7 @@ it("preserves a remounted original run packet when the first mount's late build 
   fireEvent.click(
     await screen.findByRole("button", { name: "Reconcile original execution" }),
   );
-  await screen.findByText(/Run: published/);
+  await screen.findByText(/Run: completed/);
   expect(calls.at(-1)).toEqual({
     path: originalRun!.path,
     body: originalReferenceRead(originalRun!.body),
@@ -1324,22 +1355,21 @@ it("reports cancelled-workflow counts as confirmed evidence while independent ch
   );
   await screen.findByText(/Run: cancellation requested/);
   expect(screen.getByText(/Run: cancellation requested/)).toHaveTextContent(
-    "1 receipt-confirmed committed units · 2 remaining units without a confirmed receipt",
+    "1 of 3 steps completed",
   );
-  fireEvent.click(screen.getByText("Workflow checkpoint evidence"));
-  expect(screen.getByText("Committed with receipt")).toBeVisible();
-  expect(screen.getAllByText("No checkpoint recorded")).toHaveLength(2);
+  expect(screen.getByText("Completed")).toBeVisible();
+  expect(screen.getAllByText("No recorded result")).toHaveLength(2);
   expect(
-    screen.queryByRole("button", { name: /Inspect receipt for step/ }),
+    screen.queryByRole("button", { name: /View outcome for step/ }),
   ).toBeNull();
   expect(
-    screen.getByText(/Cancellation reconciliation is still pending/),
+    screen.getByText(/Cancellation is still being processed/),
   ).toHaveTextContent(
-    "unstarted, cancelled or unresolved work, including any child whose effect may already have committed",
+    "A step without a recorded result may still have changed data",
   );
   expect(
-    screen.getByText(/Cancellation reconciliation is still pending/),
-  ).toHaveTextContent("These counts do not claim rollback");
+    screen.getByText(/Cancellation is still being processed/),
+  ).toHaveTextContent("Completed steps remain applied");
   expect(effects).toHaveLength(1);
   expect(calls.at(-1)?.body).toMatchObject({
     action: "read",
@@ -1348,4 +1378,30 @@ it("reports cancelled-workflow counts as confirmed evidence while independent ch
   expect(
     screen.queryByRole("button", { name: "Prepare another run" }),
   ).not.toBeInTheDocument();
+});
+
+it("presents a confirmed failed preparation without implying an execution or losing its code", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path, init) => {
+      calls.push(String(path));
+      return response({
+        ...plan,
+        status: "failed",
+        errorCode: "PREPARATION_FAILED",
+      });
+    }),
+  );
+  installOperationAdmissionFixture();
+  render(<PythonProgramRun {...props} />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Run current saved source" }),
+  );
+  await screen.findByText("Plan: failed");
+  expect(screen.getByText(/No execution was started/)).toBeInTheDocument();
+  const code = screen.getByText("PREPARATION_FAILED");
+  expect(code.closest("details")).not.toHaveAttribute("open");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(calls).not.toContain("/api/python-run");
 });

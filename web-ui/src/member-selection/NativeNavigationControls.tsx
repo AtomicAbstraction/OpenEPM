@@ -10,7 +10,9 @@ export function NativeNavigationControls({
   value,
   hierarchies,
   onChange,
+  onChooseAnchor,
 }: {
+  onChooseAnchor?: () => void;
   value: NavigationExpression;
   hierarchies: MetadataHierarchy[];
   onChange: (value: NavigationExpression) => void;
@@ -29,9 +31,10 @@ export function NativeNavigationControls({
   ].includes(value.operation);
   const operations = navigationOperations.filter(
     (operation) =>
-      operation !== "top" &&
-      (value.scope === "hierarchy" ||
-        ["all", "leaves", "unplaced"].includes(operation)),
+      operation === value.operation ||
+      (operation !== "top" &&
+        (value.scope === "hierarchy" ||
+          ["all", "leaves", "unplaced"].includes(operation))),
   );
   return (
     <div className="member-list-identity-grid">
@@ -58,7 +61,7 @@ export function NativeNavigationControls({
         </select>
       </label>
       <label>
-        Native function
+        Members to include
         <select
           value={value.operation}
           onChange={(event) => {
@@ -143,6 +146,15 @@ export function NativeNavigationControls({
           )}
           {value.anchor && (
             <>
+              {onChooseAnchor && (
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  onClick={onChooseAnchor}
+                >
+                  Choose starting member
+                </button>
+              )}
               <label>
                 Starting member ID
                 <input

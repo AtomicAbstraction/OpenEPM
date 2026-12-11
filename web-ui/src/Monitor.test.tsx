@@ -7,15 +7,15 @@ import {
   within,
 } from "@testing-library/react";
 import axe from "axe-core";
+import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { Monitor, mergeTaskLogPage, taskProgressRows } from "./Monitor";
 import {
-  Monitor,
-  jobCancelBody,
-  jobReadBody,
-  mergeTaskLogPage,
-  taskProgressRows,
-} from "./Monitor";
-import { mergeTaskListPage, taskListBody } from "./task-list";
+  mergeTaskListPage,
+  taskListBody,
+  taskSubjectId,
+  taskCalculation,
+} from "./task-list";
 import serverContracts from "./server-contract-fixtures.json";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -47,6 +47,96 @@ const selectionTasks = ["task-one", "task-two"].map((taskId, index) => ({
   events: [],
 }));
 
+it("uses only a recognized native rule subject as display identity", () => {
+  const row = { ...selectionTasks[0], sourceFamily: "ApplicationRuleWorkflow" };
+  expect(
+    taskSubjectId({
+      ...row,
+      subject: { kind: "ApplicationRule", id: "Forecast.Revenue" },
+    }),
+  ).toBe("Forecast.Revenue");
+  for (const subject of [
+    null,
+    { kind: "Unknown", id: "Forecast.Revenue" },
+    { kind: "ApplicationRule", id: "Forecast.Revenue\n" },
+    { kind: "ApplicationRule", id: "" },
+  ]) {
+    expect(taskSubjectId({ ...row, subject })).toBeNull();
+  }
+  expect(
+    taskSubjectId({
+      ...row,
+      sourceFamily: "PythonBuild",
+      subject: { kind: "ApplicationRule", id: "Forecast.Revenue" },
+    }),
+  ).toBeNull();
+});
+
+it("finds a run by its authorized rule identity and withdraws that identity on reread", async () => {
+  const sourceId = "e".repeat(32);
+  let subject: { kind: string; id: string } | null = {
+    kind: "ApplicationRule",
+    id: "Forecast.Revenue",
+  };
+  const task = () => ({
+    ...selectionTasks[0],
+    taskId: `u:${sourceId}`,
+    sourceId,
+    sourceFamily: "ApplicationRuleWorkflow",
+    function: "application.rule.run",
+    subject,
+  });
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url) => {
+      calls.push(url);
+      if (url === "/api/tasks")
+        return Response.json({
+          tasks: [task()],
+          nextSequence: 2,
+          hasMore: false,
+        });
+      if (url === "/api/task")
+        return Response.json({
+          ...task(),
+          events: [],
+          nextEvent: 0,
+          hasMoreEvents: false,
+        });
+      throw new Error(`Unexpected request: ${url}`);
+    }),
+  );
+  render(<Monitor app={monitorApplication} catalog={catalog} />);
+  await screen.findByRole("button", { name: "Forecast.Revenue" });
+  expect(screen.queryByText(sourceId)).toBeNull();
+  const search = screen.getByRole("searchbox", { name: "Search loaded tasks" });
+  fireEvent.change(search, { target: { value: "revenue" } });
+  fireEvent.click(screen.getByRole("button", { name: "Forecast.Revenue" }));
+  expect(
+    await screen.findByRole("heading", { name: "Forecast.Revenue" }),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+  fireEvent.change(search, { target: { value: sourceId } });
+  expect(
+    screen.getByRole("button", { name: "Forecast.Revenue" }),
+  ).toBeVisible();
+  subject = null;
+  fireEvent.click(screen.getByRole("button", { name: /^Refresh$/ }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Forecast.Revenue" }),
+    ).toBeNull(),
+  );
+  expect(calls.every((url) => ["/api/tasks", "/api/task"].includes(url))).toBe(
+    true,
+  );
+  fireEvent.change(search, { target: { value: "revenue" } });
+  expect(
+    screen.getByText("No loaded tasks match the current filters."),
+  ).toBeVisible();
+});
+
 it("shows an incomplete attention search as unavailable instead of an empty task list", async () => {
   vi.stubGlobal(
     "fetch",
@@ -76,137 +166,6 @@ it("shows an incomplete attention search as unavailable instead of an empty task
   expect(screen.queryByText("No task families are visible.")).toBeNull();
   expect(screen.queryByText(/0 matching/)).toBeNull();
 });
-
-it("reports a failed background job search as unavailable and allows a fresh read", async () => {
-  let available = false;
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (url) => {
-      if (url === "/api/tasks") return taskListResponse();
-      if (url !== "/api/events") throw new Error("Unexpected request");
-      return available
-        ? new Response(
-            JSON.stringify({ events: [], nextSequence: 0, hasMore: false }),
-          )
-        : new Response(JSON.stringify({ code: "READ_UNAVAILABLE" }), {
-            status: 503,
-          });
-    }),
-  );
-  render(<Monitor app={monitorApplication} catalog={catalog} />);
-  fireEvent.click(screen.getByRole("button", { name: "Show jobs" }));
-  expect(
-    await screen.findByText(
-      "Background job results are unavailable. Refresh jobs to retry.",
-    ),
-  ).toBeVisible();
-  expect(screen.queryByText("No recent jobs are visible.")).toBeNull();
-  available = true;
-  fireEvent.click(screen.getByRole("button", { name: "Refresh jobs" }));
-  expect(await screen.findByText("No recent jobs are visible.")).toBeVisible();
-});
-
-it.each([
-  ["/api/events", 409, "JOB_READ_AUTHORIZATION_STALE"],
-  ["/api/job", 403, "APPLICATION_GRANT_REQUIRED"],
-])(
-  "clears cached job evidence after %s returns %s and rechecks access before recovery",
-  async (failedRoute, status, code) => {
-    const jobId = "a".repeat(32);
-    const requests: [string, Record<string, unknown>][] = [];
-    let refuse = false;
-    const refresh = vi.fn(async () => {
-      requests.push(["catalogue", {}]);
-      return catalog;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (url, init) => {
-        const body = JSON.parse(String(init?.body));
-        requests.push([url, body]);
-        if (url === "/api/tasks") return taskListResponse();
-        if (url === failedRoute && refuse)
-          return Response.json({ code }, { status });
-        if (url === "/api/events")
-          return Response.json({
-            events: [{ sequence: 4, job_id: jobId, status: "published" }],
-            nextSequence: 4,
-            hasMore: true,
-          });
-        if (url === "/api/job")
-          return Response.json({
-            job_id: jobId,
-            status: "published",
-            receipt_revision: 8,
-          });
-        if (url === "/api/read")
-          return Response.json({
-            result: {
-              operationId: jobId,
-              commandDigest: "b".repeat(64),
-              actorId: "planner",
-              committedRevision: 8,
-              committedAt: "2026-11-21T07:00:00Z",
-              outcome: { setCount: 19 },
-            },
-          });
-        throw new Error("Unexpected request");
-      }),
-    );
-    render(
-      <Monitor
-        app={monitorApplication}
-        catalog={{
-          ...catalog,
-          functions: {
-            ...catalog.functions,
-            "application.operation.receipt.read": {},
-          },
-        }}
-        onRefreshCatalog={refresh}
-      />,
-    );
-    const jobs = within(
-      screen.getByRole("region", { name: "Background jobs" }),
-    );
-    fireEvent.click(jobs.getByRole("button", { name: "Show jobs" }));
-    fireEvent.click(await jobs.findByRole("button", { name: /^published/ }));
-    fireEvent.click(
-      await jobs.findByRole("button", { name: "View publication outcome" }),
-    );
-    expect(await jobs.findByText("Activity outcome loaded.")).toBeVisible();
-    refuse = true;
-    const trigger = jobs.getByRole("button", {
-      name: failedRoute === "/api/events" ? "More jobs" : "Check current job",
-    });
-    trigger.focus();
-    fireEvent.click(trigger);
-    expect(await jobs.findByRole("alert")).toHaveTextContent(code);
-    expect(jobs.queryByText("No recent jobs are visible.")).toBeNull();
-    expect(jobs.queryByText("Last confirmed job state")).toBeNull();
-    expect(jobs.queryByText("Activity outcome loaded.")).toBeNull();
-    expect(jobs.queryByRole("button", { name: /^published/ })).toBeNull();
-    expect(
-      jobs.getByRole("button", { name: "Request cancellation" }),
-    ).toBeDisabled();
-    if (failedRoute === "/api/events")
-      expect(jobs.getByRole("button", { name: "Refresh jobs" })).toHaveFocus();
-    expect(refresh).not.toHaveBeenCalled();
-    refuse = false;
-    fireEvent.click(jobs.getByRole("button", { name: "Check current job" }));
-    expect(await jobs.findByText("Last confirmed job state")).toBeVisible();
-    expect(requests.slice(-2)).toEqual([
-      ["catalogue", {}],
-      ["/api/job", { workspaceId: "ws", applicationId: "app", jobId }],
-    ]);
-    fireEvent.click(jobs.getByRole("button", { name: "Refresh jobs" }));
-    await jobs.findByRole("button", { name: /^published/ });
-    expect(requests.at(-1)).toEqual([
-      "/api/events",
-      { workspaceId: "ws", applicationId: "app", afterSequence: 0, limit: 100 },
-    ]);
-  },
-);
 
 it("loads older task pages with the visible cursor and preserves the loaded counts", async () => {
   const cursors: number[] = [];
@@ -239,15 +198,18 @@ it("loads older task pages with the visible cursor and preserves the loaded coun
   expect(screen.getByRole("status")).toHaveTextContent(
     "1 task loaded. More tasks are available.",
   );
+  fireEvent.click(
+    screen.getByText("Workload by type", { selector: "summary" }),
+  );
   expect(
     screen.getByRole("region", { name: "Task progress matrix" }),
   ).toHaveAttribute("tabindex", "0");
-  fireEvent.click(screen.getByRole("button", { name: "Next tasks" }));
+  fireEvent.click(screen.getByRole("button", { name: "Load older tasks" }));
   await screen.findByRole("button", { name: older.function });
   expect(
     screen.getByText(/2 matching · 2 loaded · more available/),
   ).toBeVisible();
-  const next = screen.getByRole("button", { name: "Next tasks" });
+  const next = screen.getByRole("button", { name: "Load older tasks" });
   next.focus();
   fireEvent.click(next);
   await waitFor(() => {
@@ -415,13 +377,17 @@ it("refreshes the exact open task from waiting through success and clears it on 
     />,
   );
   expect(
-    await screen.findByText(/Current durable state: Waiting/),
-  ).toBeVisible();
+    await screen.findByRole("region", { name: "Recorded task outcome" }),
+  ).toHaveTextContent("Waiting");
   const refresh = screen.getByRole("button", { name: "Refresh" });
   refresh.focus();
   state = "Succeeded";
   fireEvent.click(refresh);
-  expect(await screen.findByText(/Completed successfully/)).toBeVisible();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("region", { name: "Recorded task outcome" }),
+    ).toHaveTextContent("Succeeded"),
+  );
   expect(refresh).toHaveFocus();
   state = "Denied";
   fireEvent.click(refresh);
@@ -439,6 +405,51 @@ it("refreshes the exact open task from waiting through success and clears it on 
     "/api/tasks",
     "/api/task",
   ]);
+});
+
+it("explains the recorded calculation cause in a scheduled task", async () => {
+  const task = {
+    ...selectionTasks[0],
+    sourceFamily: "ApplicationScheduleOccurrence",
+    function: "schedule.occurrence.run",
+    status: "Failed",
+    progressState: "attention",
+    latestEvent: {
+      status: "Failed",
+      errorCode: "NUMERIC_SEQUENCE_DIVISION_BY_ZERO",
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async (url) =>
+        new Response(
+          JSON.stringify(
+            url === "/api/tasks"
+              ? { tasks: [task], nextSequence: task.sequence, hasMore: false }
+              : task,
+          ),
+        ),
+    ),
+  );
+  render(
+    <Monitor
+      app={monitorApplication}
+      catalog={catalog}
+      targetTaskId={task.taskId}
+    />,
+  );
+  const outcome = await screen.findByRole("region", {
+    name: "Recorded task outcome",
+  });
+  expect(outcome).toHaveTextContent("A calculation divided by zero.");
+  expect(outcome).toHaveTextContent(
+    "Correct the denominator in the rule or its input data",
+  );
+  const code = within(outcome).getByText("NUMERIC_SEQUENCE_DIVISION_BY_ZERO");
+  expect(code).not.toBeVisible();
+  fireEvent.click(within(outcome).getByText("Error code"));
+  expect(code).toBeVisible();
 });
 
 it("puts a recovered task that needs inspection in the attention count and explains receipt recovery", async () => {
@@ -474,7 +485,9 @@ it("puts a recovered task that needs inspection in the attention count and expla
     />,
   );
   expect(
-    await screen.findByRole("button", { name: "Job, attention, 1" }),
+    await screen.findByRole("button", {
+      name: "Background jobs, attention, 1",
+    }),
   ).toBeEnabled();
   expect(
     await screen.findByText(
@@ -701,6 +714,146 @@ function taskListResponse() {
   );
 }
 
+it.each([false, true])(
+  "keeps a dismissed task closed through filters and refresh (StrictMode: %s)",
+  async (strict) => {
+    const reads: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url, init) => {
+        if (url === "/api/tasks") return taskListResponse();
+        const { taskId } = JSON.parse(init.body);
+        reads.push(taskId);
+        return Response.json(
+          selectionTasks.find((task) => task.taskId === taskId),
+        );
+      }),
+    );
+    const monitor = (
+      <Monitor
+        app={monitorApplication}
+        catalog={catalog}
+        targetTaskId="task-one"
+      />
+    );
+    render(strict ? <StrictMode>{monitor}</StrictMode> : monitor);
+    await screen.findByRole("heading", { name: "task-one.calculate" });
+    screen.getByRole("button", { name: "Close task detail" }).focus();
+    fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+    expect(
+      screen.getByRole("searchbox", { name: "Search loaded tasks" }),
+    ).toHaveFocus();
+    const initialReads = [...reads];
+    for (const name of [
+      "Needs attention",
+      "Refresh",
+      "Show all operations",
+      "Refresh",
+    ]) {
+      fireEvent.click(screen.getByRole("button", { name }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("group", { name: "Loaded task counts" }),
+        ).toHaveTextContent("Loaded work2"),
+      );
+      expect(
+        screen.queryByRole("complementary", { name: "Selected task detail" }),
+      ).toBeNull();
+      expect(reads).toEqual(initialReads);
+    }
+    const row = screen.getByRole("button", { name: "task-two.calculate" });
+    row.focus();
+    fireEvent.click(row);
+    await screen.findByRole("heading", { name: "task-two.calculate" });
+    expect(
+      screen.getByRole("button", { name: "Close task detail" }),
+    ).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+    expect(row).toHaveFocus();
+    expect(reads).toEqual([...initialReads, "task-two"]);
+  },
+);
+
+it("retries the current failed task read, including a reference outside the list", async () => {
+  const reads: string[] = [];
+  let fail = true;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      if (url === "/api/tasks") return taskListResponse();
+      const { taskId } = JSON.parse(init.body);
+      reads.push(taskId);
+      if (fail)
+        return Response.json({ error: "TASK_READ_FAILED" }, { status: 500 });
+      return Response.json({
+        ...selectionTasks[0],
+        taskId,
+        function: `${taskId}.calculate`,
+      });
+    }),
+  );
+  render(
+    <Monitor
+      app={monitorApplication}
+      catalog={catalog}
+      targetTaskId="outside-list"
+    />,
+  );
+  await screen.findByRole("alert");
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("heading", { name: "outside-list.calculate" });
+  fail = true;
+  fireEvent.click(screen.getByRole("button", { name: "task-two.calculate" }));
+  await screen.findByRole("alert");
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  fail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("heading", { name: "task-two.calculate" });
+  expect(reads).toEqual([
+    "outside-list",
+    "outside-list",
+    "task-two",
+    "task-two",
+  ]);
+});
+
+it("opens a new reference after dismissing the previous one, including returning to the same task", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      if (url === "/api/tasks") return taskListResponse();
+      const { taskId } = JSON.parse(init.body);
+      reads.push(taskId);
+      return Response.json(
+        selectionTasks.find((task) => task.taskId === taskId),
+      );
+    }),
+  );
+  const props = { app: monitorApplication, catalog };
+  const rendered = render(<Monitor {...props} targetTaskId="task-one" />);
+  await screen.findByRole("heading", { name: "task-one.calculate" });
+  fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+  rendered.rerender(<Monitor {...props} targetTaskId="task-two" />);
+  await screen.findByRole("heading", { name: "task-two.calculate" });
+  fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+  fireEvent.click(screen.getByRole("button", { name: "Needs attention" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("group", { name: "Loaded task counts" }),
+    ).toHaveTextContent("Loaded work2"),
+  );
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  rendered.rerender(<Monitor {...props} targetTaskId="task-one" />);
+  await screen.findByRole("heading", { name: "task-one.calculate" });
+  expect(reads).toEqual(["task-one", "task-two", "task-one"]);
+});
+
 function diagnosticResponse(taskId: string, text: string) {
   return new Response(
     JSON.stringify({
@@ -710,7 +863,7 @@ function diagnosticResponse(taskId: string, text: string) {
         kind: "Worker",
         text,
         totalCharacters: text.length,
-        nextAfterCharacter: text.length,
+        nextCharacter: text.length,
         hasMore: false,
       },
     }),
@@ -725,8 +878,164 @@ it("preserves the bounded application task-list contract", () => {
       afterSequence: 44,
       limit: 100,
       attentionOnly: false,
+      includeCalculationSteps: false,
     },
   );
+});
+
+it.each([
+  ["Show calculation steps", "Hide calculation steps"],
+  ["Needs attention", "Show all operations"],
+])(
+  "keeps focus on %s while its list changes and ignores repeat activation",
+  async (label, changedLabel) => {
+    let finishList!: (value: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finishList = resolve;
+    });
+    const page = { tasks: selectionTasks, nextSequence: 1, hasMore: false };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(page))
+      .mockReturnValue(pending);
+    vi.stubGlobal("fetch", fetch);
+    render(<Monitor app={monitorApplication} catalog={catalog} />);
+    await screen.findByRole("button", { name: "task-one.calculate" });
+    const toggle = screen.getByRole("button", { name: label });
+    toggle.focus();
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(toggle).toHaveAttribute("aria-disabled", "true"),
+    );
+    expect(toggle).not.toBeDisabled();
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAccessibleName(changedLabel);
+    fireEvent.click(toggle);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    await act(async () => finishList(Response.json(page)));
+    await waitFor(() => expect(toggle).not.toHaveAttribute("aria-disabled"));
+    expect(toggle).toHaveFocus();
+    expect(fetch).toHaveBeenCalledTimes(2);
+  },
+);
+
+it("shows primary work, reveals named steps and reads the exact original parent", async () => {
+  const jobId = "a".repeat(32),
+    parentId = "u:" + "b".repeat(32);
+  const parent = {
+    ...selectionTasks[0],
+    taskId: parentId,
+    sequence: 3,
+    sourceFamily: "ApplicationRuleWorkflow",
+    function: "application.rule.run",
+    subject: { kind: "ApplicationRule", id: "Forecast.Revenue" },
+  };
+  const child = {
+    ...selectionTasks[0],
+    taskId: jobId,
+    sequence: 4,
+    sourceFamily: "Job",
+    function: "facts.numeric.transform",
+    relatedCalculation: {
+      taskId: parentId,
+      ruleId: "Forecast.Revenue",
+      stepOrdinal: 21,
+    },
+  };
+  const calls: { url: string; body: Record<string, unknown> }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(init.body);
+      calls.push({ url, body });
+      if (url === "/api/tasks")
+        return Response.json({
+          tasks: body.includeCalculationSteps ? [child, parent] : [parent],
+          nextSequence: 3,
+          hasMore: false,
+        });
+      if (url === "/api/task")
+        return Response.json(body.taskId === jobId ? child : parent);
+      if (url === "/api/job")
+        return Response.json({
+          job_id: jobId,
+          status: "published",
+          receipt_revision: 2,
+        });
+      throw new Error("Unexpected operation " + url);
+    }),
+  );
+  render(<Monitor app={monitorApplication} catalog={catalog} />);
+  await screen.findByRole("button", { name: "Forecast.Revenue" });
+  expect(
+    screen.queryByRole("button", { name: "Forecast.Revenue · Step 21" }),
+  ).toBeNull();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Show calculation steps" }),
+  );
+  const step = await screen.findByRole("button", {
+    name: "Forecast.Revenue · Step 21",
+  });
+  fireEvent.click(step);
+  const panel = await screen.findByRole("complementary", {
+    name: "Selected task detail",
+  });
+  expect(
+    within(panel).getByRole("heading", { name: "Forecast.Revenue · Step 21" }),
+  ).toBeVisible();
+  const open = within(panel).getByRole("button", { name: "Open calculation" });
+  open.focus();
+  fireEvent.click(open);
+  await screen.findByRole("heading", { name: "Forecast.Revenue" });
+  expect(
+    screen.getByRole("button", { name: "Close task detail" }),
+  ).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+  expect(step).toHaveFocus();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Hide calculation steps" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Forecast.Revenue · Step 21" }),
+    ).toBeNull(),
+  );
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  expect(
+    calls
+      .filter((c) => c.url === "/api/tasks")
+      .map((c) => [c.body.afterSequence, c.body.includeCalculationSteps]),
+  ).toEqual([
+    [0, false],
+    [0, true],
+    [0, false],
+  ]);
+  expect(
+    calls.filter((c) => c.url === "/api/task").map((c) => c.body.taskId),
+  ).toEqual([jobId, parentId]);
+  expect(
+    calls.every((c) => ["/api/tasks", "/api/task", "/api/job"].includes(c.url)),
+  ).toBe(true);
+});
+
+it("does not infer a step relationship from missing or invalid step identity", () => {
+  const row = {
+    ...selectionTasks[0],
+    relatedCalculation: {
+      taskId: "parent",
+      ruleId: "Forecast.Revenue",
+      stepOrdinal: 1,
+    },
+  };
+  for (const stepOrdinal of [undefined, null, 0, -1, 501, 1.5, "1"])
+    expect(
+      taskCalculation({
+        ...row,
+        relatedCalculation: { ...row.relatedCalculation, stepOrdinal },
+      }),
+    ).toBeNull();
 });
 
 it("accepts descending visible task cursors and rejects repeated, reversed or unbound continuations", () => {
@@ -828,7 +1137,7 @@ it("merges diagnostic continuations only when exact cursors advance", () => {
       kind: "Worker",
       text: "first",
       totalCharacters: 11,
-      nextAfterCharacter: 5,
+      nextCharacter: 5,
       hasMore: true,
     },
   };
@@ -843,14 +1152,14 @@ it("merges diagnostic continuations only when exact cursors advance", () => {
       kind: "Worker",
       text: "second",
       totalCharacters: 11,
-      nextAfterCharacter: 11,
+      nextCharacter: 11,
       hasMore: false,
     },
   };
   expect(mergeTaskLogPage(first, second)).toMatchObject({
     taskId: "task-1",
     lifecycle: { nextEvent: 2, events: [{ event: 1 }, { event: 2 }] },
-    sourceLog: { text: "firstsecond", nextAfterCharacter: 11 },
+    sourceLog: { text: "firstsecond", nextCharacter: 11 },
   });
   expect(() =>
     mergeTaskLogPage(first, { ...second, taskId: "task-2" }),
@@ -864,7 +1173,7 @@ it("merges diagnostic continuations only when exact cursors advance", () => {
   expect(() =>
     mergeTaskLogPage(first, {
       ...second,
-      sourceLog: { ...second.sourceLog, nextAfterCharacter: 5 },
+      sourceLog: { ...second.sourceLog, nextCharacter: 5 },
     }),
   ).toThrow("Task diagnostic character cursor did not advance.");
   expect(() =>
@@ -884,6 +1193,170 @@ it("merges diagnostic continuations only when exact cursors advance", () => {
       },
     ),
   ).toThrow("Task diagnostic lifecycle is invalid.");
+});
+
+it("uses native Unicode character cursors and rejects gaps, reversed events and false continuations", () => {
+  const first = {
+    taskId: "p:" + "a".repeat(32),
+    lifecycle: {
+      events: [{ event: 1, status: "Accepted" }],
+      nextEvent: 1,
+      hasMore: true,
+    },
+    sourceLog: {
+      kind: "PythonBuild",
+      text: "測😀",
+      totalCharacters: 3,
+      nextCharacter: 2,
+      hasMore: true,
+    },
+  };
+  const next = {
+    ...first,
+    lifecycle: {
+      events: [{ event: 2, status: "Succeeded" }],
+      nextEvent: 2,
+      hasMore: false,
+    },
+    sourceLog: {
+      ...first.sourceLog,
+      text: "終",
+      nextCharacter: 3,
+      hasMore: false,
+    },
+  };
+  expect(mergeTaskLogPage(first, next).sourceLog?.text).toBe("測😀終");
+  expect(
+    mergeTaskLogPage(first, { ...next, sourceLog: null }).sourceLog,
+  ).toBeNull();
+  expect(() =>
+    mergeTaskLogPage(first, {
+      ...next,
+      sourceLog: { ...next.sourceLog, nextCharacter: 4 },
+    }),
+  ).toThrow("character cursor is invalid");
+  expect(() =>
+    mergeTaskLogPage(first, {
+      ...next,
+      lifecycle: { ...next.lifecycle, nextEvent: 3 },
+    }),
+  ).toThrow("event cursor is invalid");
+  expect(() =>
+    mergeTaskLogPage(first, {
+      ...next,
+      lifecycle: { events: [], nextEvent: 1, hasMore: true },
+    }),
+  ).toThrow("event cursor is invalid");
+  expect(() =>
+    mergeTaskLogPage(first, {
+      ...next,
+      lifecycle: {
+        events: [
+          { event: 3, status: "Running" },
+          { event: 2, status: "Running" },
+        ],
+        nextEvent: 3,
+        hasMore: false,
+      },
+    }),
+  ).toThrow("out of order");
+});
+
+it("uses one paged history, opens native diagnostics on demand and clears a newly denied task", async () => {
+  const events = Array.from({ length: 103 }, (_, index) => ({
+    event: index + 1,
+    status: index === 102 ? "Succeeded" : "Running",
+  }));
+  const task = {
+    ...selectionTasks[0],
+    sourceFamily: "PythonBuild",
+    status: "Succeeded",
+    progressState: "succeeded",
+    events: events.slice(0, 100),
+    nextEvent: 100,
+    hasMoreEvents: true,
+    latestEvent: events[102],
+  };
+  let denied = false;
+  const requests: any[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url === "/api/tasks")
+        return Response.json({
+          tasks: [task],
+          nextSequence: task.sequence,
+          hasMore: false,
+        });
+      if (url === "/api/task") return Response.json(task);
+      expect(url).toBe("/api/task-logs");
+      requests.push(body);
+      if (denied)
+        return Response.json({ code: "TASK_UNAVAILABLE" }, { status: 403 });
+      const page = events
+        .filter((event) => event.event > body.afterEvent)
+        .slice(0, 100);
+      return Response.json({
+        taskId: task.taskId,
+        lifecycle: {
+          events: page,
+          nextEvent: page.at(-1)?.event ?? body.afterEvent,
+          hasMore: page.at(-1)?.event !== 103,
+        },
+        sourceLog: {
+          kind: "PythonBuild",
+          text: body.afterCharacter ? "" : "測😀",
+          nextCharacter: 2,
+          totalCharacters: 2,
+          hasMore: false,
+        },
+      });
+    }),
+  );
+  render(<Monitor app={monitorApplication} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: task.function }));
+  const panel = await screen.findByRole("complementary", {
+    name: "Selected task detail",
+  });
+  expect(panel.querySelectorAll(".task-timeline")).toHaveLength(1);
+  expect(panel.querySelectorAll(".current")).toHaveLength(0);
+  expect(requests).toHaveLength(0);
+  expect(screen.queryByRole("columnheader", { name: "Initiator" })).toBeNull();
+  fireEvent.click(
+    within(panel).getByText("Diagnostic log", { selector: "summary" }),
+  );
+  await screen.findByText("測😀");
+  expect(requests).toHaveLength(1);
+  fireEvent.click(within(panel).getByRole("button", { name: "More history" }));
+  await waitFor(() =>
+    expect(panel.querySelectorAll(".task-timeline > li")).toHaveLength(2),
+  );
+  expect(panel.querySelectorAll(".current")).toHaveLength(1);
+  const updates = panel.querySelector(".task-progress-events")!;
+  expect(updates.querySelector("summary")).toHaveTextContent("102 updates");
+  fireEvent.click(updates.querySelector("summary")!);
+  expect(within(updates as HTMLElement).getByText("Event 102")).toBeVisible();
+  expect(requests).toHaveLength(2);
+  expect(requests[1]).toMatchObject({
+    taskId: task.taskId,
+    afterEvent: 100,
+    afterCharacter: 2,
+    eventLimit: 100,
+    characterLimit: 16384,
+  });
+  denied = true;
+  fireEvent.click(
+    within(panel).getByRole("button", { name: "Refresh history and log" }),
+  );
+  await screen.findByRole("alert");
+  expect(screen.queryByText("測😀")).toBeNull();
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("searchbox", { name: "Search loaded tasks" }),
+  ).toHaveFocus();
 });
 
 it("derives a deterministic task-family progress matrix", () => {
@@ -954,23 +1427,10 @@ it("derives a deterministic task-family progress matrix", () => {
   ]);
 });
 
-it("preserves exact job read and confirmed cancellation contracts", () => {
-  const scope = { workspaceId: "ws", applicationId: "app" };
-  expect(jobReadBody(scope, "a".repeat(32))).toEqual({
-    ...scope,
-    jobId: "a".repeat(32),
-  });
-  expect(jobCancelBody(scope, "a".repeat(32))).toEqual({
-    ...scope,
-    jobId: "a".repeat(32),
-    confirmed: true,
-  });
-});
-
 it("renders authoritative task state and its durable timeline", async () => {
   const bodies: unknown[] = [];
   const taskId = serverContracts.taskRead.taskId;
-  const taskName = serverContracts.taskRead.function;
+  const taskName = "Update numeric data";
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -999,8 +1459,11 @@ it("renders authoritative task state and its durable timeline", async () => {
     expect(screen.getByRole("button", { name: taskName })).toBeEnabled(),
   );
   expect(
-    screen.getByRole("table", { name: "Durable application tasks" }),
+    screen.getByRole("table", { name: "Loaded operations" }),
   ).toBeInTheDocument();
+  fireEvent.click(
+    screen.getByText("Workload by type", { selector: "summary" }),
+  );
   expect(
     screen.getByRole("table", { name: "Task progress by work family" }),
   ).toBeInTheDocument();
@@ -1012,9 +1475,11 @@ it("renders authoritative task state and its durable timeline", async () => {
     ).violations,
   ).toEqual([]);
   expect(
-    screen.getByRole("button", { name: "Job, succeeded, 1" }),
+    screen.getByRole("button", { name: "Background jobs, succeeded, 1" }),
   ).toBeEnabled();
-  fireEvent.click(screen.getByRole("button", { name: "Job, succeeded, 1" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Background jobs, succeeded, 1" }),
+  );
   expect(
     screen.getByRole("button", { name: "Clear matrix filter" }),
   ).toBeEnabled();
@@ -1031,10 +1496,10 @@ it("renders authoritative task state and its durable timeline", async () => {
     afterEvent: 0,
     eventLimit: 100,
   });
-  fireEvent.click(screen.getByRole("button", { name: "Read logs" }));
+  fireEvent.click(screen.getByText("Diagnostic log", { selector: "summary" }));
   await waitFor(() =>
     expect(
-      screen.getByText("No source diagnostic characters recorded."),
+      screen.getByText("No source log is available for this task."),
     ).toBeInTheDocument(),
   );
   expect(bodies[2]).toEqual({
@@ -1050,295 +1515,6 @@ it("renders authoritative task state and its durable timeline", async () => {
   expect(
     screen.queryByRole("heading", { name: "Governed controls" }),
   ).not.toBeInTheDocument();
-});
-
-it.each(["legacy", "group_assignments"] as const)(
-  "reads and cancels only an exactly selected authorized job in %s",
-  async (model) => {
-    const bodies: Array<{ url: string; body: Record<string, unknown> }> = [];
-    const id = "a".repeat(32);
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        const url = String(input);
-        const body = JSON.parse(String(init?.body));
-        bodies.push({ url, body });
-        if (url === "/api/tasks")
-          return new Response(
-            JSON.stringify({ tasks: [], nextSequence: 0, hasMore: false }),
-          );
-        if (url === "/api/events")
-          return new Response(
-            JSON.stringify({
-              events: [
-                {
-                  sequence: 1,
-                  job_id: id,
-                  status: "accepted",
-                  occurred_at: "2026-11-13T11:59:00Z",
-                },
-                {
-                  sequence: 2,
-                  job_id: id,
-                  status: "running",
-                  occurred_at: "2026-11-13T12:00:00Z",
-                },
-              ],
-              nextSequence: 2,
-              hasMore: false,
-            }),
-          );
-        if (url === "/api/job")
-          return new Response(
-            JSON.stringify({ job_id: id, status: "running" }),
-          );
-        if (url === "/api/cancel")
-          return new Response(
-            JSON.stringify({ job_id: id, status: "cancel_requested" }),
-          );
-        return new Response("{}", { status: 404 });
-      }),
-    );
-    render(
-      <Monitor
-        app={{
-          workspaceId: "ws",
-          applicationId: "app",
-          name: "Plan",
-          status: "active",
-        }}
-        catalog={
-          model === "legacy"
-            ? catalog
-            : {
-                ...catalog,
-                applicationAccess: {
-                  role: "Assigned",
-                  workspaceAdministrator: false,
-                  authorizationModel: model,
-                },
-                ownedJobOperations: ["read", "events", "cancel"],
-              }
-        }
-      />,
-    );
-    if (model === "legacy") {
-      await screen.findByText("No visible durable tasks for this application.");
-    } else {
-      expect(
-        screen.getByRole("heading", { name: "My numeric jobs" }),
-      ).toBeVisible();
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Show jobs" }));
-    expect(screen.queryByLabelText("Typed V2 program")).not.toBeInTheDocument();
-    const jobChoice = await screen.findByRole("button", { name: /running/i });
-    expect(
-      screen.queryByRole("button", { name: /accepted/i }),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText(id)).not.toBeInTheDocument();
-    fireEvent.click(jobChoice);
-    await waitFor(() =>
-      expect(screen.getByText("running")).toBeInTheDocument(),
-    );
-    fireEvent.click(
-      screen.getByLabelText("I reviewed cancellation of this current job."),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "Request cancellation" }),
-    );
-    await waitFor(() =>
-      expect(screen.getByText("cancel_requested")).toBeInTheDocument(),
-    );
-    expect(bodies).toContainEqual({
-      url: "/api/cancel",
-      body: jobCancelBody({ workspaceId: "ws", applicationId: "app" }, id),
-    });
-    if (model === "group_assignments") {
-      expect(bodies.map(({ url }) => url)).toEqual([
-        "/api/events",
-        "/api/job",
-        "/api/cancel",
-      ]);
-    }
-  },
-);
-
-it.each([
-  ["cancel_requested", 503, false],
-  ["published", 200, false],
-  ["running", 403, true],
-  ["running", 429, false],
-  ["running", 403, false],
-] as const)(
-  "requires a fresh exact read before showing %s after cancellation returned %i (retryable %s)",
-  async (reading, status, retryable) => {
-    const id = "a".repeat(32);
-    const other = "b".repeat(32);
-    const traffic: Array<{ url: unknown; body: unknown }> = [];
-    let reads = 0;
-    const fetch = vi.fn(async (url, init) => {
-      traffic.push({ url, body: JSON.parse(String(init.body)) });
-      if (url === "/api/tasks")
-        return Response.json({ tasks: [], nextSequence: 0, hasMore: false });
-      if (url === "/api/events")
-        return Response.json({
-          events: [{ sequence: 1, job_id: id, status: "running" }],
-          nextSequence: 1,
-          hasMore: false,
-        });
-      if (url === "/api/cancel")
-        return status === 200
-          ? Response.json({ jobId: other, status: "cancelled" })
-          : Response.json({ code: "JOB_UNAVAILABLE", retryable }, { status });
-      if (url === "/api/job") {
-        reads += 1;
-        if (reads === 1)
-          return Response.json({ job_id: id, status: "running" });
-        if (reads === 2)
-          return Response.json({
-            job_id: other,
-            status: "published",
-            receipt_revision: 9,
-          });
-        return Response.json({
-          job_id: id,
-          status: reading,
-          ...(reading === "published" ? { receipt_revision: 9 } : {}),
-        });
-      }
-      throw new Error("Unexpected route");
-    });
-    vi.stubGlobal("fetch", fetch);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const refreshAccess = vi.fn(async () => catalog);
-    render(
-      <Monitor
-        app={monitorApplication}
-        catalog={catalog}
-        onRefreshCatalog={refreshAccess}
-      />,
-    );
-    const console = within(
-      screen.getByRole("region", { name: "Background jobs" }),
-    );
-    fireEvent.click(console.getByRole("button", { name: "Show jobs" }));
-    fireEvent.click(await console.findByRole("button", { name: /running/i }));
-    const review = () =>
-      console.getByRole("checkbox", {
-        name: "I reviewed cancellation of this current job.",
-      });
-    const request = () =>
-      console.getByRole("button", { name: "Request cancellation" });
-    await waitFor(() => expect(review()).toBeEnabled());
-    fireEvent.click(review());
-    request().focus();
-    fireEvent.click(request());
-    const refused = status === 403 && !retryable;
-    expect(
-      await console.findByText(
-        refused
-          ? "Cancellation was refused. Check the current job before requesting cancellation again."
-          : "Cancellation outcome unconfirmed. Check the current job before requesting cancellation again.",
-      ),
-    ).toBeVisible();
-    const check = console.getByRole("button", { name: "Check current job" });
-    expect(check).toHaveFocus();
-    expect(review()).not.toBeChecked();
-    expect(request()).toBeDisabled();
-    fireEvent.click(request());
-    expect(traffic.filter(({ url }) => url === "/api/cancel")).toHaveLength(1);
-    fireEvent.click(check);
-    expect(await console.findByRole("alert")).toHaveTextContent(
-      "The response does not match the requested job.",
-    );
-    expect(
-      console.queryByRole("button", { name: "View publication outcome" }),
-    ).not.toBeInTheDocument();
-    expect(request()).toBeDisabled();
-    fireEvent.click(check);
-    const state = await console.findByText("Last confirmed job state");
-    expect(state.parentElement).toHaveTextContent(reading);
-    expect(review()).not.toBeChecked();
-    expect(request()).toBeDisabled();
-    if (reading === "running") {
-      fireEvent.click(review());
-      expect(request()).toBeEnabled();
-    } else if (reading === "published") {
-      expect(
-        console.getByRole("button", { name: "View publication outcome" }),
-      ).toBeEnabled();
-    } else {
-      expect(
-        console.getByText(
-          "Cancellation requested. Check the job again to confirm its final state.",
-        ),
-      ).toBeVisible();
-      expect(review()).toBeDisabled();
-    }
-    expect(
-      traffic.filter(({ url }) => url === "/api/job").map(({ body }) => body),
-    ).toEqual(
-      Array(3).fill(
-        jobReadBody({ workspaceId: "ws", applicationId: "app" }, id),
-      ),
-    );
-    expect(confirm).toHaveBeenCalledOnce();
-    expect(refreshAccess).toHaveBeenCalledTimes(status === 403 ? 1 : 0);
-    confirm.mockRestore();
-  },
-);
-
-it("uses only the current job's durable worker retry schedule and attempt limit", async () => {
-  const id = "c".repeat(32);
-  const retryAt = "2026-11-23T04:00:05.20+00:00";
-  let reads = 0;
-  const fetch = vi.fn(async (url) => {
-    if (url === "/api/tasks")
-      return Response.json({ tasks: [], nextSequence: 0, hasMore: false });
-    if (url === "/api/events")
-      return Response.json({
-        events: [{ sequence: 1, job_id: id, status: "running" }],
-        nextSequence: 1,
-        hasMore: false,
-      });
-    if (url === "/api/job")
-      return Response.json(
-        ++reads === 1
-          ? { job_id: id, status: "ready", next_attempt_at: retryAt }
-          : {
-              job_id: id,
-              status: "failed",
-              error_code: "RETRY_LIMIT",
-              receipt_revision: 9,
-            },
-      );
-    throw new Error("Unexpected route");
-  });
-  vi.stubGlobal("fetch", fetch);
-  render(<Monitor app={monitorApplication} catalog={catalog} />);
-  const jobs = within(screen.getByRole("region", { name: "Background jobs" }));
-  fireEvent.click(jobs.getByRole("button", { name: "Show jobs" }));
-  fireEvent.click(await jobs.findByRole("button", { name: /running/i }));
-  expect(
-    (
-      await jobs.findByText(/same job is eligible for another worker attempt/)
-    ).querySelector("time"),
-  ).toHaveAttribute("datetime", retryAt);
-  fireEvent.click(jobs.getByRole("button", { name: "Check current job" }));
-  expect(await jobs.findByText(/reached its worker retry limit/)).toBeVisible();
-  expect(
-    jobs.queryByText(/eligible for another worker attempt/),
-  ).not.toBeInTheDocument();
-  expect(
-    jobs.queryByRole("button", { name: "View publication outcome" }),
-  ).not.toBeInTheDocument();
-  expect(
-    jobs.getByRole("button", { name: "Request cancellation" }),
-  ).toBeDisabled();
-  expect(fetch.mock.calls.filter(([url]) => url === "/api/job")).toHaveLength(
-    2,
-  );
 });
 
 it("keeps diagnostics with their selected task when an older read finishes late", async () => {
@@ -1370,11 +1546,14 @@ it("keeps diagnostics with their selected task when an older read finishes late"
   fireEvent.click(
     await screen.findByRole("button", { name: "task-one.calculate" }),
   );
-  fireEvent.click(await screen.findByRole("button", { name: "Read logs" }));
+  fireEvent.click(
+    await screen.findByText("Diagnostic log", { selector: "summary" }),
+  );
+  await waitFor(() => expect(oldSignal).toBeDefined());
   fireEvent.click(screen.getByRole("button", { name: "task-two.calculate" }));
   await screen.findByRole("heading", { name: "task-two.calculate" });
   expect(oldSignal?.aborted).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Read logs" }));
+  fireEvent.click(screen.getByText("Diagnostic log", { selector: "summary" }));
   await screen.findByText("Current task diagnostics");
   await act(async () =>
     finishOldLog(diagnosticResponse("task-one", "Obsolete diagnostics")),
@@ -1469,7 +1648,7 @@ it.each(["PythonWorkflow", "ApplicationRuleWorkflow"])(
     expect(
       screen.getByText(/Cancellation recovery is paused/),
     ).toHaveTextContent(
-      "remaining units include unstarted, cancelled or unresolved work",
+      "A step without a recorded result may still have changed data",
     );
     expect(
       screen.getByText(/Cancellation recovery is paused/),
@@ -1633,13 +1812,20 @@ it("uses the same server progress state for the headline, matrix and task detail
     ),
   );
   render(<Monitor app={monitorApplication} catalog={catalog} />);
-  await screen.findByRole("button", { name: "Job, succeeded, 1" });
+  await screen.findByRole("button", { name: "Background jobs, succeeded, 1" });
   const counts = screen.getByRole("group", { name: "Loaded task counts" });
   expect(within(counts).getByText("Succeeded").parentElement).toHaveTextContent(
     "Succeeded1",
   );
   fireEvent.click(screen.getByRole("button", { name: task.function }));
-  expect(await screen.findByText(/Completed successfully/)).toBeVisible();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("region", { name: "Recorded task outcome" }),
+    ).toHaveTextContent("Published"),
+  );
+  expect(
+    screen.getByRole("region", { name: "Recorded task outcome" }),
+  ).toHaveClass("succeeded");
 });
 
 it.each([
@@ -1750,3 +1936,263 @@ it.each([
     ).not.toBeInTheDocument();
   },
 );
+
+it("finds an exact operation reference or source identity without requiring its function name", async () => {
+  const tasks = selectionTasks.map((task, index) => ({
+    ...task,
+    sourceId: index ? "regional-personnel-adjustments" : "regional-personnel",
+  }));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ tasks, nextSequence: 1, hasMore: false }),
+        ),
+    ),
+  );
+  render(<Monitor app={monitorApplication} catalog={catalog} />);
+  await screen.findByRole("button", { name: "task-one.calculate" });
+  const search = screen.getByRole("searchbox", { name: "Search loaded tasks" });
+  fireEvent.change(search, { target: { value: "task-two" } });
+  expect(
+    screen.queryByRole("button", { name: "task-one.calculate" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "task-two.calculate" }),
+  ).toBeVisible();
+  fireEvent.change(search, {
+    target: { value: "regional-personnel-adjustments" },
+  });
+  expect(
+    screen.queryByRole("button", { name: "task-one.calculate" }),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "task-two.calculate" }),
+  ).toBeVisible();
+});
+
+it.each([false, true])(
+  "opens the server-linked calculation and handles lost access (%s)",
+  async (denied) => {
+    const calls: { url: string; taskId?: string }[] = [];
+    const parent = {
+      ...selectionTasks[0],
+      taskId: "schedule-parent",
+      sourceFamily: "ApplicationScheduleOccurrence",
+      function: "schedule.occurrence.run",
+      subject: { kind: "ApplicationSchedule", id: "Daily.Forecast" },
+      relatedCalculation: {
+        taskId: "exact-child-task",
+        ruleId: "Forecast.Revenue",
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push({ url, taskId: body.taskId });
+        if (url === "/api/tasks")
+          return Response.json({
+            tasks: [parent],
+            nextSequence: 2,
+            hasMore: false,
+          });
+        if (body.taskId === "exact-child-task")
+          return denied
+            ? Response.json({ code: "TASK_UNAVAILABLE" }, { status: 400 })
+            : Response.json({
+                ...selectionTasks[1],
+                taskId: "exact-child-task",
+                sourceFamily: "ApplicationRuleWorkflow",
+                function: "application.rule.run",
+                subject: { kind: "ApplicationRule", id: "Forecast.Revenue" },
+              });
+        return Response.json(parent);
+      }),
+    );
+    render(<Monitor app={monitorApplication} catalog={catalog} />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Daily.Forecast" }),
+    );
+    const open = await screen.findByRole("button", {
+      name: "Open calculation",
+    });
+    open.focus();
+    fireEvent.click(open);
+    if (denied) {
+      await screen.findByText(/TASK_UNAVAILABLE/);
+      expect(
+        screen.queryByRole("complementary", { name: "Selected task detail" }),
+      ).toBeNull();
+    } else {
+      await screen.findByRole("heading", { name: "Forecast.Revenue" });
+      expect(
+        screen.getByRole("button", { name: "Close task detail" }),
+      ).toHaveFocus();
+    }
+    expect(calls).toEqual([
+      { url: "/api/tasks", taskId: undefined },
+      { url: "/api/task", taskId: "schedule-parent" },
+      { url: "/api/task", taskId: "exact-child-task" },
+    ]);
+  },
+);
+
+it("refreshes a calculation task without losing its selected step page or receipt", async () => {
+  const { ruleValueDigest } = await import("./application-rule-run");
+  const workflowId = "c".repeat(32),
+    taskId = `u:${workflowId}`;
+  const bindings = {},
+    bindingDigest = await ruleValueDigest(bindings);
+  let failRead = false;
+  let committed = 21,
+    updatedAt = "2026-12-03T10:00:00Z",
+    runReads = 0,
+    receiptReads = 0;
+  const task = () => ({
+    ...selectionTasks[0],
+    taskId,
+    sourceId: workflowId,
+    sourceFamily: "ApplicationRuleWorkflow",
+    function: "application.rule.run",
+    subject: { kind: "ApplicationRule", id: "forecast-review" },
+    updatedAt,
+  });
+  const job = (ordinal: number) => ordinal.toString(16).padStart(32, "0");
+  const run = () => ({
+    workflowId,
+    ruleId: "forecast-review",
+    stateToken: "a".repeat(64),
+    planDigest: "b".repeat(64),
+    status: "running",
+    unitCount: 25,
+    committedUnits: committed,
+    remainingUnits: 25 - committed,
+    checkpoints: Array.from({ length: committed }, (_, i) => ({
+      ordinal: i + 1,
+      jobId: job(i + 1),
+      committed: true,
+      receiptId: job(i + 1),
+    })),
+    bindings,
+    bindingDigest,
+    argumentsDigest: "d".repeat(64),
+    sealedPlanDigest: "b".repeat(64),
+    publishedRule: {
+      ruleId: "forecast-review",
+      stateToken: "a".repeat(64),
+      programDigest: "e".repeat(64),
+    },
+    freshness: { current: true, staleReasons: [] },
+    lineageComplete: false,
+    lineage: Array.from({ length: 25 }, (_, i) => ({
+      ordinal: i + 1,
+      unitName: `Calculate-${i + 1}`,
+      function: "facts.numeric.transform",
+      jobId: i < committed ? job(i + 1) : null,
+      jobStatus: i < committed ? "published" : "not_admitted",
+      committed: i < committed,
+      receiptId: i < committed ? job(i + 1) : null,
+      receiptRevision: i < committed ? i + 1 : null,
+      errorCode: null,
+    })),
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      if (url === "/api/tasks")
+        return Response.json({
+          tasks: [task()],
+          nextSequence: 2,
+          hasMore: false,
+        });
+      if (url === "/api/task") return Response.json(task());
+      const program = JSON.parse(init.body).program;
+      if (program.function === "application.rule.run.read") {
+        runReads++;
+        if (failRead)
+          return Response.json(
+            { code: "TASK_RESULT_READ_INTERRUPTED" },
+            { status: 503 },
+          );
+        return Response.json({ result: run() });
+      }
+      if (program.function === "application.operation.receipt.read") {
+        receiptReads++;
+        return Response.json({
+          result: {
+            operationId: program.arguments.operationId,
+            commandDigest: "f".repeat(64),
+            actorId: "planner",
+            committedRevision: 21,
+            committedAt: "2026-12-03T10:00:00Z",
+            outcome: {
+              function: "facts.numeric.transform",
+              status: "published",
+              changedCount: 1,
+            },
+          },
+        });
+      }
+      throw new Error(`Unexpected request ${url}`);
+    }),
+  );
+  render(
+    <Monitor
+      app={monitorApplication}
+      catalog={{
+        ...catalog,
+        functions: {
+          "application.rule.run.read": {},
+          "application.operation.receipt.read": {},
+        },
+      }}
+      targetTaskId={taskId}
+    />,
+  );
+  await screen.findByText("21 of 25 steps published");
+  fireEvent.click(screen.getByRole("button", { name: "Next steps" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "View result for step 21" }),
+  );
+  const receipt = await screen.findByRole("region", { name: "Step result" });
+  await within(receipt).findByText("Activity outcome loaded.");
+  committed = 22;
+  updatedAt = "2026-12-03T10:01:00Z";
+  const refresh = screen.getByRole("button", { name: "Refresh" });
+  refresh.focus();
+  fireEvent.click(refresh);
+  await screen.findByText("22 of 25 steps published");
+  expect(screen.getByText("Steps 21–25 of 25")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Step result" })).toBe(receipt);
+  expect(refresh).toHaveFocus();
+  expect(runReads).toBe(2);
+  expect(receiptReads).toBe(1);
+  // Explicit refresh still rereads the result when the task timestamp is unchanged.
+  fireEvent.click(refresh);
+  await waitFor(() => expect(runReads).toBe(3));
+  expect(screen.getByText("Steps 21–25 of 25")).toBeVisible();
+  expect(screen.getByRole("region", { name: "Step result" })).toBe(receipt);
+  await waitFor(() =>
+    expect(screen.queryByText("Updating rule result…")).not.toBeInTheDocument(),
+  );
+  failRead = true;
+  fireEvent.click(refresh);
+  const retry = await screen.findByRole("button", {
+    name: "Retry rule details",
+  });
+  expect(
+    screen.queryByRole("region", { name: "Step result" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("table", { name: "Execution steps" }),
+  ).not.toBeInTheDocument();
+  failRead = false;
+  retry.focus();
+  fireEvent.click(retry);
+  await screen.findByText("22 of 25 steps published");
+  expect(screen.getByText("Steps 21–25 of 25")).toBeVisible();
+  expect(screen.getByRole("heading", { name: "Run details" })).toHaveFocus();
+  expect(runReads).toBe(5);
+});

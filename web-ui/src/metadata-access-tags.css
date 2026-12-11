@@ -1,0 +1,205 @@
+.metadata-access-tags {
+  min-width: 0;
+  container-type: inline-size;
+}
+.access-tag-explanation {
+  margin: 0 0 10px;
+  color: #495974;
+  line-height: 1.5;
+}
+.access-tag-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  padding: 9px 12px;
+  background: #edf2f9;
+  border-block: 1px solid #ccd7e6;
+}
+.access-tag-explanation summary {
+  cursor: pointer;
+}
+.access-tag-explanation p {
+  margin: 6px 0;
+}
+.access-tag-summary span:last-child:not(:nth-child(2)) {
+  color: #804100;
+}
+.access-tag-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: end;
+  margin: 12px 0 8px;
+}
+.access-tag-tools > label {
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+}
+.access-tag-tools input {
+  width: 100%;
+  box-sizing: border-box;
+}
+.access-tag-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.access-tag-filters button {
+  min-height: 34px;
+  padding: 6px 10px;
+}
+.access-tag-filters button[aria-pressed="true"] {
+  border-color: #496ba3;
+  background: #e8effb;
+  color: #173c79;
+}
+.access-tag-table-scroll {
+  max-height: 340px;
+  overflow: auto;
+  scroll-padding-block-start: calc(1.5em + 22px);
+  border: 1px solid #ccd7e6;
+  border-radius: 4px;
+}
+.access-tag-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.access-tag-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 9px 10px;
+  background: #edf2f9;
+  border-bottom: 1px solid #bccbe0;
+  text-align: left;
+  color: #344762;
+  text-transform: none;
+  letter-spacing: normal;
+}
+.access-tag-table thead th:not(:first-child) {
+  width: 68px;
+  text-align: center;
+}
+.access-tag-table .access-tag-meaning {
+  display: none;
+}
+@container (min-width: 780px) {
+  .access-tag-table thead th:first-child {
+    width: 42%;
+  }
+  .access-tag-table .access-tag-meaning {
+    display: table-cell;
+    text-align: left;
+    width: auto;
+  }
+  .access-tag-table thead th.access-tag-meaning {
+    width: auto;
+    text-align: left;
+  }
+  .access-tag-table tbody .access-tag-meaning {
+    color: #495974;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+}
+.access-tag-table tbody :is(th, td) {
+  padding: 9px 10px;
+  border-bottom: 1px solid #dce3ed;
+  vertical-align: middle;
+  background: #fff;
+}
+.access-tag-table tbody tr:last-child :is(th, td) {
+  border-bottom: 0;
+}
+.access-tag-table tbody th {
+  text-align: left;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.access-tag-table tbody th strong {
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.45;
+  display: block;
+}
+.access-tag-table tbody th :is(code, small) {
+  display: block;
+  margin-top: 3px;
+  color: #54647c;
+  font-size: 12px;
+}
+.access-tag-table tbody td {
+  text-align: center;
+}
+.access-tag-table tbody td label {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 3px;
+  min-height: 28px;
+}
+.access-tag-table input[type="checkbox"] {
+  margin: 0;
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+.access-tag-table tbody td[data-change] {
+  background: #fff4e6;
+}
+.access-tag-table tbody td small {
+  color: #804100;
+  font-size: 12px;
+}
+.access-tag-empty {
+  margin: 12px;
+}
+.access-tag-count {
+  margin: 7px 0;
+  color: #54647c;
+  font-size: 12px;
+}
+.access-tag-technical {
+  margin-top: 10px;
+  border-top: 1px solid #dce3ed;
+  padding-top: 9px;
+}
+.access-tag-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+.access-tag-pages > span {
+  margin-right: auto;
+}
+.access-tag-pages button {
+  font-size: 12px;
+  min-height: 32px;
+}
+.access-tag-technical summary {
+  cursor: pointer;
+  color: #365c94;
+  padding-block: 3px;
+}
+.access-tag-technical textarea {
+  margin-top: 5px;
+}
+.access-tag-technical code {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 500px) {
+  .access-tag-table thead th:not(:first-child) {
+    width: 48px;
+  }
+  .access-tag-table :is(th, td) {
+    padding-inline: 6px !important;
+  }
+}

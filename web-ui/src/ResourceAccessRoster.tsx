@@ -1,5 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { canonicalJson, readProgram, readSecurityProgram } from "./api";
+import {
+  ApiError,
+  canonicalJson,
+  readProgram,
+  readSecurityProgram,
+} from "./api";
+import "./resource-access-workspace.css";
+import { authorizationActionLabel } from "./authorization-display";
 import { validWorkflowDuties } from "./authorization-config";
 import type { ApplicationSummary } from "./types";
 
@@ -162,49 +169,170 @@ function validPage(
         data.nextCursor === null))
   );
 }
-function Sources({ rows }: { rows: Origin[] }) {
-  return (
-    <ul aria-label="Matching assignments">
-      {rows.map((o) => (
-        <li key={JSON.stringify([o.assignmentId, o.action, o.scopeId])}>
-          {o.action} · role <code>{o.roleId}</code> (revision {o.roleRevision})
-          · scope <code>{o.scopeId}</code> (revision {o.scopeRevision}) ·
-          assignment <code>{o.assignmentId}</code> (revision{" "}
-          {o.assignmentRevision})
-          {o.workflowDuties !== undefined && (
-            <div>
-              Linked planning duties · {o.workflowDuties.join(", ") || "none"}
-            </div>
-          )}
-        </li>
-      ))}
-    </ul>
+export function ResourceAssignmentSources({
+  rows,
+  showGroups = false,
+}: {
+  rows: (Omit<Origin, "roleRevision"> & { roleRevision?: number })[];
+  showGroups?: boolean;
+}) {
+  return rows.length ? (
+    <table
+      role="table"
+      className="resource-access-table"
+      aria-label="Matching assignments"
+    >
+      <thead>
+        <tr>
+          {showGroups && <th scope="col">Group</th>}
+          <th scope="col">Permission and role</th>
+          <th scope="col">Scope</th>
+          <th scope="col">Assignment</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((o) => (
+          <tr key={JSON.stringify([o.assignmentId, o.action, o.scopeId])}>
+            {showGroups && (
+              <td data-label="Group">
+                <code>{o.groupId}</code>
+              </td>
+            )}
+            <td data-label="Permission and role">
+              <strong>{authorizationActionLabel(o.action)}</strong>
+              <code>{o.roleId}</code>
+              {o.workflowDuties !== undefined && (
+                <div>
+                  Linked planning duties ·{" "}
+                  {o.workflowDuties.join(", ") || "none"}
+                </div>
+              )}
+            </td>
+            <td data-label="Scope">
+              <code>{o.scopeId}</code>
+            </td>
+            <td data-label="Assignment">
+              <code>{o.assignmentId}</code>
+              <details>
+                <summary>Revisions</summary>
+                <dl>
+                  {o.roleRevision !== undefined && (
+                    <>
+                      <dt>Role</dt>
+                      <dd>{o.roleRevision}</dd>
+                    </>
+                  )}
+                  <dt>Scope</dt>
+                  <dd>{o.scopeRevision}</dd>
+                  <dt>Assignment</dt>
+                  <dd>{o.assignmentRevision}</dd>
+                  <dt>Action identifier</dt>
+                  <dd>
+                    <code>{o.action}</code>
+                  </dd>
+                </dl>
+              </details>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  ) : (
+    <p>No matching assignments on this page.</p>
   );
 }
-export function ResourceAccessRoster({
-  app,
-  resource,
-  revision,
-}: {
+type RosterProps = {
   app: ApplicationSummary;
   resource: Resource;
   revision: number;
-}) {
-  const [page, setPage] = useState<Review | null>(null);
+};
+type ResourceNavigation = {
+  collection: Collection;
+  people: string[];
+  groups: string[];
+  source: { groupId: string; name: string; cursors: string[] } | null;
+};
+const initialResourceNavigation = (): ResourceNavigation => ({
+  collection: "people",
+  people: [""],
+  groups: [""],
+  source: null,
+});
+function resourceCursors(position: ResourceNavigation) {
+  return position.collection === "origins"
+    ? position.source?.cursors || [""]
+    : position[position.collection];
+}
+export function ResourceAccessRoster(props: RosterProps) {
+  return (
+    <CurrentResourceRoster
+      key={canonicalJson([
+        props.app.workspaceId,
+        props.app.applicationId,
+        props.revision,
+        props.resource,
+      ])}
+      {...props}
+    />
+  );
+}
+function CurrentResourceRoster({ app, resource, revision }: RosterProps) {
+  const [readResult, setReadResult] = useState<{
+    owner: AbortController;
+    page: Review | null;
+    error: string;
+  } | null>(null);
+  const page = readResult?.page ?? null;
+  const error = readResult?.error ?? "";
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [navigation, setNavigation] = useState(initialResourceNavigation);
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
+  const readFocus = useRef<{
+    owner: AbortController;
+    target: "results" | { groupId: string };
+  } | null>(null);
+  const workspace = useRef<HTMLElement>(null);
+  const resultsHeading = useRef<HTMLHeadingElement>(null);
+  const errorMessage = useRef<HTMLParagraphElement>(null);
+  const groupButtons = useRef(new Map<string, HTMLButtonElement>());
+  useEffect(() => {
+    void load(initialResourceNavigation());
+    return () => request.current?.abort();
+  }, []);
+  useEffect(() => {
+    const intent = readFocus.current;
+    if (
+      intent &&
+      readResult?.owner === intent.owner &&
+      request.current === intent.owner &&
+      !intent.owner.signal.aborted
+    ) {
+      const target = intent.target;
+      const group =
+        target !== "results" && page?.collection === "groups"
+          ? groupButtons.current.get(target.groupId)
+          : null;
+      (error
+        ? errorMessage.current
+        : group || resultsHeading.current || workspace.current
+      )?.focus();
+      if (readFocus.current === intent) readFocus.current = null;
+    }
+  }, [readResult]);
   async function load(
-    collection: Collection,
-    groupId?: string,
-    cursor?: string,
+    next: ResourceNavigation,
+    focus: "results" | { groupId: string } | null = null,
   ) {
     request.current?.abort();
     const current = new AbortController();
     request.current = current;
-    setPage(null);
-    setError("");
+    const collection = next.collection;
+    const groupId = collection === "origins" ? next.source?.groupId : undefined;
+    const cursors = resourceCursors(next),
+      cursor = cursors.at(-1);
+    readFocus.current = focus ? { owner: current, target: focus } : null;
+    setNavigation(next);
+    setReadResult(null);
     setBusy(true);
     try {
       const data = await readSecurityProgram<Review>(
@@ -223,33 +351,116 @@ export function ResourceAccessRoster({
       if (current.signal.aborted) return;
       if (
         !validPage(data, app, resource, collection, groupId) ||
-        (cursor && cursor === data.nextCursor)
+        (data.nextCursor && cursors.includes(data.nextCursor))
       )
         throw new Error("Invalid page");
-      setPage(data);
-    } catch {
-      if (!current.signal.aborted)
-        setError(
-          "The resource access review is unavailable or has changed. Select people or groups to read it again.",
-        );
+      setReadResult({ owner: current, page: data, error: "" });
+    } catch (reason) {
+      if (current.signal.aborted) return;
+      if (
+        reason instanceof ApiError &&
+        reason.code === "APPLICATION_RESOURCE_ACCESS_CURSOR_STALE"
+      ) {
+        setNavigation({
+          ...initialResourceNavigation(),
+          collection,
+          source: next.source ? { ...next.source, cursors: [""] } : null,
+        });
+        setReadResult({
+          owner: current,
+          page: null,
+          error:
+            "These access results changed or expired. Retry to read the first current page.",
+        });
+      } else
+        setReadResult({
+          owner: current,
+          page: null,
+          error:
+            "The resource access review is unavailable or has changed. Retry to read current assignments.",
+        });
     } finally {
       if (!current.signal.aborted) setBusy(false);
     }
   }
+  const collection = navigation.collection;
+  const cursors = resourceCursors(navigation);
+  const pageLabel =
+    collection === "origins" ? "assignment sources" : collection;
+  function changePage(nextCursors: string[]) {
+    void load(
+      collection === "origins"
+        ? {
+            ...navigation,
+            source: navigation.source
+              ? { ...navigation.source, cursors: nextCursors }
+              : null,
+          }
+        : { ...navigation, [collection]: nextCursors },
+      "results",
+    );
+  }
   return (
-    <section aria-label="Resource access roster">
-      <h4>Who has access to this resource?</h4>
-      <button type="button" onClick={() => void load("people")}>
-        Show entitled people
-      </button>{" "}
-      <button type="button" onClick={() => void load("groups")}>
-        Show granting groups
-      </button>
+    <section
+      className="resource-access-workspace"
+      aria-label="Resource access roster"
+      ref={workspace}
+      tabIndex={-1}
+    >
+      <div className="resource-access-toolbar">
+        <nav
+          className="access-investigation-nav"
+          aria-label="Resource access results"
+        >
+          <button
+            type="button"
+            aria-current={collection === "people" ? "page" : undefined}
+            onClick={() => {
+              void load({ ...navigation, collection: "people" });
+            }}
+          >
+            People
+          </button>
+          <button
+            type="button"
+            aria-current={collection !== "people" ? "page" : undefined}
+            onClick={() => {
+              void load({ ...navigation, collection: "groups" });
+            }}
+          >
+            Granting groups
+          </button>
+        </nav>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void load(navigation)}
+        >
+          {error ? "Retry access results" : "Refresh access results"}
+        </button>
+      </div>
+      {collection === "origins" && navigation.source && (
+        <button
+          type="button"
+          onClick={() => {
+            void load(
+              { ...navigation, collection: "groups" },
+              { groupId: navigation.source!.groupId },
+            );
+          }}
+        >
+          Back to granting groups
+        </button>
+      )}
       {busy && <p role="status">Reading current assignments…</p>}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" ref={errorMessage} tabIndex={-1}>
+          {error}
+        </p>
+      )}
       {page && (
         <>
-          <p>
+          <p className="resource-access-asof">
             As of{" "}
             <time dateTime={page.asOf}>
               {new Date(page.asOf).toLocaleString()}
@@ -273,27 +484,69 @@ export function ResourceAccessRoster({
               )}
               {page.collection === "people" && (
                 <>
-                  <h5>People with an effective assignment</h5>
-                  {page.people.length > 0 ? (
-                    <ul>
-                      {page.people.map((p) => (
-                        <li key={p.subjectId}>
-                          <strong>
-                            {p.displayName || p.username || p.subjectId}
-                          </strong>{" "}
-                          · <code>{p.subjectId}</code>
-                          <div>
-                            Resource grant from {p.grantingGroupIds.join(", ")}
-                          </div>
-                          <div>
-                            Application entry from {p.entryGroupIds.join(", ")}
-                          </div>
-                          {p.businessState && (
-                            <div>{personalLabels[p.businessState]}</div>
+                  <h4 ref={resultsHeading} tabIndex={-1}>
+                    People with access
+                  </h4>
+                  {page.people.length ? (
+                    <table
+                      role="table"
+                      className="resource-access-table"
+                      aria-label="People with resource access"
+                    >
+                      <thead>
+                        <tr>
+                          <th scope="col">Person</th>
+                          <th scope="col">Resource grant groups</th>
+                          <th scope="col">Application entry groups</th>
+                          {page.action === "facts.write" && (
+                            <th scope="col">Planning state</th>
                           )}
-                        </li>
-                      ))}
-                    </ul>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {page.people.map((p) => (
+                          <tr key={p.subjectId}>
+                            <th scope="row">
+                              <details className="resource-person-identity">
+                                <summary>
+                                  <strong>
+                                    {p.displayName || p.username || p.subjectId}
+                                  </strong>
+                                </summary>
+                                <code>{p.subjectId}</code>
+                              </details>
+                              {p.username && (
+                                <span className="resource-access-secondary">
+                                  {p.username}
+                                </span>
+                              )}
+                            </th>
+                            <td data-label="Resource grant groups">
+                              {p.grantingGroupIds.map((id) => (
+                                <code key={id}>{id}</code>
+                              ))}
+                            </td>
+                            <td data-label="Application entry groups">
+                              {p.entryGroupIds.map((id) => (
+                                <code key={id}>{id}</code>
+                              ))}
+                            </td>
+                            {page.action === "facts.write" && (
+                              <td data-label="Planning state">
+                                {
+                                  personalLabels[
+                                    p.businessState ||
+                                      (page.businessState === "per_assignment"
+                                        ? "unknown"
+                                        : page.businessState)
+                                  ]
+                                }
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   ) : (
                     <p>No matching people on this page.</p>
                   )}
@@ -301,31 +554,61 @@ export function ResourceAccessRoster({
               )}
               {page.collection === "groups" && (
                 <>
-                  <h5>Groups with a matching resource grant</h5>
+                  <h4 ref={resultsHeading} tabIndex={-1}>
+                    Groups with a resource grant
+                  </h4>
                   {page.groups.length === 0 && (
                     <p>No matching groups on this page.</p>
                   )}
-                  <ul>
+                  <ul className="resource-access-groups">
                     {page.groups.map((g) => (
                       <li key={g.groupId}>
-                        <strong>{g.groupName || g.groupId}</strong> ·{" "}
-                        <code>{g.groupId}</code>
-                        <div>
-                          {g.hasActiveMembers
-                            ? "Has active members"
-                            : "No active members recorded"}
-                        </div>
-                        <Sources rows={g.origins} />
-                        {g.businessState && (
+                        <div className="resource-group-heading">
                           <div>
+                            <strong>{g.groupName || g.groupId}</strong>
+                            <code>{g.groupId}</code>
+                          </div>
+                          <span>
+                            {g.hasActiveMembers
+                              ? "Has active members"
+                              : "No active members recorded"}
+                          </span>
+                        </div>
+                        {g.businessState && (
+                          <p>
                             Using this group’s grants ·{" "}
                             {personalLabels[g.businessState]}
-                          </div>
+                          </p>
                         )}
+                        <details>
+                          <summary>
+                            {g.originsComplete
+                              ? "Matching assignments"
+                              : "Matching assignments · partial list"}
+                          </summary>
+                          <ResourceAssignmentSources rows={g.origins} />
+                        </details>
                         {!g.originsComplete && (
                           <button
                             type="button"
-                            onClick={() => void load("origins", g.groupId)}
+                            ref={(el) => {
+                              if (el) groupButtons.current.set(g.groupId, el);
+                              else groupButtons.current.delete(g.groupId);
+                            }}
+                            onClick={() => {
+                              void load(
+                                {
+                                  ...navigation,
+                                  collection: "origins",
+                                  source: {
+                                    groupId: g.groupId,
+                                    name: g.groupName || g.groupId,
+                                    cursors: [""],
+                                  },
+                                },
+                                "results",
+                              );
+                            }}
                           >
                             All assignment sources for{" "}
                             {g.groupName || g.groupId}
@@ -338,26 +621,40 @@ export function ResourceAccessRoster({
               )}
               {page.collection === "origins" && (
                 <>
-                  <h5>Assignment sources for {page.groupId}</h5>
-                  <Sources rows={page.origins} />
+                  <h4 ref={resultsHeading} tabIndex={-1}>
+                    Assignment sources ·{" "}
+                    {navigation.source?.name || page.groupId}
+                  </h4>
+                  <ResourceAssignmentSources rows={page.origins} />
                 </>
-              )}
-              {page.nextCursor && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    void load(page.collection, page.groupId, page.nextCursor!)
-                  }
-                >
-                  Next{" "}
-                  {page.collection === "origins"
-                    ? "assignment sources"
-                    : page.collection}
-                </button>
               )}
             </>
           )}
         </>
+      )}
+      {(page?.nextCursor || cursors.length > 1) && (
+        <nav
+          className="inline-actions resource-access-pages"
+          aria-label={`Resource ${pageLabel} pages`}
+        >
+          <span>Page {cursors.length}</span>
+          <button
+            type="button"
+            disabled={busy || cursors.length < 2}
+            onClick={() => changePage(cursors.slice(0, -1))}
+          >
+            Previous {pageLabel}
+          </button>
+          <button
+            type="button"
+            disabled={busy || !page?.nextCursor}
+            onClick={() => {
+              if (page?.nextCursor) changePage([...cursors, page.nextCursor]);
+            }}
+          >
+            Next {pageLabel}
+          </button>
+        </nav>
       )}
     </section>
   );
@@ -368,7 +665,23 @@ type ViewPage = {
   nextAfterGridId: string | null;
   collectionToken: string;
 };
-export function SavedViewAccessReview({
+type ViewPosition = { cursors: string[]; token?: string };
+export function SavedViewAccessReview(props: {
+  app: ApplicationSummary;
+  revision: number;
+}) {
+  return (
+    <CurrentSavedViewAccess
+      key={canonicalJson([
+        props.app.workspaceId,
+        props.app.applicationId,
+        props.revision,
+      ])}
+      {...props}
+    />
+  );
+}
+function CurrentSavedViewAccess({
   app,
   revision,
 }: {
@@ -379,12 +692,31 @@ export function SavedViewAccessReview({
   const [selected, setSelected] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [position, setPosition] = useState<ViewPosition>({ cursors: [""] });
   const request = useRef<AbortController | null>(null);
-  useEffect(() => () => request.current?.abort(), []);
-  async function list(previous?: ViewPage) {
+  const moveFocus = useRef(false);
+  const viewChoices = useRef<HTMLSelectElement>(null);
+  const viewRegion = useRef<HTMLElement>(null);
+  const listError = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    void list();
+    return () => request.current?.abort();
+  }, []);
+  useEffect(() => {
+    if (moveFocus.current && (page || error)) {
+      (error
+        ? listError.current
+        : viewChoices.current || viewRegion.current
+      )?.focus();
+      moveFocus.current = false;
+    }
+  }, [page, error]);
+  async function list(next: ViewPosition = { cursors: [""] }, focus = false) {
     request.current?.abort();
     const current = new AbortController();
     request.current = current;
+    moveFocus.current = focus;
+    setPosition(next);
     setSelected("");
     setError("");
     setPage(null);
@@ -395,12 +727,8 @@ export function SavedViewAccessReview({
         "grid.definition.list",
         {
           limit: 25,
-          ...(previous?.nextAfterGridId
-            ? {
-                afterGridId: previous.nextAfterGridId,
-                expectedCollectionToken: previous.collectionToken,
-              }
-            : {}),
+          ...(next.cursors.at(-1) ? { afterGridId: next.cursors.at(-1) } : {}),
+          ...(next.token ? { expectedCollectionToken: next.token } : {}),
         },
         current.signal,
       );
@@ -410,56 +738,123 @@ export function SavedViewAccessReview({
         result.grids.length > 25 ||
         !result.grids.every((g) => g && label(g.gridId) && label(g.name)) ||
         !label(result.collectionToken) ||
-        (previous && previous.collectionToken !== result.collectionToken) ||
+        (next.token && next.token !== result.collectionToken) ||
         !nullableLabel(result.nextAfterGridId) ||
         (result.nextAfterGridId &&
-          result.nextAfterGridId === previous?.nextAfterGridId)
+          next.cursors.includes(result.nextAfterGridId))
       )
         throw new Error("Invalid page");
       setPage(result);
-    } catch {
-      if (!current.signal.aborted)
+      setPosition({ ...next, token: result.collectionToken });
+    } catch (reason) {
+      if (!current.signal.aborted) {
+        if (
+          reason instanceof ApiError &&
+          reason.code === "SAVED_GRID_LIST_STALE"
+        )
+          setPosition({ cursors: [""] });
         setError(
-          "The visible saved views could not be loaded. Choose a saved view again.",
+          "The visible saved views could not be loaded. Retry to read the current list.",
         );
+      }
     } finally {
       if (!current.signal.aborted) setBusy(false);
     }
   }
   return (
-    <section aria-label="Saved view access review">
-      <h3>Review access to a saved view</h3>
-      <button type="button" onClick={() => void list()}>
-        Choose a saved view
-      </button>
+    <section
+      className="saved-view-access-review"
+      aria-label="Saved view access review"
+      ref={viewRegion}
+      tabIndex={-1}
+    >
+      <h3 className="sr-only">Saved view access</h3>
+      <p>
+        Select a saved view to see the people and groups that can read its
+        definition.
+      </p>
       {busy && <p role="status">Loading visible saved views…</p>}
-      {error && <p role="alert">{error}</p>}
-      {page && (
-        <>
-          {page.grids.length ? (
-            <label>
-              Saved view{" "}
-              <select
-                value={selected}
-                onChange={(e) => setSelected(e.target.value)}
-              >
-                <option value="">Select a saved view</option>
-                {page.grids.map((g) => (
-                  <option key={g.gridId} value={g.gridId}>
-                    {g.name} · {g.gridId}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : (
-            <p>No visible saved views on this page.</p>
-          )}
-          {page.nextAfterGridId && (
-            <button type="button" onClick={() => void list(page)}>
-              Next saved views
-            </button>
-          )}
-        </>
+      {error && (
+        <p role="alert" ref={listError} tabIndex={-1}>
+          {error}
+        </p>
+      )}
+      <div className="resource-choice-controls">
+        {page && (
+          <>
+            {page.grids.length ? (
+              <label>
+                Saved view{" "}
+                <select
+                  aria-label="Saved view"
+                  ref={viewChoices}
+                  value={selected}
+                  onChange={(e) => setSelected(e.target.value)}
+                >
+                  <option value="">Select a saved view</option>
+                  {page.grids.map((g) => (
+                    <option key={g.gridId} value={g.gridId}>
+                      {g.name} · {g.gridId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <p>No visible saved views on this page.</p>
+            )}
+          </>
+        )}
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void list(error ? position : { cursors: [""] }, true)}
+        >
+          {error ? "Retry saved views" : "Refresh saved views"}
+        </button>
+      </div>
+      {(page?.nextAfterGridId || position.cursors.length > 1) && (
+        <nav
+          className="inline-actions resource-access-pages"
+          aria-label="Saved view pages"
+        >
+          <span>Page {position.cursors.length}</span>
+          <button
+            type="button"
+            disabled={busy || position.cursors.length < 2}
+            onClick={() =>
+              void list(
+                { ...position, cursors: position.cursors.slice(0, -1) },
+                true,
+              )
+            }
+          >
+            Previous saved views
+          </button>
+          <button
+            type="button"
+            disabled={busy || !page?.nextAfterGridId}
+            onClick={() => {
+              if (page?.nextAfterGridId)
+                void list(
+                  {
+                    token: page.collectionToken,
+                    cursors: [...position.cursors, page.nextAfterGridId],
+                  },
+                  true,
+                );
+            }}
+          >
+            Next saved views
+          </button>
+        </nav>
+      )}
+      {selected && (
+        <p className="resource-access-context">
+          <strong>
+            {page?.grids.find((g) => g.gridId === selected)?.name}
+          </strong>
+          <code>{selected}</code>
+        </p>
       )}
       {selected && (
         <ResourceAccessRoster

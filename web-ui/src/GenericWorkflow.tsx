@@ -1,5 +1,28 @@
+import {
+  type Occurrence,
+  readWorkflowOccurrencePage,
+  reviewReturnEvidence,
+  currentWorkflowReturn,
+} from "./workflow-occurrence";
 import "./focused-workspaces.css";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "./workflow-workspace.css";
+import { taskFunctionLabel } from "./task-list";
+import { recordedTimestampLabel } from "./workflow-display";
+import {
+  useWorkflowView,
+  type WorkflowViewPresentation,
+} from "./workflow-view";
+import { useWorkOrigin } from "./work-navigation";
+import { useViewMemory } from "./view-memory";
+import { useRefreshFocusTarget } from "./refresh-focus";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ApiError,
   isApplicationAccessDenied,
@@ -41,10 +64,17 @@ import {
   type WorkflowStartReview,
 } from "./WorkflowStarter";
 
+import {
+  WorkflowEvidencePicker,
+  type WorkflowEvidenceOption as EvidenceOption,
+} from "./WorkflowEvidencePicker";
+
 type ReadyActivity = {
   occurrenceId: string;
   occurrenceStateToken: string;
   flowId: string;
+  flowName?: string;
+  occurrenceStartedAt?: string;
   flowStateToken: string;
   definitionDigest: string;
   activityId: string;
@@ -55,54 +85,13 @@ type ReadyActivity = {
   assignmentResolution: { assignmentId: string; kind: string };
 };
 
-type Occurrence = {
-  occurrenceId: string;
-  flowId: string;
-  flowStateToken: string;
-  definitionDigest: string;
-  status: string;
-  occurrenceStateToken: string;
-  lastEventOrdinal: number;
-  activities: Array<{
-    activityId: string;
-    kind: "Action" | "Review";
-    status: string;
-    activityStateToken: string;
-    operationId?: string | null;
-    completedAt?: string | null;
-    returnedToActivityId?: string | null;
-  }>;
-  events: Array<{
-    ordinal: number;
-    eventType: string;
-    activityId?: string | null;
-    operationId?: string | null;
-    evidence?: unknown;
-    committedRevision: number;
-    createdAt: string;
-  }>;
-  nextEventOrdinal?: number | null;
-  currentReturns?: Occurrence["events"];
+const workflowEventLabels: Record<string, string> = {
+  OccurrenceStarted: "Workflow started",
+  ActivityCompleted: "Activity completed",
+  ActivityReturned: "Review returned",
+  OccurrenceCompleted: "Workflow completed",
+  OccurrenceCancelled: "Workflow cancelled",
 };
-
-function reviewReturnEvidence(event: Occurrence["events"][number]) {
-  if (event.eventType !== "ActivityReturned") return null;
-  const value = event.evidence as
-    | {
-        kind?: unknown;
-        reason?: unknown;
-        targetActivityId?: unknown;
-      }
-    | null
-    | undefined;
-  return value?.kind === "ReviewReturn" &&
-    typeof value.reason === "string" &&
-    value.reason.trim() &&
-    typeof value.targetActivityId === "string" &&
-    value.targetActivityId.trim()
-    ? { reason: value.reason, targetActivityId: value.targetActivityId }
-    : null;
-}
 
 const evidenceAssessmentFunction =
   "application.workflow.activity.evidence.read";
@@ -113,7 +102,7 @@ const workflowAuthorityChangedMessage =
 const initialActionAccessRefused =
   "The workflow action was refused after an access change. Refresh the workflow before reviewing it again.";
 const originalOutcomeAccessChanged =
-  "Access changed while reconciling. The original workflow outcome remains unconfirmed. Refresh the workflow before checking its receipt.";
+  "Your access changed. Refresh the workflow, then check the status of this action.";
 const workflowReceiptContractUnsupported =
   "APPLICATION_WORKFLOW_RECEIPT_CONTRACT_UNSUPPORTED";
 const workflowViewScopeMismatch =
@@ -234,7 +223,7 @@ function parseEvidenceAssessment(
     assessment.state === "NotApplicable" &&
     assessment.basis === "ManualAttestation"
   )
-    return { message: "Recorded manual attestation." };
+    return { message: "Completion recorded." };
   if (
     assessment.basis !== "ExactNumericEffects" &&
     assessment.basis !== "RulePublication" &&
@@ -279,56 +268,6 @@ function parseEvidenceAssessment(
       };
   }
   return unavailable;
-}
-
-async function readWorkflowOccurrencePage(
-  scope: Scope,
-  occurrenceId: string,
-  afterEventOrdinal: number,
-  includeCurrentReturns: boolean,
-  signal: AbortSignal,
-): Promise<Occurrence> {
-  const page = await readProgram<Occurrence>(
-    scope,
-    "application.workflow.occurrence.read",
-    {
-      occurrenceId,
-      eventLimit: 50,
-      afterEventOrdinal,
-      ...(includeCurrentReturns ? { includeCurrentReturns: true } : {}),
-    },
-    signal,
-  );
-  if (
-    page.occurrenceId !== occurrenceId ||
-    !/^[0-9a-f]{64}$/.test(page.occurrenceStateToken) ||
-    !/^[0-9a-f]{64}$/.test(page.flowStateToken) ||
-    !/^[0-9a-f]{64}$/.test(page.definitionDigest) ||
-    !Array.isArray(page.activities) ||
-    !Array.isArray(page.events) ||
-    !Number.isSafeInteger(page.lastEventOrdinal) ||
-    page.lastEventOrdinal < 0 ||
-    (includeCurrentReturns && !Array.isArray(page.currentReturns))
-  )
-    throw new Error("INVALID_WORKFLOW_OCCURRENCE_PAGE");
-  let previousEvent = afterEventOrdinal;
-  for (const event of page.events) {
-    if (
-      !Number.isSafeInteger(event.ordinal) ||
-      event.ordinal <= previousEvent ||
-      event.ordinal > page.lastEventOrdinal
-    )
-      throw new Error("INVALID_WORKFLOW_EVENT_CONTINUATION");
-    previousEvent = event.ordinal;
-  }
-  if (
-    page.nextEventOrdinal != null &&
-    (page.nextEventOrdinal !== previousEvent ||
-      previousEvent <= afterEventOrdinal ||
-      previousEvent >= page.lastEventOrdinal)
-  )
-    throw new Error("INVALID_WORKFLOW_EVENT_CONTINUATION");
-  return page;
 }
 
 type WorkflowDefinition = {
@@ -394,14 +333,6 @@ export function exactWorkflowDefinition(
   return value;
 }
 
-type EvidenceOption = {
-  selectionKey: string;
-  label: string;
-  occurredAt: string;
-  outcome: "Committed";
-  current: boolean;
-};
-
 type EvidenceListRequest = {
   scope: Scope;
   occurrenceId: string;
@@ -413,9 +344,54 @@ type EvidencePage = {
   nextBeforeCommittedRevision: number | null;
 };
 
+type EvidenceReadFailure = { message: string; diagnostic?: string };
+
+function evidenceReadFailure(
+  reason: unknown,
+  older = false,
+): EvidenceReadFailure {
+  return {
+    message:
+      reason instanceof ApiError && reason.message !== reason.code
+        ? reason.message
+        : older
+          ? "Older completed activities could not be loaded. Try loading them again."
+          : "Completed activities could not be loaded. Refresh the workflow to try again.",
+    diagnostic:
+      reason instanceof ApiError
+        ? reason.code
+        : reason instanceof Error
+          ? reason.message
+          : undefined,
+  };
+}
+
+function EvidenceReadFailureMessage({
+  failure,
+}: {
+  failure: EvidenceReadFailure;
+}) {
+  return (
+    <div className="inline-error" role="alert">
+      <p>{failure.message}</p>
+      {failure.diagnostic && failure.diagnostic !== failure.message && (
+        <details>
+          <summary>Technical details</summary>
+          <code>{failure.diagnostic}</code>
+        </details>
+      )}
+    </div>
+  );
+}
+
 type EvidenceListResult = { request: EvidenceListRequest } & (
-  | { state: "ready" | "paging"; page: EvidencePage }
-  | { state: "unavailable" }
+  | {
+      state: "ready" | "paging";
+      page: EvidencePage;
+      failure?: EvidenceReadFailure;
+      loadedOlder?: true;
+    }
+  | { state: "unavailable"; failure: EvidenceReadFailure }
 );
 
 type WorkflowAttempt = {
@@ -555,6 +531,7 @@ export function GenericWorkflow({
   targetOccurrenceId,
   targetActivityId,
   openDestination,
+  destinationUnavailable,
   openMyWork,
   openOccurrence,
   onRequestTransition = (action) => action(),
@@ -571,10 +548,12 @@ export function GenericWorkflow({
   openDestination?: (
     destination: Record<string, unknown>,
     activityContext?: { occurrenceId: string; activityId: string },
-  ) => string | null | undefined;
+    opening?: { view: WorkflowViewPresentation | null; signal: AbortSignal },
+  ) => string | null | undefined | Promise<string | null | undefined>;
+  destinationUnavailable?: (
+    destination: Record<string, unknown>,
+  ) => string | null;
 }) {
-  const [query, setQuery] = useState("");
-  const [workPage, setWorkPage] = useState(0);
   const [chosenActivity, setChosenActivity] = useState<{
     context: string;
     occurrenceId: string;
@@ -603,24 +582,30 @@ export function GenericWorkflow({
   const [evidenceResult, setEvidenceResult] =
     useState<EvidenceListResult | null>(null);
   const evidenceController = useRef<AbortController | null>(null);
+  const evidenceFocusOrigin = useRef<{
+    request: EvidenceListRequest;
+    button: HTMLButtonElement;
+  } | null>(null);
   const [storedReturnReason, setReturnReason] = useState("");
-  const [reviewedContext, setReviewedContext] = useState<string | null>(null);
   const [admitting, setAdmitting] = useState(false);
   const [settling, setSettling] = useState<"send" | "receipt" | null>(null);
   const settlementRequest = useRef<AbortController | null>(null);
   const busy = admitting || settling !== null;
   const [error, setError] = useState("");
-  const [result, setResult] = useState("");
-  const [startOutcome, setStartOutcome] = useState<{
+  const [actionOutcome, setActionOutcome] = useState<{
+    kind: WorkflowAttempt["kind"];
+    status: string;
     occurrenceId: string;
     operationId: string;
   } | null>(null);
-  const startFocusOrigin = useRef<HTMLButtonElement | null>(null);
+  const actionFocusOrigin = useRef<HTMLButtonElement | null>(null);
   const recoveryHeading = useRef<HTMLHeadingElement>(null);
   const resultStatus = useRef<HTMLParagraphElement>(null);
   const startedOccurrenceButton = useRef<HTMLButtonElement>(null);
   const [inspectReceiptId, setInspectReceiptId] = useState("");
   const [destinationError, setDestinationError] = useState("");
+  const [destinationOpening, setDestinationOpening] = useState(false);
+  const destinationRequest = useRef<AbortController | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [withdrawnAccess, setWithdrawnAccess] = useState<{
     authority: string;
@@ -629,7 +614,23 @@ export function GenericWorkflow({
   const [checkingAccess, setCheckingAccess] = useState(false);
   const workflowPage = useRef<HTMLDivElement>(null);
   const refreshButton = useRef<HTMLButtonElement>(null);
+  const activityHeading = useRef<HTMLHeadingElement>(null);
+  const activityListHeading = useRef<HTMLHeadingElement>(null);
+  const activitySearch = useRef<HTMLInputElement>(null);
+  const activityList = useRef<HTMLDivElement>(null);
+  const [activityPane, setActivityPane] = useState<"list" | "detail">(
+    targetOccurrenceId ? "detail" : "list",
+  );
+  const [showPublished, setShowPublished] = useState(!targetOccurrenceId);
+  const activityFocus = useRef<"list" | "detail" | "library" | "search" | null>(
+    null,
+  );
   const [basisTarget, setBasisTarget] = useState<BasisCheck | null>(null);
+  const basisMessageId = useId();
+  const [basisRefresh, setBasisRefresh] = useState(0);
+  const [pausedBasisContext, setPausedBasisContext] = useState<string | null>(
+    null,
+  );
   const [basisResults, setBasisResults] = useState(
     () => new Map<string, EvidenceAssessment & { target: BasisCheck }>(),
   );
@@ -666,6 +667,7 @@ export function GenericWorkflow({
     withdrawnAccess?.authority === confirmedAuthority ? withdrawnAccess : null;
   const accessNeedsRefresh = accessRefusal !== null;
   const catalog = accessNeedsRefresh ? null : confirmedCatalog;
+  const [, setWorkOrigin] = useWorkOrigin(app, catalog);
   const catalogueUnavailable =
     catalogueReadFailed || (accessNeedsRefresh && !checkingAccess);
 
@@ -705,20 +707,38 @@ export function GenericWorkflow({
     app && catalog ? authoringContextKey(app, catalog) : "unavailable";
   const settlementAuthority =
     scope && catalog ? outcomeAuthorityKey(scope, catalog) : null;
+  const listOwner = JSON.stringify([
+    app?.workspaceId,
+    app?.applicationId,
+    settlementAuthority,
+    catalog?.applicationAccess.authorizationModel,
+    canRead,
+    targetOccurrenceId ?? null,
+  ]);
+  // Remember navigation within the requested list, independently of the
+  // selected activity. Current records and completion evidence are reread.
+  const [listView, setListView] = useViewMemory(listOwner, "workflow-ready", {
+    query: "",
+    page: 0,
+  });
+  const query = listView.query;
+  const workPage = listView.page;
+  const setWorkPage = (page: number) =>
+    setListView((current) => ({ ...current, page }));
   const canStart = Boolean(
     settlementAuthority &&
       catalog?.functions[WORKFLOW_LIST] &&
       catalog.functions[WORKFLOW_READ] &&
       catalog.functions[WORKFLOW_START],
   );
+  const libraryView = canStart && showPublished && activityPane === "list";
   const canReadOriginalReceipt = Boolean(
     catalog?.functions[workflowReceiptFunction],
   );
   useLayoutEffect(() => {
-    startFocusOrigin.current = null;
+    actionFocusOrigin.current = null;
     setSettling(null);
-    setResult("");
-    setStartOutcome(null);
+    setActionOutcome(null);
     setMissingReceiptCheck(null);
     return () => {
       // The packet remains retained. Cancelling this wait does not cancel an
@@ -728,16 +748,16 @@ export function GenericWorkflow({
     };
   }, [settlementAuthority, canReadOriginalReceipt]);
   useEffect(() => {
-    const releaseStartFocus = (event: FocusEvent) => {
+    const releaseActionFocus = (event: FocusEvent) => {
       if (
-        startFocusOrigin.current &&
-        event.target !== startFocusOrigin.current &&
+        actionFocusOrigin.current &&
+        event.target !== actionFocusOrigin.current &&
         event.target !== document.body
       )
-        startFocusOrigin.current = null;
+        actionFocusOrigin.current = null;
     };
-    document.addEventListener("focusin", releaseStartFocus);
-    return () => document.removeEventListener("focusin", releaseStartFocus);
+    document.addEventListener("focusin", releaseActionFocus);
+    return () => document.removeEventListener("focusin", releaseActionFocus);
   }, []);
   const identityKey = JSON.stringify([
     app?.workspaceId,
@@ -750,6 +770,33 @@ export function GenericWorkflow({
     targetOccurrenceId,
     targetActivityId,
   ]);
+  useLayoutEffect(() => {
+    setActivityPane(targetOccurrenceId ? "detail" : "list");
+    setShowPublished(!targetOccurrenceId);
+    activityFocus.current = null;
+  }, [choiceContext]);
+  useLayoutEffect(() => {
+    const pending = activityFocus.current;
+    if (!pending) return;
+    activityFocus.current = null;
+    if (pending === "detail") activityHeading.current?.focus();
+    else if (pending === "search") activitySearch.current?.focus();
+    else if (pending === "library") {
+      workflowPage.current
+        ?.querySelector<HTMLHeadingElement>(".workflow-starter h2")
+        ?.focus();
+    } else {
+      const selectedButton =
+        activityList.current?.querySelector<HTMLButtonElement>(
+          'button[aria-pressed="true"]',
+        );
+      (
+        selectedButton ??
+        activitySearch.current ??
+        activityListHeading.current
+      )?.focus();
+    }
+  }, [activityPane, chosenActivity, libraryView]);
   const choice =
     catalog && chosenActivity?.context === choiceContext
       ? chosenActivity
@@ -774,6 +821,7 @@ export function GenericWorkflow({
     | {
         request: typeof worklistRequest;
         state: "ready";
+        complete: boolean;
         items: ReadyActivity[];
         blockedItems: BlockedWorkflowWork[];
       }
@@ -784,8 +832,14 @@ export function GenericWorkflow({
     canRead && worklistResult?.request === worklistRequest
       ? worklistResult
       : null;
-  const worklistRead = currentWorklist?.state === "ready";
-  const worklistLoading = Boolean(scope && canRead && !currentWorklist);
+  const worklistRead =
+    currentWorklist?.state === "ready" && currentWorklist.complete;
+  const worklistLoading = Boolean(
+    scope &&
+      canRead &&
+      (!currentWorklist ||
+        (currentWorklist.state === "ready" && !currentWorklist.complete)),
+  );
   const checkingWorklist = Boolean(app && !catalog && !catalogueUnavailable);
   const ready = currentWorklist?.state === "ready" ? currentWorklist.items : [];
   const blocked =
@@ -803,15 +857,26 @@ export function GenericWorkflow({
           item.occurrenceId === requestedOccurrenceId &&
           (!requestedActivityId || item.activityId === requestedActivityId),
       )
-    : ready[0];
+    : libraryView
+      ? undefined
+      : ready[0];
+  const destinationUnavailableReason = selected
+    ? destinationUnavailable?.(selected.destination)
+    : null;
+  const searchableReady = useMemo(
+    () =>
+      ready.map((item) => ({
+        item,
+        text: `${item.name} ${item.kind} ${item.flowId} ${item.flowName || ""} ${item.occurrenceId} ${item.occurrenceStartedAt || ""} ${recordedTimestampLabel(item.occurrenceStartedAt) || ""} ${item.assignmentResolution?.assignmentId ?? ""}`.toLocaleLowerCase(),
+      })),
+    [ready],
+  );
   const filteredReady = useMemo(
     () =>
-      ready.filter((item) =>
-        `${item.name} ${item.kind}`
-          .toLocaleLowerCase()
-          .includes(query.trim().toLocaleLowerCase()),
-      ),
-    [ready, query],
+      searchableReady
+        .filter(({ text }) => text.includes(query.trim().toLocaleLowerCase()))
+        .map(({ item }) => item),
+    [searchableReady, query],
   );
   const workBounds = activityPageBounds(workPage, filteredReady.length);
   const visibleReady = filteredReady.slice(workBounds.start, workBounds.end);
@@ -833,22 +898,23 @@ export function GenericWorkflow({
       (!canReadOriginalReceipt || missingReceiptCheck === receiptCheckKey),
   );
   useLayoutEffect(() => {
-    const origin = startFocusOrigin.current;
+    const origin = actionFocusOrigin.current;
     if (!origin || busy) return;
-    startFocusOrigin.current = null;
+    actionFocusOrigin.current = null;
     const document = origin.ownerDocument;
     if (
       document.activeElement !== origin &&
       document.activeElement !== document.body
     )
       return;
-    if (startOutcome)
+    if (actionOutcome)
       return focusWhenInteractive(
-        startedOccurrenceButton.current ?? resultStatus.current,
+        actionOutcome.kind === "start"
+          ? (startedOccurrenceButton.current ?? resultStatus.current)
+          : resultStatus.current,
       );
-    if (currentAttempt?.kind === "start")
-      return focusWhenInteractive(recoveryHeading.current);
-  }, [busy, currentAttempt, startOutcome]);
+    if (currentAttempt) return focusWhenInteractive(recoveryHeading.current);
+  }, [busy, currentAttempt, actionOutcome]);
   const draftIdentity = useRef(identityKey);
   const ownDraft = draftIdentity.current === identityKey;
   const draftActivity = useRef<string | null>(null);
@@ -890,34 +956,66 @@ export function GenericWorkflow({
     setReceiptId("");
     setReturnReason("");
     setInspectReceiptId("");
-    setResult("");
+    setActionOutcome(null);
   }, [identityKey]);
   const proposalLocked = busy || Boolean(currentAttempt);
-  useEffect(
-    () => setDestinationError(""),
-    [selected?.occurrenceId, selected?.activityId],
-  );
+  const destinationIdentity = JSON.stringify(selected?.destination);
+  useLayoutEffect(() => {
+    destinationRequest.current?.abort();
+    destinationRequest.current = null;
+    setDestinationOpening(false);
+    setDestinationError("");
+    return () => {
+      destinationRequest.current?.abort();
+      destinationRequest.current = null;
+    };
+  }, [
+    confirmedAuthority,
+    selectedActivity,
+    destinationIdentity,
+    catalogueUnavailable,
+  ]);
   useEffect(() => {
     setError("");
     if (!worklistRequest.scope || !canRead) return;
     const controller = new AbortController();
+    const showWorklist = (
+      {
+        items,
+        blockedItems,
+      }: {
+        items: ReadyActivity[];
+        blockedItems: BlockedWorkflowWork[];
+      },
+      complete: boolean,
+    ) => {
+      if (controller.signal.aborted) return;
+      setWorklistResult({
+        request: worklistRequest,
+        state: "ready",
+        complete,
+        items,
+        blockedItems,
+      });
+    };
     void readCompleteWorkflowWorklist<ReadyActivity>(
       worklistRequest.scope,
       controller.signal,
-      { occurrenceId: worklistRequest.occurrenceId },
+      {
+        occurrenceId: worklistRequest.occurrenceId,
+        onFirstPage: (worklist) => showWorklist(worklist, false),
+      },
     )
-      .then(({ items, blockedItems }) => {
-        if (controller.signal.aborted) return;
-        setWorklistResult({
-          request: worklistRequest,
-          state: "ready",
-          items,
-          blockedItems,
-        });
-      })
+      .then((worklist) => showWorklist(worklist, true))
       .catch((reason: Error) => {
         if (!controller.signal.aborted) {
           if (withdrawWorkflowAccess(reason)) return;
+          if (
+            activityList.current?.contains(
+              activityList.current.ownerDocument.activeElement,
+            )
+          )
+            refreshButton.current?.focus();
           setWorklistResult({ request: worklistRequest, state: "error" });
           setError(workflowReadError(reason));
         }
@@ -954,6 +1052,17 @@ export function GenericWorkflow({
     ? history.next
     : (occurrence?.nextEventOrdinal ?? null);
   const historyChanged = Boolean(history?.changed);
+  // Only a current, authorized occurrence establishes a terminal outcome.
+  // An empty worklist or an action receipt alone does not establish it.
+  const terminalRun =
+    occurrence?.occurrenceId === targetOccurrenceId &&
+    !historyChanged &&
+    (occurrence?.status === "Completed" || occurrence?.status === "Cancelled")
+      ? occurrence
+      : null;
+  const runOverview = Boolean(
+    terminalRun && (activityPane === "list" || !requestedActivityId),
+  );
   const canCancelOccurrence =
     occurrence?.status === "Active" &&
     !historyChanged &&
@@ -1120,25 +1229,8 @@ export function GenericWorkflow({
     (item) => item.activityId === focusedId,
   );
   const currentReturn =
-    !historyChanged &&
-    occurrence?.status === "Active" &&
-    focused?.status === "Ready"
-      ? occurrence.currentReturns?.findLast((event) => {
-          const evidence = reviewReturnEvidence(event);
-          return (
-            evidence?.targetActivityId === focused.activityId &&
-            typeof event.operationId === "string" &&
-            event.operationId.length > 0 &&
-            occurrence.activities.some(
-              (item) =>
-                item.activityId === event.activityId &&
-                item.kind === "Review" &&
-                item.status === "Returned" &&
-                item.operationId === event.operationId &&
-                item.returnedToActivityId === focused.activityId,
-            )
-          );
-        })
+    !historyChanged && occurrence && focused
+      ? currentWorkflowReturn(occurrence, focused.activityId)
       : undefined;
   const returnEvidence = currentReturn && reviewReturnEvidence(currentReturn);
   const currentActivity = Boolean(
@@ -1155,6 +1247,41 @@ export function GenericWorkflow({
       selected.flowStateToken === occurrence.flowStateToken &&
       selected.definitionDigest === occurrence.definitionDigest &&
       selected.activityStateToken === focused.activityStateToken,
+  );
+  const returnInputOwner =
+    selectedActivity && settlementAuthority
+      ? JSON.stringify([settlementAuthority, selectedActivity])
+      : "";
+  const destinationView = useWorkflowView(
+    app,
+    catalog,
+    currentActivity && !destinationUnavailableReason
+      ? selected?.destination
+      : undefined,
+  );
+  const destinationViewName = destinationView?.name;
+  const [returnView, setReturnView] = useViewMemory<{ open: boolean }>(
+    returnInputOwner,
+    "workflow-return-choice",
+    { open: false },
+  );
+  const returnChoiceOpen =
+    returnView.open ||
+    Boolean(returnReason) ||
+    currentAttempt?.kind === "return";
+  const returnReasonInput = useRefreshFocusTarget<HTMLTextAreaElement>(
+    returnInputOwner,
+    JSON.stringify([
+      "workflow-return-reason",
+      requestedOccurrenceId,
+      requestedActivityId,
+    ]),
+    Boolean(
+      returnInputOwner &&
+        returnChoiceOpen &&
+        currentActivity &&
+        !proposalLocked,
+    ),
   );
   const canListEvidence = Boolean(
     catalog?.functions["application.workflow.activity.evidence.list"],
@@ -1192,6 +1319,42 @@ export function GenericWorkflow({
   const evidenceLoading = Boolean(
     evidenceRequest && (!currentEvidence || currentEvidence.state === "paging"),
   );
+  useEffect(() => {
+    const release = () => {
+      evidenceFocusOrigin.current = null;
+    };
+    const moved = (event: FocusEvent) => {
+      if (
+        event.target !== evidenceFocusOrigin.current?.button &&
+        event.target !== document.body
+      )
+        release();
+    };
+    document.addEventListener("focusin", moved);
+    document.addEventListener("pointerdown", release);
+    document.addEventListener("keydown", release);
+    return () => {
+      document.removeEventListener("focusin", moved);
+      document.removeEventListener("pointerdown", release);
+      document.removeEventListener("keydown", release);
+    };
+  }, []);
+  useLayoutEffect(() => {
+    const origin = evidenceFocusOrigin.current;
+    if (!origin) return;
+    if (origin.request !== evidenceRequest) {
+      evidenceFocusOrigin.current = null;
+      return;
+    }
+    if (evidenceLoading || proposalLocked) return;
+    evidenceFocusOrigin.current = null;
+    const active = origin.button.ownerDocument.activeElement;
+    if (
+      origin.button.isConnected &&
+      (active === origin.button || active === document.body)
+    )
+      return focusWhenInteractive(origin.button);
+  }, [evidenceRequest, evidenceLoading, proposalLocked]);
   const evidenceChoice = evidencePage?.items.find(
     (item) => item.selectionKey === receiptId,
   );
@@ -1230,12 +1393,7 @@ export function GenericWorkflow({
     occurrence?.occurrenceId,
     occurrence?.occurrenceStateToken,
   ]);
-  const currentReviewed =
-    currentActivity && reviewedContext === actionContextKey;
-  // Retire an obsolete acknowledgement before committing the new controls.
-  // A deferred reset can otherwise erase the first acknowledgement they receive.
-  if (reviewedContext !== null && !currentReviewed) setReviewedContext(null);
-  const reviewedActionContext = currentReviewed ? actionContextKey : null;
+  const activityActionContext = currentActivity ? actionContextKey : null;
   const recovery = usePreservedDraft(
     app?.workspaceId || "",
     app?.applicationId || "",
@@ -1244,32 +1402,32 @@ export function GenericWorkflow({
       ? "Workflow action with an unconfirmed outcome"
       : "Unsubmitted workflow action",
     ownDraft &&
-      Boolean(
-        currentAttempt ||
-          currentReviewed ||
-          receiptId.trim() ||
-          returnReason.trim(),
-      ),
-    { identity: identityKey, attempt: currentAttempt, receiptId, returnReason },
+      Boolean(currentAttempt || receiptId.trim() || returnReason.trim()),
+    {
+      identity: identityKey,
+      activity: draftActivity.current,
+      attempt: currentAttempt,
+      receiptId,
+      returnReason,
+    },
     (saved) => {
       if (saved.identity !== identityKey) return;
       draftIdentity.current = identityKey;
+      draftActivity.current = saved.activity;
       setAttempt(saved.attempt);
       setReceiptId(saved.receiptId);
       setReturnReason(saved.returnReason);
-      setReviewedContext(null);
     },
   );
   const actionContexts = {
     start: startContextKey,
     cancel: cancelContextKey,
-    complete: reviewedActionContext,
-    return: reviewedActionContext,
+    complete: activityActionContext,
+    return: activityActionContext,
   };
   const latestActionContexts = useRef(actionContexts);
   latestActionContexts.current = actionContexts;
-  const activityDraft =
-    currentReviewed || Boolean(receiptId.trim() || returnReason.trim());
+  const activityDraft = Boolean(receiptId.trim() || returnReason.trim());
   const admission = useRef<{
     kind: WorkflowAttempt["kind"];
     context: string;
@@ -1294,7 +1452,7 @@ export function GenericWorkflow({
       pending.controller.abort();
       setAdmitting(false);
     }
-  }, [reviewedActionContext, startContextKey, cancelContextKey]);
+  }, [activityActionContext, startContextKey, cancelContextKey]);
   const activityName = (activityId?: string | null) =>
     definition?.definition.activities.find(
       (item) => item.activityId === activityId,
@@ -1341,6 +1499,7 @@ export function GenericWorkflow({
     occurrence?.occurrenceStateToken,
     refresh,
     activeReviewRefusal?.version,
+    basisRefresh,
   ]);
   const visibleBasis =
     canAssessEvidence && basisTarget?.context === basisContext
@@ -1362,9 +1521,23 @@ export function GenericWorkflow({
           reviewPrerequisites.has(item.activityId),
       )
     : [];
-  const checkingReviewBasis = reviewBasis.some(
-    (item) => pendingBasis?.activityId === item.activityId,
-  );
+  const unreadReviewBasis = reviewBasis.filter((item) => {
+    const result = basisResults.get(item.activityId);
+    return (
+      result?.target.context !== basisContext ||
+      result.target.activityStateToken !== item.activityStateToken
+    );
+  });
+  const basisPaused = pausedBasisContext === basisContext;
+  const reviewEvidenceVisible = !libraryView && activityPane === "detail";
+  const loadingReviewBasis =
+    unreadReviewBasis.length > 0 &&
+    !basisPaused &&
+    !proposalLocked &&
+    reviewEvidenceVisible;
+  const checkingReviewBasis =
+    reviewBasis.some((item) => pendingBasis?.activityId === item.activityId) ||
+    loadingReviewBasis;
   function currentBasisAssessment(item: Occurrence["activities"][number]) {
     const result = basisResults.get(item.activityId);
     if (
@@ -1432,6 +1605,38 @@ export function GenericWorkflow({
         ),
     );
   }, [basisContext, canAssessEvidence]);
+  // Populate the current review through the same single-read controller used
+  // by an explicit recheck. A failed/unknown result settles this attempt; it
+  // never starts a polling loop. Stop and context changes abort that controller.
+  const nextReviewBasis = unreadReviewBasis[0];
+  useEffect(() => {
+    if (
+      !reviewEvidenceVisible ||
+      basisPaused ||
+      proposalLocked ||
+      pendingBasis ||
+      !occurrence ||
+      !nextReviewBasis
+    )
+      return;
+    setBasisTarget({
+      context: basisContext,
+      authority: basisAuthority,
+      occurrenceId: occurrence.occurrenceId,
+      activityId: nextReviewBasis.activityId,
+      activityStateToken: nextReviewBasis.activityStateToken,
+    });
+  }, [
+    reviewEvidenceVisible,
+    basisPaused,
+    proposalLocked,
+    pendingBasis,
+    occurrence?.occurrenceId,
+    nextReviewBasis?.activityId,
+    nextReviewBasis?.activityStateToken,
+    basisContext,
+    basisAuthority,
+  ]);
   useEffect(() => {
     if (!visibleBasis || !app) return;
     const controller = new AbortController();
@@ -1489,7 +1694,13 @@ export function GenericWorkflow({
   ) {
     if (!occurrence || !canAssessEvidence || item.status !== "Completed")
       return null;
-    const message = currentBasisAssessment(item)?.message ?? "";
+    const assessment = currentBasisAssessment(item);
+    const message = assessment?.message ?? "";
+    const label = forReview
+      ? message
+        ? "Check again"
+        : "Load evidence"
+      : "Check current evidence";
     const pending =
       pendingBasis?.activityId === item.activityId &&
       pendingBasis.activityStateToken === item.activityStateToken;
@@ -1497,11 +1708,26 @@ export function GenericWorkflow({
       <>
         <button
           type="button"
+          className={forReview ? "workflow-evidence-recheck" : undefined}
           aria-disabled={Boolean(pendingBasis) || undefined}
-          aria-label={`Check current evidence for ${activityName(item.activityId)}`}
+          aria-label={`${label} for ${activityName(item.activityId)}`}
+          aria-describedby={
+            forReview ? `${basisMessageId}-${item.activityId}` : undefined
+          }
           onClick={() => {
             if (pendingBasis) return;
-            if (forReview) setReviewedContext(null);
+            const pendingAction = admission.current;
+            if (
+              forReview &&
+              pendingAction &&
+              (pendingAction.kind === "complete" ||
+                pendingAction.kind === "return")
+            ) {
+              admission.current = null;
+              pendingAction.controller.abort();
+              setAdmitting(false);
+            }
+
             setBasisResults((previous) => {
               const prior = previous.get(item.activityId);
               if (!prior || prior.blocksReview) return previous;
@@ -1518,13 +1744,22 @@ export function GenericWorkflow({
             });
           }}
         >
-          Check current evidence
+          {label}
         </button>
-        {(pending || message) && (
-          <small role="status">
-            {pending ? "Checking current evidence…" : message}
+        {(pending || message || forReview) && (
+          <small
+            id={forReview ? `${basisMessageId}-${item.activityId}` : undefined}
+            role={forReview ? undefined : "status"}
+          >
+            {pending
+              ? "Checking current evidence…"
+              : message ||
+                (basisPaused
+                  ? "Evidence not loaded."
+                  : "Waiting to load evidence…")}
           </small>
         )}
+        {pending && assessment?.blocksReview && <small>{message}</small>}
       </>
     );
   }
@@ -1554,8 +1789,11 @@ export function GenericWorkflow({
       })
       .catch((reason: unknown) => {
         if (!isCurrent() || withdrawWorkflowAccess(reason)) return;
-        setEvidenceResult({ request: evidenceRequest, state: "unavailable" });
-        setError(workflowReadError(reason));
+        setEvidenceResult({
+          request: evidenceRequest,
+          state: "unavailable",
+          failure: evidenceReadFailure(reason),
+        });
       });
     return () => {
       controller.abort();
@@ -1563,16 +1801,24 @@ export function GenericWorkflow({
     };
   }, [evidenceRequest]);
 
-  async function readOlderEvidence() {
+  async function readOlderEvidence(origin: HTMLButtonElement) {
     if (currentEvidence?.state !== "ready") return;
     const { request, page } = currentEvidence;
     const cursor = page.nextBeforeCommittedRevision;
     const controller = evidenceController.current;
     if (cursor === null || !controller) return;
+    evidenceFocusOrigin.current =
+      origin.ownerDocument.activeElement === origin
+        ? { request, button: origin }
+        : null;
     const { scope, occurrenceId, activityId } = request;
     const isCurrent = () =>
       !controller.signal.aborted && activeEvidenceRequest.current === request;
-    setEvidenceResult({ request, page, state: "paging" });
+    setEvidenceResult({
+      ...currentEvidence,
+      state: "paging",
+      failure: undefined,
+    });
     try {
       const value = await readProgram<EvidencePage>(
         scope,
@@ -1590,15 +1836,21 @@ export function GenericWorkflow({
         request,
         state: "ready",
         page: mergeWorkflowEvidence(page.items, value, cursor),
+        loadedOlder: true,
       });
     } catch (reason) {
       if (!isCurrent() || withdrawWorkflowAccess(reason)) return;
-      setEvidenceResult(currentEvidence);
-      setError(workflowReadError(reason));
+      setEvidenceResult({
+        ...currentEvidence,
+        failure: evidenceReadFailure(reason, true),
+      });
     }
   }
 
-  async function act(kind: "complete" | "return" | "cancel") {
+  async function act(
+    kind: "complete" | "return" | "cancel",
+    origin: HTMLButtonElement,
+  ) {
     if (
       !scope ||
       !occurrence ||
@@ -1607,11 +1859,7 @@ export function GenericWorkflow({
       occurrence.status !== "Active"
     )
       return;
-    if (
-      kind !== "cancel" &&
-      (!currentActivity || checkingReviewBasis || !currentReviewed)
-    )
-      return;
+    if (kind !== "cancel" && (!currentActivity || checkingReviewBasis)) return;
     const functionName =
       kind === "cancel"
         ? "application.workflow.occurrence.cancel"
@@ -1667,11 +1915,14 @@ export function GenericWorkflow({
         },
       };
     }
-    const confirmation =
-      kind === "cancel"
-        ? `Cancel occurrence ${occurrence.occurrenceId}? ${completed} of ${total} activities completed. Completed work remains recorded.`
-        : `Apply reviewed workflow action: ${kind}?`;
-    if (!window.confirm(confirmation)) return;
+    if (
+      kind === "cancel" &&
+      !window.confirm(
+        `Cancel occurrence ${occurrence.occurrenceId}? ${completed} of ${total} activities completed. Completed work remains recorded.`,
+      )
+    )
+      return;
+    trackActionFocus(origin);
     await submitAction(
       kind,
       program,
@@ -1681,8 +1932,8 @@ export function GenericWorkflow({
     );
   }
 
-  function trackStartFocus(origin: HTMLButtonElement) {
-    startFocusOrigin.current =
+  function trackActionFocus(origin: HTMLButtonElement) {
+    actionFocusOrigin.current =
       origin.ownerDocument.activeElement === origin ? origin : null;
   }
 
@@ -1691,13 +1942,7 @@ export function GenericWorkflow({
     origin: HTMLButtonElement,
   ) {
     if (!canStart || proposalLocked || activityDraft) return;
-    if (
-      !window.confirm(
-        `Start an occurrence of ${review.name} (${review.flowId})?`,
-      )
-    )
-      return;
-    trackStartFocus(origin);
+    trackActionFocus(origin);
     return submitAction("start", {
       languageVersion: 2,
       function: WORKFLOW_START,
@@ -1733,8 +1978,7 @@ export function GenericWorkflow({
       latestActionContexts.current[kind] === pending.context;
     setAdmitting(true);
     setError("");
-    setResult("");
-    setStartOutcome(null);
+    setActionOutcome(null);
     try {
       const packet = await prepareAdmittedProgramEffect(
         "/api/application-workflow-occurrence",
@@ -1753,6 +1997,7 @@ export function GenericWorkflow({
       };
       const lease = recovery.retain({
         identity: identityKey,
+        activity: draftActivity.current,
         attempt: captured,
         receiptId,
         returnReason,
@@ -1797,23 +2042,19 @@ export function GenericWorkflow({
   ) {
     recovery.release(lease, {
       identity: identityKey,
+      activity: null,
       attempt: null,
       receiptId: "",
       returnReason: "",
     });
     setAttempt(null);
-    setResult(
-      captured.kind === "start"
-        ? "Workflow start recorded."
-        : `Original workflow ${captured.kind === "complete" ? "completion" : captured.kind} recorded. Status at commit: ${String(outcome.status)}.`,
-    );
-    if (captured.kind === "start")
-      setStartOutcome({
-        occurrenceId: String(outcome.occurrenceId),
-        operationId: captured.packet.body.idempotencyKey,
-      });
-    else setInspectReceiptId(captured.packet.body.idempotencyKey);
-    setReviewedContext(null);
+    setActionOutcome({
+      kind: captured.kind,
+      status: String(outcome.status),
+      occurrenceId: String(outcome.occurrenceId),
+      operationId: captured.packet.body.idempotencyKey,
+    });
+
     setReceiptId("");
     setReturnReason("");
     setRefresh((value) => value + 1);
@@ -1842,7 +2083,13 @@ export function GenericWorkflow({
           "The original workflow recovery record is unavailable. No new request was sent.",
         );
       lease = recovery.retain(
-        { identity: identityKey, attempt: captured, receiptId, returnReason },
+        {
+          identity: identityKey,
+          activity: draftActivity.current,
+          attempt: captured,
+          receiptId,
+          returnReason,
+        },
         lease,
       );
       const response = await replayAdmittedEffect<{
@@ -1872,11 +2119,17 @@ export function GenericWorkflow({
           if (lease)
             recovery.release(
               lease,
-              { identity: identityKey, attempt: null, receiptId, returnReason },
+              {
+                identity: identityKey,
+                activity: draftActivity.current,
+                attempt: null,
+                receiptId,
+                returnReason,
+              },
               Boolean(receiptId.trim() || returnReason.trim()),
             );
           setAttempt(null);
-          setReviewedContext(null);
+
           if (withdrawWorkflowAccess(reason, initialActionAccessRefused))
             return;
           const startRefusal = startReviewRefusal(captured.kind, reason);
@@ -1925,6 +2178,7 @@ export function GenericWorkflow({
           recovery.retain(
             {
               identity: identityKey,
+              activity: draftActivity.current,
               attempt: expired,
               receiptId,
               returnReason,
@@ -1943,7 +2197,7 @@ export function GenericWorkflow({
       if (withdrawWorkflowAccess(reason, originalOutcomeAccessChanged)) return;
       setError(
         !wasUncertain && reason instanceof ApiError
-          ? "The response did not confirm the original workflow action. Check its receipt before starting another action."
+          ? "The response did not confirm this action. Check its status before trying again."
           : reason instanceof Error
             ? reason.message
             : String(reason),
@@ -1977,7 +2231,7 @@ export function GenericWorkflow({
       );
       if (!confirmsWorkflowOutcome(captured, receipt.outcome, true))
         throw new Error(
-          "The receipt does not confirm this original workflow action.",
+          "The recorded result does not match this action. Its status is still unconfirmed.",
         );
       if (!lease)
         throw new Error(
@@ -1994,7 +2248,7 @@ export function GenericWorkflow({
         ) {
           setMissingReceiptCheck(receiptCheckKey);
           setError(
-            "No workflow receipt is visible yet. The original outcome remains unconfirmed.",
+            "No result was found for this action. You can check again or retry the original action.",
           );
         } else
           setError(
@@ -2048,23 +2302,328 @@ export function GenericWorkflow({
     }
   }
 
+  // Only factor out context shared by every currently loaded row. The
+  // authoritative worklist owns this summary, so refresh/refusal withdraws it.
+  const firstReady = ready[0];
+  const sharedRun =
+    targetOccurrenceId &&
+    firstReady &&
+    ready.every(
+      (item) =>
+        item.occurrenceId === targetOccurrenceId &&
+        item.flowId === firstReady.flowId &&
+        item.flowName === firstReady.flowName &&
+        item.occurrenceStartedAt === firstReady.occurrenceStartedAt,
+    )
+      ? firstReady
+      : null;
+  const listRun =
+    sharedRun ||
+    (targetOccurrenceId &&
+    (terminalRun ||
+      (ready.length === 0 && currentWorklist?.state === "ready")) &&
+    occurrence?.occurrenceId === targetOccurrenceId
+      ? {
+          flowId: occurrence.flowId,
+          flowName: definition?.definition.name,
+          occurrenceStartedAt: occurrence.startedAt,
+        }
+      : null);
+  const readyActivitiesLabel = terminalRun
+    ? "Run summary"
+    : targetOccurrenceId
+      ? "Ready in this run"
+      : "Ready across workflows";
+  const ActivityTitle =
+    activityPane === "detail" && !currentAttempt ? "h1" : "h2";
+  const RecoveryTitle = activityPane === "detail" ? "h1" : "h2";
+  const ActivitySectionTitle = ActivityTitle === "h1" ? "h2" : "h3";
+  function showActivityList() {
+    setShowPublished(false);
+    activityFocus.current =
+      libraryView && !requestedOccurrenceId ? "search" : "list";
+    if (activityPane === "list" && !libraryView) {
+      activityFocus.current = null;
+      (activitySearch.current ?? activityListHeading.current)?.focus();
+    } else setActivityPane("list");
+  }
+
+  function selectActivity(occurrenceId: string, activityId: string) {
+    const openActivity = () => {
+      activityFocus.current = "detail";
+      setActivityPane("detail");
+      setChosenActivity({ context: choiceContext, occurrenceId, activityId });
+    };
+    if (
+      (selected?.occurrenceId === occurrenceId &&
+        selected.activityId === activityId) ||
+      (!selected &&
+        requestedOccurrenceId === occurrenceId &&
+        requestedActivityId === activityId)
+    )
+      openActivity();
+    else onRequestTransition(openActivity);
+  }
+
+  const activityRequirements = activityDefinition && occurrence && focused && (
+    <>
+      {activityDefinition.dependsOn.length > 0 && (
+        <p>
+          Prerequisites:{" "}
+          {activityDefinition.dependsOn
+            .map(
+              (id) =>
+                `${activityName(id)} (${occurrence.activities.find((item) => item.activityId === id)?.status || "Unavailable"})`,
+            )
+            .join(", ")}
+        </p>
+      )}
+      {activityDefinition.returnTo && (
+        <p>Return destination: {activityName(activityDefinition.returnTo)}.</p>
+      )}
+      {focused.returnedToActivityId && (
+        <p>
+          Returned work is with {activityName(focused.returnedToActivityId)}.
+        </p>
+      )}
+    </>
+  );
+
+  const completionRequirement = activityDefinition && (
+    <section
+      className="workflow-completion-requirement"
+      aria-label="Completion requirement"
+    >
+      {evidenceContract?.kind === "ManualAttestation" ? (
+        <p>Completion statement: {evidenceContract.statement}</p>
+      ) : evidenceContract?.kind === "OperationReceipt" ? (
+        <p>
+          {evidenceContract.requireCurrent
+            ? "Use a current completed activity from: "
+            : "Use a completed activity from: "}
+          {evidenceContract.allowedFunctions
+            .map((name) =>
+              name === "application.rule.run"
+                ? "Application rule run"
+                : name === "facts.numeric.batch"
+                  ? "Numeric data update"
+                  : name === "facts.expression.calculate"
+                    ? "Calculated result"
+                    : name,
+            )
+            .join(", ")}
+          .
+          {!evidenceContract.requireCurrent &&
+            " Historical completed activities are allowed."}
+        </p>
+      ) : (
+        <p>Evidence requirement unavailable. Refresh before taking action.</p>
+      )}
+    </section>
+  );
+
   return (
-    <div className="page guided-page" ref={workflowPage}>
-      <div className="page-heading">
-        <div>
-          <small>{app?.name || "Application"}</small>
-          <h1>Workflow</h1>
-          <p>
-            Find your assigned work, open the model task and review its evidence
-            before completing the activity.
-          </p>
-          <p>
-            Assignment identifies responsibility; it does not grant access to
-            model data. Technical completion alone does not accept a business
-            review.
-          </p>
+    <div
+      className="page guided-page"
+      ref={workflowPage}
+      data-activity-view={
+        libraryView ? "library" : runOverview ? "list" : activityPane
+      }
+    >
+      {(activityPane === "list" || runOverview) && (
+        <div className="page-heading">
+          <div>
+            <h1 ref={activityListHeading} tabIndex={-1}>
+              {libraryView || (!catalog && showPublished)
+                ? "Workflows"
+                : runOverview
+                  ? terminalRun?.status === "Completed"
+                    ? "Workflow completed"
+                    : "Workflow cancelled"
+                  : readyActivitiesLabel}
+            </h1>
+            {!libraryView && listRun && (
+              <p id="workflow-list-context" className="workflow-list-context">
+                <strong>{listRun.flowName || listRun.flowId}</strong>{" "}
+                {listRun.occurrenceStartedAt && (
+                  <span>
+                    Run started{" "}
+                    <time
+                      dateTime={listRun.occurrenceStartedAt}
+                      title={listRun.occurrenceStartedAt}
+                    >
+                      {recordedTimestampLabel(listRun.occurrenceStartedAt)}
+                    </time>
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
         </div>
+      )}
+      {currentError && (
+        <div className="alert" role="alert">
+          {currentError}
+        </div>
+      )}
+      {currentAttempt && (
+        <section className="panel" aria-label="Original workflow action">
+          <RecoveryTitle ref={recoveryHeading} tabIndex={-1}>
+            {settling === "send"
+              ? "Submitting action…"
+              : "Action not confirmed"}
+          </RecoveryTitle>
+          {settling === "receipt" && <p role="status">Checking status…</p>}
+          <p>
+            {settling === "send"
+              ? "Waiting for the result of this action."
+              : {
+                  start:
+                    "Check whether this workflow started before trying again.",
+                  complete:
+                    "Check whether this activity completed before trying again.",
+                  return:
+                    "Check whether this activity was returned for correction before trying again.",
+                  cancel:
+                    "Check whether this workflow was cancelled before trying again.",
+                }[currentAttempt.kind]}
+          </p>
+          <div className="inline-actions">
+            <button
+              className="primary"
+              disabled={busy || !canReadOriginalReceipt}
+              onClick={(event) => {
+                trackActionFocus(event.currentTarget);
+                void inspectOriginalReceipt();
+              }}
+            >
+              Check status
+            </button>
+            <button
+              disabled={busy || !canReplayOriginal || !recovery.lease}
+              onClick={(event) => {
+                trackActionFocus(event.currentTarget);
+                void sendOriginalAttempt(currentAttempt, recovery.lease);
+              }}
+            >
+              Retry original action
+            </button>
+          </div>
+          <p>
+            {currentAttempt.admissionExpired
+              ? "This request has expired and cannot be retried. Check its status to see whether it completed."
+              : canReadOriginalReceipt
+                ? "If no result is found, retry the original action."
+                : "Status cannot be checked with your current access. Retry the original action if available."}
+          </p>
+          <details>
+            <summary>Technical details</summary>
+            <p>
+              This tab retains the original request and operation identity.
+              Retry uses that request and current authorization.
+            </p>
+            {canReadOriginalReceipt && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void copyOriginalReceiptCheck()}
+              >
+                Copy workflow receipt check for MCP
+              </button>
+            )}
+            {receiptHandoff &&
+              receiptHandoff.key === receiptCheckKey &&
+              canReadOriginalReceipt && (
+                <p role="status">{receiptHandoff.message}</p>
+              )}
+          </details>
+        </section>
+      )}
+      {actionOutcome && (
+        <div
+          className="workflow-action-outcome"
+          role="group"
+          aria-label="Workflow action result"
+        >
+          <p ref={resultStatus} role="status" tabIndex={-1}>
+            {actionOutcome.kind === "start"
+              ? "Workflow start recorded."
+              : actionOutcome.kind === "return"
+                ? "Returned for correction."
+                : actionOutcome.kind === "cancel"
+                  ? "Workflow cancelled."
+                  : actionOutcome.status === "Completed"
+                    ? "Activity completed. Workflow complete."
+                    : "Activity completed."}
+          </p>
+          {actionOutcome.kind === "start" &&
+            canReadOccurrence &&
+            openOccurrence && (
+              <button
+                ref={startedOccurrenceButton}
+                type="button"
+                onClick={() => openOccurrence(actionOutcome.occurrenceId)}
+              >
+                Open started occurrence
+              </button>
+            )}
+          {canReadOriginalReceipt && (
+            <button
+              type="button"
+              onClick={() => setInspectReceiptId(actionOutcome.operationId)}
+            >
+              {actionOutcome.kind === "start"
+                ? "View start receipt"
+                : "View action receipt"}
+            </button>
+          )}
+        </div>
+      )}
+      <div
+        className="workflow-context-actions"
+        role="group"
+        aria-label="Workflow navigation and controls"
+      >
+        {openMyWork && (
+          <button type="button" onClick={openMyWork}>
+            Open My Work
+          </button>
+        )}
+        {((activityPane === "detail" && !runOverview) || libraryView) && (
+          <button type="button" onClick={showActivityList}>
+            {readyActivitiesLabel}
+          </button>
+        )}
+        {activityPane === "list" &&
+          requestedOccurrenceId &&
+          (!terminalRun || requestedActivityId) && (
+            <button
+              type="button"
+              onClick={() => {
+                activityFocus.current = "detail";
+                setActivityPane("detail");
+              }}
+            >
+              {requestedActivityId
+                ? "Return to activity"
+                : "Return to occurrence"}
+            </button>
+          )}
+        {canStart && !libraryView && (
+          <button
+            type="button"
+            disabled={proposalLocked}
+            onClick={() => {
+              activityFocus.current = "library";
+              setShowPublished(true);
+              setActivityPane("list");
+            }}
+          >
+            Published workflows
+          </button>
+        )}
         <button
+          className="workflow-refresh"
           ref={refreshButton}
           type="button"
           disabled={!canRefresh}
@@ -2085,330 +2644,266 @@ export function GenericWorkflow({
           {checkingAccess ? "Checking workflow access…" : "Refresh workflow"}
         </button>
       </div>
-      {currentError && (
-        <div className="alert" role="alert">
-          {currentError}
-        </div>
-      )}
-      {currentAttempt && (
-        <section className="panel" aria-label="Original workflow action">
-          <h2 ref={recoveryHeading} tabIndex={-1}>
-            {settling === "send"
-              ? "Submitting original workflow action"
-              : "Workflow outcome unknown"}
-          </h2>
-          {settling === "receipt" && (
-            <p role="status">Reading original workflow receipt…</p>
-          )}
-          <p>
-            The exact original {currentAttempt.kind} proposal and admitted
-            identity are retained in this tab. Reconcile them before changing
-            this proposal; a lost response does not mean that nothing happened.
-          </p>
-          <button
-            disabled={busy || !canReadOriginalReceipt}
-            onClick={(event) => {
-              if (currentAttempt.kind === "start")
-                trackStartFocus(event.currentTarget);
-              void inspectOriginalReceipt();
-            }}
-          >
-            Read original workflow receipt
-          </button>
-          {canReadOriginalReceipt && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void copyOriginalReceiptCheck()}
-            >
-              Copy workflow receipt check for MCP
-            </button>
-          )}
-          {receiptHandoff &&
-            receiptHandoff.key === receiptCheckKey &&
-            canReadOriginalReceipt && (
-              <p role="status">{receiptHandoff.message}</p>
-            )}
-          <button
-            disabled={busy || !canReplayOriginal || !recovery.lease}
-            onClick={(event) => {
-              if (currentAttempt.kind === "start")
-                trackStartFocus(event.currentTarget);
-              void sendOriginalAttempt(currentAttempt, recovery.lease);
-            }}
-          >
-            Reconcile original workflow action
-          </button>
-          <p>
-            {currentAttempt.admissionExpired
-              ? "The original workflow admission expired. Check its receipt again."
-              : canReadOriginalReceipt
-                ? "Check the receipt first. If no receipt is visible, you can reconcile the original request when the action is available to you."
-                : "Reconciliation submits the same original admitted request under your current access."}
-          </p>
-        </section>
-      )}
-      {result && (
-        <p ref={resultStatus} role="status" tabIndex={-1}>
-          {result}
-        </p>
-      )}
-      {result && startOutcome && (
-        <>
-          {canReadOccurrence && openOccurrence && (
-            <button
-              ref={startedOccurrenceButton}
-              type="button"
-              onClick={() => openOccurrence(startOutcome.occurrenceId)}
-            >
-              Open started occurrence
-            </button>
-          )}
-          {canReadOriginalReceipt && (
-            <button
-              type="button"
-              onClick={() => setInspectReceiptId(startOutcome.operationId)}
-            >
-              View start receipt
-            </button>
-          )}
-        </>
-      )}
       {scope && canStart && (
         <WorkflowStarter
           key={startContextKey}
           scope={scope}
+          active={libraryView}
           blocked={proposalLocked}
           activityDraft={activityDraft}
           onStart={startWorkflow}
         />
       )}
-      <section className="context-ribbon" aria-label="Workflow summary">
-        <div>
-          <small>READY NOW</small>
-          <strong>{worklistRead ? ready.length : "—"}</strong>
-        </div>
-        <div>
-          <small>COMPLETED STEPS</small>
-          <strong>{occurrence ? completed : "—"}</strong>
-        </div>
-        <div>
-          <small>TOTAL STEPS</small>
-          <strong>{occurrence ? total : "—"}</strong>
-        </div>
-        <div>
-          <small>STATUS</small>
-          <strong>{occurrence?.status || "—"}</strong>
-        </div>
-      </section>
-      <div className="guided-layout">
-        <section className="panel journey-panel">
-          <div className="section-title">
-            <div>
-              <h2>Ready activities</h2>
-              <p>
-                {targetOccurrenceId
-                  ? "Work currently assigned to you in this occurrence."
-                  : "Only work currently assigned to your verified identity appears here."}
+      <div className="guided-layout" hidden={libraryView}>
+        <section
+          className="panel journey-panel"
+          aria-label={
+            terminalRun ? "Workflow run summary" : "Assigned activity list"
+          }
+          aria-describedby={listRun ? "workflow-list-context" : undefined}
+          data-shared-run={sharedRun ? "true" : undefined}
+        >
+          {terminalRun ? (
+            <div className="workflow-run-summary">
+              <p className="workflow-run-outcome">
+                <strong>
+                  {completed} of {total} activities completed
+                </strong>
+                {terminalRun.status === "Cancelled" && (
+                  <span>
+                    Remaining activities cannot be completed in this cancelled
+                    run.
+                  </span>
+                )}
               </p>
-            </div>
-            {targetOccurrenceId && openMyWork && (
-              <button className="secondary-link" onClick={openMyWork}>
-                Open My Work
-              </button>
-            )}
-          </div>
-          {blocked.length > 0 && (
-            <p role="status">
-              {blocked.length}{" "}
-              {blocked.length === 1 ? "activity needs" : "activities need"}{" "}
-              administrator review.
-              {!targetOccurrenceId && openMyWork && (
-                <button className="secondary-link" onClick={openMyWork}>
-                  Open My Work
-                </button>
-              )}
-            </p>
-          )}
-          <label className="workflow-activity-filter">
-            Find an activity
-            <input
-              value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
-                setWorkPage(0);
-              }}
-              placeholder="Name, workflow or assignment"
-            />
-          </label>
-          <ActivityPagination
-            bounds={workBounds}
-            label="Ready"
-            empty={
-              worklistRead
-                ? "0 activities"
-                : checkingWorklist || worklistLoading
-                  ? "Checking activity count…"
-                  : "Activity count unavailable"
-            }
-            onPage={setWorkPage}
-          />
-          <div
-            className="assignment-list"
-            aria-busy={checkingWorklist || worklistLoading}
-          >
-            {visibleReady.map((item) => (
-              <button
-                disabled={proposalLocked}
-                key={`${item.occurrenceId}/${item.activityId}`}
-                aria-label={`Open activity ${item.name}`}
-                className={
-                  selected?.occurrenceId === item.occurrenceId &&
-                  selected.activityId === item.activityId
-                    ? "assignment-card active"
-                    : "assignment-card"
-                }
-                aria-pressed={
-                  selected?.occurrenceId === item.occurrenceId &&
-                  selected.activityId === item.activityId
-                }
-                onClick={() => {
-                  if (
-                    selected?.occurrenceId === item.occurrenceId &&
-                    selected.activityId === item.activityId
-                  )
-                    return;
-                  onRequestTransition(() =>
-                    setChosenActivity({
-                      context: choiceContext,
-                      occurrenceId: item.occurrenceId,
-                      activityId: item.activityId,
-                    }),
-                  );
-                }}
+              <ol
+                className="workflow-run-activities"
+                aria-label="Activities in this run"
               >
-                <span>Assigned to you</span>
-                <strong>{item.name}</strong>
-                <p>{item.kind} activity</p>
-                <small>{item.kind} · current assigned state</small>
-              </button>
-            ))}
-            {!visibleReady.length && (
-              <div className="empty-state" role="status">
-                {!app
-                  ? "Choose an application to see assigned activities."
-                  : !catalog
-                    ? catalogueUnavailable
-                      ? "Access to assigned activities could not be confirmed."
-                      : "Checking access to assigned activities…"
-                    : !canRead
-                      ? canReadOccurrence
-                        ? "Assigned activities are unavailable in this application context."
-                        : "Generic application workflows are unavailable in the current application context."
-                      : worklistLoading
-                        ? "Loading assigned activities…"
-                        : currentWorklist?.state === "error"
-                          ? "Assigned activities could not be loaded. Refresh to retry."
-                          : ready.length
-                            ? "No activities match this search."
-                            : targetOccurrenceId
-                              ? "No workflow activity in this occurrence is ready for you now."
-                              : "No generic workflow activity is ready for you now."}
+                {terminalRun.activities.map((item, position) => (
+                  <li key={item.activityId}>
+                    <span className="workflow-run-position" aria-hidden="true">
+                      {position + 1}
+                    </span>
+                    <div>
+                      <button
+                        type="button"
+                        disabled={proposalLocked}
+                        onClick={() =>
+                          selectActivity(
+                            terminalRun.occurrenceId,
+                            item.activityId,
+                          )
+                        }
+                      >
+                        <span className="sr-only">View activity</span>{" "}
+                        {definition
+                          ? activityName(item.activityId)
+                          : item.activityId}
+                      </button>
+                      <span className="workflow-run-kind">{item.kind}</span>
+                    </div>
+                    <div className="workflow-run-status">
+                      <strong>{item.status}</strong>
+                      {item.completedAt && (
+                        <time
+                          dateTime={item.completedAt}
+                          title={item.completedAt}
+                        >
+                          {recordedTimestampLabel(item.completedAt)}
+                        </time>
+                      )}
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          ) : (
+            <>
+              {blocked.length > 0 && (
+                <p role="status">
+                  {blocked.length}
+                  {worklistRead ? " " : " loaded "}
+                  {blocked.length === 1
+                    ? "activity needs"
+                    : "activities need"}{" "}
+                  administrator review.
+                </p>
+              )}
+              {currentWorklist?.state === "ready" &&
+                !currentWorklist.complete && (
+                  <p role="status">
+                    Loading remaining activities… Counts and search cover loaded
+                    activities.
+                  </p>
+                )}
+              <div className="workflow-list-toolbar">
+                <label className="workflow-activity-filter">
+                  Find an activity
+                  <input
+                    ref={activitySearch}
+                    value={query}
+                    onChange={(event) => {
+                      setListView({ query: event.target.value, page: 0 });
+                    }}
+                    placeholder="Name, workflow or assignment"
+                  />
+                </label>
+                <ActivityPagination
+                  bounds={workBounds}
+                  label="Ready"
+                  complete={worklistRead}
+                  hideSinglePageControls
+                  empty={
+                    currentWorklist?.state === "ready"
+                      ? worklistRead
+                        ? "0 activities"
+                        : "0 loaded activities"
+                      : checkingWorklist || worklistLoading
+                        ? "Checking activity count…"
+                        : "Activity count unavailable"
+                  }
+                  onPage={setWorkPage}
+                />
               </div>
-            )}
-          </div>
+              <div
+                ref={activityList}
+                className="assignment-list"
+                aria-busy={
+                  checkingWorklist || (worklistLoading && !currentWorklist)
+                }
+              >
+                {visibleReady.length > 0 && (
+                  <div className="assignment-list-heading" aria-hidden="true">
+                    <span>Activity</span>
+                    <span>{sharedRun ? "Type" : "Type · workflow"}</span>
+                    {!sharedRun && <span>Run started</span>}
+                  </div>
+                )}
+                {visibleReady.map((item) => (
+                  <button
+                    disabled={proposalLocked}
+                    key={`${item.occurrenceId}/${item.activityId}`}
+                    className={
+                      requestedOccurrenceId &&
+                      selected?.occurrenceId === item.occurrenceId &&
+                      selected.activityId === item.activityId
+                        ? "assignment-card active"
+                        : "assignment-card"
+                    }
+                    aria-pressed={
+                      Boolean(requestedOccurrenceId) &&
+                      selected?.occurrenceId === item.occurrenceId &&
+                      selected.activityId === item.activityId
+                    }
+                    onClick={() =>
+                      selectActivity(item.occurrenceId, item.activityId)
+                    }
+                  >
+                    <span className="sr-only">Open activity</span>{" "}
+                    <strong>{item.name}</strong>{" "}
+                    <small>
+                      {item.kind}
+                      {!sharedRun && <> · {item.flowName || item.flowId}</>}
+                    </small>{" "}
+                    {!sharedRun && item.occurrenceStartedAt && (
+                      <small>
+                        <span className="assignment-run-label">
+                          Run started
+                        </span>{" "}
+                        <time
+                          dateTime={item.occurrenceStartedAt}
+                          title={item.occurrenceStartedAt}
+                        >
+                          {recordedTimestampLabel(item.occurrenceStartedAt)}
+                        </time>
+                      </small>
+                    )}
+                  </button>
+                ))}
+                {!visibleReady.length && (
+                  <div className="empty-state" role="status">
+                    {!app
+                      ? "Choose an application to see assigned activities."
+                      : !catalog
+                        ? catalogueUnavailable
+                          ? "Access to assigned activities could not be confirmed."
+                          : "Checking access to assigned activities…"
+                        : !canRead
+                          ? canReadOccurrence
+                            ? "Assigned activities are unavailable in this application context."
+                            : "Generic application workflows are unavailable in the current application context."
+                          : worklistLoading
+                            ? currentWorklist?.state === "ready" && query.trim()
+                              ? "No matching activities loaded yet. The remaining activities are still loading."
+                              : "Loading assigned activities…"
+                            : currentWorklist?.state === "error"
+                              ? "Assigned activities could not be loaded. Refresh to retry."
+                              : ready.length
+                                ? "No activities match this search."
+                                : targetOccurrenceId
+                                  ? "No workflow activity in this occurrence is ready for you now."
+                                  : "No generic workflow activity is ready for you now."}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
         </section>
-        <aside className="panel task-companion">
-          <small>WORK COMPANION</small>
-          <h2>
-            {selected?.name ||
-              blockedTarget?.name ||
-              (focusedId
-                ? activityName(focusedId)
-                : canCancelOccurrence
-                  ? "Workflow occurrence"
-                  : "Choose an activity")}
-          </h2>
+        <aside
+          className="panel task-companion"
+          aria-label="Selected workflow activity"
+        >
+          <div className="workflow-activity-heading">
+            <ActivityTitle ref={activityHeading} tabIndex={-1}>
+              {selected?.name ||
+                blockedTarget?.name ||
+                (focusedId
+                  ? activityName(focusedId)
+                  : canCancelOccurrence
+                    ? "Workflow occurrence"
+                    : "Choose an activity")}
+            </ActivityTitle>
+          </div>
           {blockedTarget && (
             <p role="status">{blockedWorkflowDetail(blockedTarget)}</p>
           )}
           {occurrence && focused ? (
             <>
-              <p>
-                {definition?.definition.name || "Assigned workflow"} ·{" "}
-                {occurrence.status}
+              <p className="workflow-occurrence-context">
+                {definition?.definition.name ||
+                  selected?.flowName ||
+                  blockedTarget?.flowName ||
+                  "Assigned workflow"}{" "}
+                · Run {occurrence.status.toLocaleLowerCase()}
+                {occurrence.startedAt && (
+                  <>
+                    {" · Run started "}
+                    <time
+                      dateTime={occurrence.startedAt}
+                      title={occurrence.startedAt}
+                    >
+                      {recordedTimestampLabel(occurrence.startedAt)}
+                    </time>
+                  </>
+                )}
+                {activityDefinition && !blockedTarget && selected && (
+                  <span className="workflow-assignment-context">
+                    {` · Assigned to you · ${selected.kind} activity`}
+                  </span>
+                )}
               </p>
               <div className="progress-label">
                 <strong>
                   {completed} of {total} completed
                 </strong>
-                <span>{occurrence.status}</span>
               </div>
               <progress value={completed} max={Math.max(total, 1)} />
-              {selected && currentActivity && (
-                <section className="workflow-destination">
-                  <h3>Configured destination</h3>
-                  <p>
-                    {selected.destination.kind === "CubeView"
-                      ? `Pinned cube view ${String(selected.destination.viewId)}`
-                      : selected.destination.kind === "Artifact"
-                        ? `${String(selected.destination.artifactKind)} ${String(selected.destination.artifactId)}`
-                        : selected.destination.kind === "Function"
-                          ? `Function ${String(selected.destination.function)}`
-                          : "This destination type is not supported by the browser."}
-                  </p>
-                  <button
-                    type="button"
-                    disabled={!openDestination || proposalLocked}
-                    onClick={() => {
-                      const failure = openDestination?.(selected.destination, {
-                        occurrenceId: selected.occurrenceId,
-                        activityId: selected.activityId,
-                      });
-                      setDestinationError(failure || "");
-                    }}
-                  >
-                    Open governed destination
-                  </button>
-                  {destinationError && (
-                    <p className="inline-error" role="alert">
-                      {destinationError}
-                    </p>
-                  )}
-                </section>
-              )}
-              <ol className="step-list">
-                {occurrence.activities.map((item, position) => (
-                  <li
-                    key={item.activityId}
-                    className={
-                      item.activityId === focusedId
-                        ? "current"
-                        : item.status === "Completed"
-                          ? "complete"
-                          : ""
-                    }
-                  >
-                    <b>{position + 1}</b>
-                    <span>
-                      <strong>{activityName(item.activityId)}</strong>
-                      <small>
-                        {item.kind} ·{" "}
-                        {blockedTarget?.activityId === item.activityId
-                          ? "Blocked for review"
-                          : item.status}
-                        {item.status === "Completed" && item.completedAt
-                          ? ` · ${new Date(item.completedAt).toLocaleString()}`
-                          : ""}
-                      </small>
-                      {!reviewBasis.includes(item) && evidenceCheck(item)}
-                    </span>
-                  </li>
-                ))}
-              </ol>
               {currentReturn && returnEvidence && (
                 <section aria-label="Return instructions">
-                  <h3>Return instructions</h3>
+                  <ActivitySectionTitle className="workflow-section-heading">
+                    Return instructions
+                  </ActivitySectionTitle>
                   <p>
                     {activityName(currentReturn.activityId)} returned this
                     activity for correction.
@@ -2418,90 +2913,186 @@ export function GenericWorkflow({
                   </p>
                 </section>
               )}
-              {activityDefinition && (
-                <section aria-label="Activity responsibility and evidence">
-                  <h3>Activity requirements</h3>
-                  {!blockedTarget && (
-                    <p>
-                      {selected
-                        ? `Assigned to your verified identity for this ${selected.kind.toLowerCase()} activity.`
-                        : worklistRead
-                          ? "This activity is not currently ready and assigned to you."
-                          : checkingWorklist || worklistLoading
-                            ? "Checking whether this activity is currently assigned to you…"
-                            : "The current assignment for this activity could not be confirmed."}
-                    </p>
-                  )}
-                  <p>
-                    Prerequisites:{" "}
-                    {activityDefinition.dependsOn.length
-                      ? activityDefinition.dependsOn
-                          .map(
-                            (id) =>
-                              `${activityName(id)} (${occurrence.activities.find((item) => item.activityId === id)?.status || "Unavailable"})`,
-                          )
-                          .join(", ")
-                      : "No preceding activities required."}
-                  </p>
-                  {activityDefinition.returnTo && (
-                    <p>
-                      Configured return target:{" "}
-                      {activityName(activityDefinition.returnTo)}.
-                    </p>
-                  )}
-                  {focused.returnedToActivityId && (
-                    <p>
-                      Returned work is with{" "}
-                      {activityName(focused.returnedToActivityId)}. The same
-                      occurrence retains the remaining obligation.
-                    </p>
-                  )}
-                  {evidenceContract?.kind === "ManualAttestation" ? (
-                    <p>Manual attestation: {evidenceContract.statement}</p>
-                  ) : evidenceContract?.kind === "OperationReceipt" ? (
-                    <>
-                      <p>
-                        Required evidence: a permitted committed operation
-                        receipt for this exact activity.
-                      </p>
-                      <p>
-                        Allowed actions:{" "}
-                        {evidenceContract.allowedFunctions
-                          .map((name) =>
-                            name === "application.rule.run"
-                              ? "Application rule run"
-                              : name === "facts.numeric.batch"
-                                ? "Numeric data update"
-                                : name === "facts.expression.calculate"
-                                  ? "Calculated result"
-                                  : name,
-                          )
-                          .join(", ")}
-                        .
-                      </p>
-                      <p>
-                        {evidenceContract.requireCurrent
-                          ? "This activity requires current evidence. Currentness is rechecked when completing it."
-                          : "This activity's authored contract permits historical receipts. Currentness is not a condition of completion."}
-                      </p>
-                      {evidenceChoice && (
-                        <p role="status">
-                          Selected evidence: {evidenceChoice.label}.{" "}
-                          {evidenceChoice.current
-                            ? "Current at last check."
-                            : "Historical at last check."}{" "}
-                          Completion rechecks the configured requirement.
-                        </p>
+              <div className="workflow-task-brief">
+                {activityDefinition &&
+                  (focused.status === "Completed" ||
+                    activityDefinition.dependsOn.length > 0 ||
+                    Boolean(activityDefinition.returnTo) ||
+                    Boolean(focused.returnedToActivityId) ||
+                    (!blockedTarget && !selected)) && (
+                    <section aria-label="Activity responsibility and evidence">
+                      <ActivitySectionTitle className="workflow-section-heading">
+                        {focused.status === "Completed"
+                          ? "Activity completed"
+                          : focused.status === "Returned"
+                            ? "Returned for correction"
+                            : occurrence.status === "Cancelled"
+                              ? "Workflow cancelled"
+                              : "Activity requirements"}
+                      </ActivitySectionTitle>
+                      {focused.status === "Completed" &&
+                        focused.completedAt && (
+                          <p>
+                            Completed{" "}
+                            <time
+                              dateTime={focused.completedAt}
+                              title={focused.completedAt}
+                            >
+                              {recordedTimestampLabel(focused.completedAt)}
+                            </time>
+                            .
+                          </p>
+                        )}
+                      {!blockedTarget &&
+                        !selected &&
+                        focused.status !== "Completed" &&
+                        focused.status !== "Returned" &&
+                        occurrence.status !== "Cancelled" && (
+                          <p>
+                            {worklistRead
+                              ? "This activity is not currently ready and assigned to you."
+                              : checkingWorklist || worklistLoading
+                                ? "Checking whether this activity is currently assigned to you…"
+                                : "The current assignment for this activity could not be confirmed."}
+                          </p>
+                        )}
+                      {focused.status === "Completed" ? (
+                        <details className="workflow-completion-details">
+                          <summary>Completion details</summary>
+                          {activityRequirements}
+                          {completionRequirement}
+                        </details>
+                      ) : (
+                        activityRequirements
                       )}
-                    </>
-                  ) : (
-                    <p>
-                      Evidence requirement unavailable. Refresh before taking
-                      action.
-                    </p>
+                    </section>
                   )}
-                </section>
-              )}
+                {selected && currentActivity && (
+                  <section
+                    className="workflow-destination"
+                    aria-label="Work destination"
+                  >
+                    <ActivitySectionTitle className="workflow-section-heading">
+                      Open the work
+                    </ActivitySectionTitle>
+                    <p>
+                      {selected.destination.kind === "CubeView"
+                        ? `${destinationViewName ? "Saved view ·" : "Saved view"} ${String(selected.destination.viewId)}`
+                        : selected.destination.kind === "Artifact"
+                          ? `${selected.destination.artifactKind === "ApplicationRule" ? "Calculation rule" : selected.destination.artifactKind === "CalculatedMember" ? "Calculated member" : selected.destination.artifactKind === "ApplicationSchedule" ? "Schedule" : String(selected.destination.artifactKind)} · ${String(selected.destination.artifactId)}`
+                          : selected.destination.kind === "Function"
+                            ? taskFunctionLabel(
+                                String(selected.destination.function),
+                              ) === selected.destination.function
+                              ? "Configured operation"
+                              : taskFunctionLabel(
+                                  String(selected.destination.function),
+                                )
+                            : "This destination type is not supported by the browser."}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={
+                        !openDestination ||
+                        destinationOpening ||
+                        proposalLocked ||
+                        Boolean(destinationUnavailableReason)
+                      }
+                      onClick={async () => {
+                        destinationRequest.current?.abort();
+                        const controller = new AbortController();
+                        destinationRequest.current = controller;
+                        setDestinationOpening(true);
+                        setDestinationError("");
+                        setWorkOrigin({
+                          occurrenceId: selected.occurrenceId,
+                          activityId: selected.activityId,
+                          activityName: activityName(selected.activityId),
+                          workflowName:
+                            definition?.definition.name ||
+                            selected.flowName ||
+                            occurrence.flowId,
+                          startedAt:
+                            occurrence.startedAt ||
+                            selected.occurrenceStartedAt ||
+                            "",
+                        });
+                        try {
+                          const failure = await openDestination?.(
+                            selected.destination,
+                            {
+                              occurrenceId: selected.occurrenceId,
+                              activityId: selected.activityId,
+                            },
+                            {
+                              view: destinationView,
+                              signal: controller.signal,
+                            },
+                          );
+                          if (!controller.signal.aborted)
+                            setDestinationError(failure || "");
+                        } catch (reason) {
+                          if (!controller.signal.aborted)
+                            setDestinationError(
+                              reason instanceof Error
+                                ? reason.message
+                                : "Unable to open the work. Try again.",
+                            );
+                        } finally {
+                          if (destinationRequest.current === controller) {
+                            destinationRequest.current = null;
+                            setDestinationOpening(false);
+                          }
+                        }
+                      }}
+                    >
+                      {destinationOpening
+                        ? "Opening work…"
+                        : destinationUnavailableReason
+                          ? "Work link unavailable"
+                          : selected.destination.kind === "CubeView"
+                            ? destinationViewName
+                              ? `Open ${destinationViewName}`
+                              : `Open view ${String(selected.destination.viewId)}`
+                            : selected.destination.kind === "Artifact"
+                              ? selected.destination.artifactKind ===
+                                "ApplicationRule"
+                                ? "Open calculation rule"
+                                : selected.destination.artifactKind ===
+                                    "CalculatedMember"
+                                  ? "Open calculated member"
+                                  : selected.destination.artifactKind ===
+                                      "ApplicationSchedule"
+                                    ? "Open schedule"
+                                    : `Open ${String(selected.destination.artifactId)}`
+                              : selected.destination.kind === "Function"
+                                ? "Open work"
+                                : "Open destination"}
+                    </button>
+                    {destinationUnavailableReason && (
+                      <p
+                        className="workflow-destination-unavailable"
+                        role="status"
+                      >
+                        {destinationUnavailableReason}
+                      </p>
+                    )}
+                    {selected.destination.kind === "Function" && (
+                      <details className="workflow-operation-detail">
+                        <summary>Operation details</summary>
+                        <p>
+                          <code>{String(selected.destination.function)}</code>
+                        </p>
+                      </details>
+                    )}
+                    {destinationError && (
+                      <p className="inline-error" role="alert">
+                        {destinationError}
+                      </p>
+                    )}
+                  </section>
+                )}
+              </div>
               {!canReadDefinition && (
                 <p role="status">
                   Workflow definition reads are unavailable in this application
@@ -2517,191 +3108,305 @@ export function GenericWorkflow({
                       : "The current workflow definition could not be verified. Refresh the workflow to retry."}
                 </p>
               )}
-              {reviewBasis.length > 0 && (
-                <section
-                  aria-label="Evidence for this review"
-                  className="workflow-review-evidence"
-                >
-                  <h3>Evidence for this review</h3>
-                  <ul className="timeline-list">
-                    {reviewBasis.map((item) => (
-                      <li key={item.activityId}>
-                        <span>{activityName(item.activityId)}</span>
-                        {evidenceCheck(item, true)}
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              )}
-              {selected && (
-                <div
-                  className="workflow-actions"
-                  aria-label="Reviewed generic workflow actions"
-                >
-                  <h3>Reviewed actions</h3>
-                  {awaitingRequiredBasis && activeReviewRefusal && (
-                    <div className="alert" role="alert">
-                      <p>{activeReviewRefusal.message}</p>
-                      <p>
-                        {canAssessEvidence
-                          ? "Check each required prerequisite before accepting this review again."
-                          : "Refresh the workflow and review the activity again."}
-                      </p>
-                    </div>
-                  )}
-                  {!reviewBasisBlocked &&
-                    requiredBasisChecks.includes("unknown") && (
-                      <p role="status">
-                        Some evidence could not be verified. Submitting the
-                        review checks it again.
-                      </p>
-                    )}
-                  {evidenceContract?.kind === "OperationReceipt" && (
-                    <>
-                      <label>
-                        <span>Completion evidence</span>
-                        <select
-                          value={evidenceChoice?.selectionKey || ""}
-                          disabled={
-                            evidenceLoading || !evidencePage || proposalLocked
-                          }
-                          onChange={(event) => {
-                            setReceiptId(event.target.value);
-                          }}
-                        >
-                          <option value="">Choose completed activity</option>
-                          {evidencePage?.items.map((option) => (
-                            <option
-                              key={option.selectionKey}
-                              value={option.selectionKey}
-                              disabled={
-                                evidenceContract.requireCurrent &&
-                                !option.current
-                              }
-                            >
-                              {option.label} ·{" "}
-                              {new Date(option.occurredAt).toLocaleString()} ·{" "}
-                              {option.outcome} ·{" "}
-                              {option.current
-                                ? "Current at last check"
-                                : "Historical at last check"}
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      {evidenceLoading && (
-                        <p role="status">Loading completed activities…</p>
-                      )}
-                      {currentEvidence?.state === "ready" &&
-                        !currentEvidence.page.items.length && (
-                          <p role="status">
-                            No eligible completed activity is available for this
-                            workflow step.
-                          </p>
-                        )}
-                      {currentEvidence?.state === "unavailable" && (
-                        <p role="status">
-                          Completion evidence is unavailable. Refresh the
-                          workflow to retry the read.
-                        </p>
-                      )}
-                      {currentActivity && !canListEvidence && (
-                        <p role="status">
-                          The current application catalogue does not include a
-                          completion evidence list for this activity.
-                        </p>
-                      )}
-                      {evidencePage?.nextBeforeCommittedRevision != null && (
-                        <button
-                          type="button"
-                          disabled={evidenceLoading || proposalLocked}
-                          onClick={() => void readOlderEvidence()}
-                        >
-                          Load older completed activity
-                        </button>
-                      )}
+              {!selected &&
+                focused.status !== "Completed" &&
+                completionRequirement}
+              <div
+                className={
+                  reviewBasis.length
+                    ? "workflow-decision-grid with-evidence"
+                    : "workflow-decision-grid"
+                }
+              >
+                {reviewBasis.length > 0 && (
+                  <section
+                    aria-label="Evidence for this review"
+                    className="workflow-review-evidence"
+                  >
+                    <div className="workflow-evidence-heading">
+                      <ActivitySectionTitle className="workflow-section-heading">
+                        Evidence for this review
+                      </ActivitySectionTitle>
                       <button
                         type="button"
-                        disabled={!evidenceChoice}
+                        disabled={proposalLocked}
                         onClick={() => {
-                          if (evidenceChoice)
-                            setInspectReceiptId(evidenceChoice.selectionKey);
+                          if (checkingReviewBasis) {
+                            setPausedBasisContext(basisContext);
+                            setBasisTarget(null);
+                          } else if (basisPaused && unreadReviewBasis.length) {
+                            setPausedBasisContext(null);
+                          } else {
+                            setPausedBasisContext(null);
+                            setBasisRefresh((value) => value + 1);
+                          }
                         }}
                       >
-                        Inspect receipt before completion
+                        {checkingReviewBasis
+                          ? "Stop loading evidence"
+                          : basisPaused && unreadReviewBasis.length
+                            ? "Continue loading evidence"
+                            : "Refresh evidence"}
                       </button>
-                    </>
-                  )}
-                  {selected.kind === "Review" && (
-                    <label>
-                      <span>Return reason</span>
-                      <textarea
-                        disabled={proposalLocked}
-                        value={returnReason}
-                        onChange={(event) => {
-                          setReturnReason(event.target.value);
-                        }}
-                      />
-                    </label>
-                  )}
-                  <label>
-                    <input
-                      type="checkbox"
-                      disabled={
-                        !currentActivity ||
-                        proposalLocked ||
-                        checkingReviewBasis
+                    </div>
+                    <p
+                      className={
+                        loadingReviewBasis || basisPaused
+                          ? "workflow-evidence-progress"
+                          : "sr-only"
                       }
-                      checked={currentReviewed}
-                      onChange={(event) =>
-                        setReviewedContext(
-                          event.target.checked ? actionContextKey : null,
-                        )
-                      }
-                    />
-                    I reviewed this exact activity, evidence requirement and
-                    current occurrence state.
-                  </label>
-                  <button
-                    className="primary-action"
-                    disabled={
-                      proposalLocked ||
-                      !currentReviewed ||
-                      !evidenceReady ||
-                      reviewBasisBlocked ||
-                      !catalog?.functions[
-                        "application.workflow.activity.complete"
-                      ]
-                    }
-                    onClick={() => void act("complete")}
+                      role="status"
+                    >
+                      {loadingReviewBasis
+                        ? "Loading evidence…"
+                        : basisPaused && unreadReviewBasis.length
+                          ? "Evidence loading stopped."
+                          : requiredBasisStale
+                            ? "Required evidence is stale. Acceptance is unavailable."
+                            : "Evidence checks finished. Read the results for each activity."}
+                      {loadingReviewBasis && (
+                        <span aria-hidden="true">
+                          {" "}
+                          · {reviewBasis.length -
+                            unreadReviewBasis.length} of {reviewBasis.length}
+                        </span>
+                      )}
+                    </p>
+                    <ul className="timeline-list">
+                      {reviewBasis.map((item) => (
+                        <li key={item.activityId}>
+                          <span>{activityName(item.activityId)}</span>
+                          {evidenceCheck(item, true)}
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+                {selected && (
+                  <div
+                    className="workflow-actions"
+                    role="group"
+                    aria-label="Workflow actions"
                   >
-                    {selected.kind === "Review"
-                      ? "Accept review"
-                      : "Complete activity"}
-                  </button>
-                  {selected.kind === "Review" && (
+                    <ActivitySectionTitle className="workflow-section-heading">
+                      {selected.kind === "Review"
+                        ? "Review decision"
+                        : "Completion"}
+                    </ActivitySectionTitle>
+                    {completionRequirement}
+                    {awaitingRequiredBasis && activeReviewRefusal && (
+                      <div className="alert" role="alert">
+                        <p>{activeReviewRefusal.message}</p>
+                        <p>
+                          {canAssessEvidence
+                            ? "Check each required prerequisite before accepting this review again."
+                            : "Refresh the workflow and review the activity again."}
+                        </p>
+                      </div>
+                    )}
+                    {!reviewBasisBlocked &&
+                      requiredBasisChecks.includes("unknown") && (
+                        <p role="status">
+                          Some evidence could not be verified. Submitting the
+                          review checks it again.
+                        </p>
+                      )}
+                    {evidenceContract?.kind === "OperationReceipt" && (
+                      <>
+                        {evidencePage &&
+                          (evidencePage.items.length > 0 ||
+                            evidencePage.nextBeforeCommittedRevision !==
+                              null) && (
+                            <WorkflowEvidencePicker
+                              context={evidenceRequest}
+                              options={evidencePage?.items ?? []}
+                              value={evidenceChoice?.selectionKey || ""}
+                              disabled={
+                                evidenceLoading ||
+                                !evidencePage ||
+                                proposalLocked
+                              }
+                              requireCurrent={evidenceContract.requireCurrent}
+                              onChange={setReceiptId}
+                            >
+                              {currentEvidence?.failure && (
+                                <EvidenceReadFailureMessage
+                                  failure={currentEvidence.failure}
+                                />
+                              )}
+                              {(evidencePage.nextBeforeCommittedRevision !==
+                                null ||
+                                (currentEvidence?.state === "ready" &&
+                                  currentEvidence.loadedOlder)) && (
+                                <button
+                                  type="button"
+                                  disabled={evidenceLoading || proposalLocked}
+                                  aria-disabled={
+                                    evidencePage.nextBeforeCommittedRevision ===
+                                      null || undefined
+                                  }
+                                  onClick={(event) =>
+                                    void readOlderEvidence(event.currentTarget)
+                                  }
+                                >
+                                  {evidencePage.nextBeforeCommittedRevision ===
+                                  null
+                                    ? "All completed activities loaded"
+                                    : "Load older completed activity"}
+                                </button>
+                              )}
+                            </WorkflowEvidencePicker>
+                          )}
+                        {evidenceLoading && (
+                          <p role="status">Loading completed activities…</p>
+                        )}
+                        {currentEvidence?.state === "ready" &&
+                          !currentEvidence.page.items.length && (
+                            <p role="status">
+                              No eligible completed activity is available for
+                              this workflow step.
+                            </p>
+                          )}
+                        {!evidencePage && currentEvidence?.failure && (
+                          <EvidenceReadFailureMessage
+                            failure={currentEvidence.failure}
+                          />
+                        )}
+                        {currentActivity && !canListEvidence && (
+                          <p role="status">
+                            The current application catalogue does not include a
+                            completion evidence list for this activity.
+                          </p>
+                        )}
+                        <button
+                          type="button"
+                          className="workflow-receipt-inspect"
+                          disabled={!evidenceChoice}
+                          onClick={() => {
+                            if (evidenceChoice)
+                              setInspectReceiptId(evidenceChoice.selectionKey);
+                          }}
+                        >
+                          View receipt
+                        </button>
+                      </>
+                    )}
+
                     <button
-                      className="secondary-action"
+                      className="primary-action"
                       disabled={
                         proposalLocked ||
-                        !currentReviewed ||
-                        !returnReason.trim() ||
-                        !currentActivity ||
-                        !activityDefinition?.returnTo ||
+                        checkingReviewBasis ||
+                        !evidenceReady ||
+                        reviewBasisBlocked ||
                         !catalog?.functions[
-                          "application.workflow.activity.return"
+                          "application.workflow.activity.complete"
                         ]
                       }
-                      onClick={() => void act("return")}
+                      onClick={(event) =>
+                        void act("complete", event.currentTarget)
+                      }
                     >
-                      Return to{" "}
-                      {activityDefinition?.returnTo
-                        ? activityName(activityDefinition.returnTo)
-                        : "configured predecessor"}
+                      {selected.kind === "Review"
+                        ? "Accept review"
+                        : "Complete activity"}
                     </button>
-                  )}
-                </div>
-              )}
+                    {selected.kind === "Review" && (
+                      <details
+                        className="workflow-return-choice"
+                        open={returnChoiceOpen}
+                        onToggle={(event) =>
+                          setReturnView({ open: event.currentTarget.open })
+                        }
+                      >
+                        <summary>Return for correction</summary>
+                        <label>
+                          <span>Return reason</span>
+                          <textarea
+                            ref={returnReasonInput}
+                            placeholder="Explain the correction needed before this can be accepted."
+                            disabled={proposalLocked}
+                            value={returnReason}
+                            onChange={(event) => {
+                              setReturnReason(event.target.value);
+                            }}
+                          />
+                        </label>
+                        <button
+                          className="secondary-action"
+                          disabled={
+                            proposalLocked ||
+                            checkingReviewBasis ||
+                            !returnReason.trim() ||
+                            !currentActivity ||
+                            !activityDefinition?.returnTo ||
+                            !catalog?.functions[
+                              "application.workflow.activity.return"
+                            ]
+                          }
+                          onClick={(event) =>
+                            void act("return", event.currentTarget)
+                          }
+                        >
+                          Return to{" "}
+                          {activityDefinition?.returnTo
+                            ? activityName(activityDefinition.returnTo)
+                            : "configured predecessor"}
+                        </button>
+                      </details>
+                    )}
+                  </div>
+                )}
+              </div>
+              <details
+                className="workflow-process"
+                open={blockedTarget ? true : undefined}
+              >
+                <summary>
+                  All activities in this workflow · {completed} of {total}{" "}
+                  completed
+                </summary>
+                <p>
+                  Run ID: <code>{occurrence.occurrenceId}</code>
+                </p>
+                <ol className="step-list">
+                  {occurrence.activities.map((item, position) => (
+                    <li
+                      key={item.activityId}
+                      className={
+                        item.activityId === focusedId
+                          ? "current"
+                          : item.status === "Completed"
+                            ? "complete"
+                            : ""
+                      }
+                    >
+                      <b>{position + 1}</b>
+                      <span>
+                        <strong>{activityName(item.activityId)}</strong>
+                        <small>
+                          {item.kind} ·{" "}
+                          {blockedTarget?.activityId === item.activityId
+                            ? "Blocked for review"
+                            : item.status}
+                          {item.status === "Completed" && item.completedAt && (
+                            <>
+                              {" · "}
+                              <time
+                                dateTime={item.completedAt}
+                                title={item.completedAt}
+                              >
+                                {recordedTimestampLabel(item.completedAt)}
+                              </time>
+                            </>
+                          )}
+                        </small>
+                        {!reviewBasis.includes(item) && evidenceCheck(item)}
+                      </span>
+                    </li>
+                  ))}
+                </ol>
+              </details>
             </>
           ) : !canCancelOccurrence ? (
             <p role="status">
@@ -2717,15 +3422,17 @@ export function GenericWorkflow({
                       ? "The requested workflow occurrence could not be read. Refresh to check its current status."
                       : requestedActivityId && occurrence
                         ? "The requested activity is unavailable in this occurrence."
-                        : "Select assigned work to inspect its authoritative occurrence."}
+                        : "Select assigned work to inspect its occurrence."}
             </p>
           ) : null}
           {occurrence && canCancelOccurrence && (
             <section
               aria-label="Occurrence administration"
-              className="workflow-actions"
+              className="workflow-actions workflow-administration"
             >
-              <h3>Occurrence administration</h3>
+              <ActivitySectionTitle className="workflow-section-heading">
+                Occurrence administration
+              </ActivitySectionTitle>
               <p>
                 {definition?.definition.name || occurrence.flowId} ·{" "}
                 {occurrence.status} · {completed} of {total} activities
@@ -2734,7 +3441,7 @@ export function GenericWorkflow({
               <button
                 className="danger-action"
                 disabled={proposalLocked}
-                onClick={() => void act("cancel")}
+                onClick={(event) => void act("cancel", event.currentTarget)}
               >
                 Cancel occurrence
               </button>
@@ -2742,54 +3449,75 @@ export function GenericWorkflow({
           )}
         </aside>
       </div>
-      {occurrence && (
+      {occurrence && (activityPane === "detail" || runOverview) && (
         <section className="panel progress-panel" aria-label="Activity history">
-          <div className="section-title">
-            <div>
-              <h2>Activity history</h2>
-              <p>Recorded transitions for this workflow occurrence.</p>
-            </div>
-          </div>
-          <ol className="timeline-list">
-            {historyEvents.map((event) => {
-              const returned = reviewReturnEvidence(event);
-              return (
-                <li key={event.ordinal}>
-                  <b>{returned ? "Review returned" : event.eventType}</b>
-                  <div>
-                    <span>{activityName(event.activityId)}</span>
-                    {returned && (
-                      <>
-                        <p>
-                          Returned to {activityName(returned.targetActivityId)}
-                        </p>
-                        <p className="workflow-return-reason">
-                          {returned.reason}
-                        </p>
-                      </>
-                    )}
-                  </div>
-                  <small>{new Date(event.createdAt).toLocaleString()}</small>
-                </li>
-              );
-            })}
-          </ol>
-          {history?.error && <p role="alert">{history.error}</p>}
-          {occurrence.nextEventOrdinal != null && (
-            <button
-              type="button"
-              aria-disabled={Boolean(history?.pending || nextHistory === null)}
-              onClick={() => void loadActivityHistory()}
-            >
-              {history?.pending
-                ? "Loading activity history…"
-                : nextHistory !== null
-                  ? "Load more activity history"
-                  : historyChanged
-                    ? "Refresh required to load more history"
-                    : "All activity history loaded"}
-            </button>
-          )}
+          <details
+            key={`${occurrence.occurrenceId}:${focused?.activityId ?? ""}:${runOverview}`}
+            open={!terminalRun && focused?.status !== "Completed"}
+            className="workflow-history-details"
+          >
+            <summary>
+              <h2>Activity history</h2>{" "}
+              <span>
+                {historyEvents.length}{" "}
+                {historyEvents.length === 1 ? "event" : "events"}
+                {(nextHistory !== null || historyChanged) && " loaded"}
+              </span>
+            </summary>
+            <ol className="timeline-list">
+              {historyEvents.map((event) => {
+                const returned = reviewReturnEvidence(event);
+                return (
+                  <li key={event.ordinal}>
+                    <b>
+                      {workflowEventLabels[event.eventType] || event.eventType}
+                    </b>
+                    <div>
+                      <span>
+                        {event.activityId
+                          ? activityName(event.activityId)
+                          : definition?.definition.name || occurrence.flowId}
+                      </span>
+                      {returned && (
+                        <>
+                          <p>
+                            Returned to{" "}
+                            {activityName(returned.targetActivityId)}
+                          </p>
+                          <p className="workflow-return-reason">
+                            {returned.reason}
+                          </p>
+                        </>
+                      )}
+                    </div>
+                    <small>
+                      <time dateTime={event.createdAt} title={event.createdAt}>
+                        {recordedTimestampLabel(event.createdAt)}
+                      </time>
+                    </small>
+                  </li>
+                );
+              })}
+            </ol>
+            {history?.error && <p role="alert">{history.error}</p>}
+            {occurrence.nextEventOrdinal != null && (
+              <button
+                type="button"
+                aria-disabled={Boolean(
+                  history?.pending || nextHistory === null,
+                )}
+                onClick={() => void loadActivityHistory()}
+              >
+                {history?.pending
+                  ? "Loading activity history…"
+                  : nextHistory !== null
+                    ? "Load more activity history"
+                    : historyChanged
+                      ? "Refresh required to load more history"
+                      : "All activity history loaded"}
+              </button>
+            )}
+          </details>
         </section>
       )}
       {scope && inspectReceiptId && (
@@ -2798,7 +3526,8 @@ export function GenericWorkflow({
           catalog={catalog}
           operationId={inspectReceiptId}
           title={
-            inspectReceiptId === startOutcome?.operationId
+            actionOutcome?.kind === "start" &&
+            inspectReceiptId === actionOutcome.operationId
               ? "Workflow start receipt"
               : undefined
           }

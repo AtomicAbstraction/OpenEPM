@@ -149,9 +149,20 @@ function section(name: "python" | "rules") {
 }
 
 async function pythonField() {
-  const summary = await screen.findByText("Create a program");
-  const disclosure = summary.closest("details")!;
-  if (!disclosure.open) fireEvent.click(summary);
+  await waitFor(() =>
+    expect(
+      screen.queryByLabelText("Python rule key") ||
+        screen.queryByRole("button", { name: "Resume editing" }) ||
+        screen.queryByRole("button", { name: "Create a program" }),
+    ).not.toBeNull(),
+  );
+  if (!screen.queryByLabelText("Python rule key")) {
+    const opener =
+      screen.queryByRole("button", { name: "Resume editing" }) ||
+      screen.getByRole("button", { name: "Create a program" });
+    await waitFor(() => expect(opener).toBeEnabled());
+    fireEvent.click(opener);
+  }
   const field = await screen.findByLabelText("Python rule key");
   await waitFor(() => expect(field).toBeEnabled());
   return field;
@@ -159,6 +170,11 @@ async function pythonField() {
 
 async function newRule() {
   section("rules");
+  const restored = screen.queryByLabelText("ApplicationRule source ID");
+  if (restored) {
+    await waitFor(() => expect(restored).toBeVisible());
+    return;
+  }
   const button = await screen.findByRole("button", { name: "New rule" });
   await waitFor(() => expect(button).toBeEnabled());
   fireEvent.click(button);
@@ -177,14 +193,15 @@ it("opens and reopens an independent new rule while preserving both real source 
   expect(rule).toHaveValue("");
   fireEvent.change(rule, { target: { value: "unsaved-rule-source" } });
   await waitFor(() => expect(unsavedWorkSnapshot()).toHaveLength(2));
-  // Starting over in this already-open editor remains a replacement transition.
-  fireEvent.click(screen.getByRole("button", { name: "New rule" }));
+  // Returning to the library from this editor remains a guarded transition.
+  fireEvent.click(screen.getByRole("button", { name: "All rules" }));
   expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   expect(rule).toHaveValue("unsaved-rule-source");
   section("python");
-  await waitFor(async () =>
-    expect(await pythonField()).toHaveValue("unsaved-python-source"),
+  const resumedPython = await pythonField();
+  await waitFor(() =>
+    expect(resumedPython).toHaveValue("unsaved-python-source"),
   );
   await newRule();
   expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
@@ -194,8 +211,9 @@ it("opens and reopens an independent new rule while preserving both real source 
     ),
   );
   section("python");
-  await waitFor(async () =>
-    expect(await pythonField()).toHaveValue("unsaved-python-source"),
+  const returnedPython = await pythonField();
+  await waitFor(() =>
+    expect(returnedPython).toHaveValue("unsaved-python-source"),
   );
   expect(unsavedWorkSnapshot()).toHaveLength(2);
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -211,9 +229,7 @@ it("keeps the global guard when unrelated work cannot be preserved", async () =>
   );
   section("rules");
   expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
-  expect(
-    screen.getByRole("heading", { name: "Python programs" }),
-  ).toBeInTheDocument();
+  expect(window.location.hash).toContain("section=python");
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
   warning.unmount();
   section("rules");

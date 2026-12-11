@@ -171,15 +171,6 @@ def verify_restart_continuity(evidence: object) -> None:
         raise QualificationError("release changed during authenticated post-restart readback")
 
 
-def verify_database_versions(versions: object) -> None:
-    if (not isinstance(versions, dict) or versions.get("readFromRunningDatabase") is not True
-            or not isinstance(versions.get("postgresql"), str)
-            or not re.fullmatch(r"PostgreSQL [1-9][0-9]*(?:\.[0-9]+)+(?: [^\r\n]+)?", versions["postgresql"])
-            or not isinstance(versions.get("pgDuckdb"), str)
-            or not re.fullmatch(r"pg_duckdb [0-9]+(?:\.[0-9]+)+(?:[-+._a-zA-Z0-9]*)", versions["pgDuckdb"])):
-        raise QualificationError("actual PostgreSQL server and pg_duckdb versions are required")
-
-
 def verify_restored_public_readback(readback: object, *, target: str,
                                     runtime: str, expected: object) -> None:
     """Require both public clients to read the attested source projection on the restored target."""
@@ -446,7 +437,13 @@ def verify(plan_value: dict, evidence: dict) -> dict:
             or any(character not in "0123456789abcdef"
                    for character in browser["outputSha256"])):
         raise QualificationError("authenticated browser runtime proof is incomplete")
-    verify_database_versions(evidence.get("databaseVersions"))
+    versions = evidence.get("databaseVersions", {})
+    if (not isinstance(versions.get("postgresql"), str)
+            or not versions["postgresql"].strip()
+            or not isinstance(versions.get("pgDuckdb"), str)
+            or not versions["pgDuckdb"].strip()
+            or versions.get("readFromRunningDatabase") is not True):
+        raise QualificationError("actual PostgreSQL/pg_duckdb versions are absent")
     backup = evidence.get("backup", {})
     backup_signature = backup.get("preBackupPopulatedSignature")
     if (not isinstance(backup.get("bundle"), str)

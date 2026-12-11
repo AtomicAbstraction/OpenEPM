@@ -4,37 +4,38 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
-  padding: 5px;
-  margin: 0 0 12px;
-  background: #efedf5;
-  border: 1px solid #e0dce9;
-  border-radius: 9px;
+  gap: 2px;
+  padding: 3px;
+  margin: 0 0 10px;
+  background: #eaf0f7;
+  border: 1px solid var(--line);
+  border-radius: 5px;
 }
 .workspace-section-nav button,
 .workspace-tabs button {
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: 3px;
   background: transparent;
-  color: #665d76;
+  color: var(--muted);
   font: inherit;
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 550;
-  padding: 9px 13px;
+  min-height: 32px;
+  padding: 5px 10px;
   cursor: pointer;
 }
 .workspace-section-nav button:hover,
 .workspace-tabs button:hover {
-  background: #f8f6fc;
-  color: #493c65;
+  background: var(--surface);
+  color: var(--ink);
 }
 .workspace-section-nav button[aria-current="page"],
 .workspace-tabs button[aria-current="page"],
 .workspace-tabs button[aria-selected="true"] {
   background: #fff;
-  border-color: #e1dce9;
-  color: #5e3fbd;
-  box-shadow: 0 1px 3px #3223500c;
+  border-color: var(--control-border);
+  color: var(--accent);
+  box-shadow: none;
 }
 .capability-page > .capability-activity {
   margin-top: 0;
@@ -292,10 +293,6 @@
 .python-workspace .workspace-create-disclosure > .python-authoring {
   padding: 20px;
 }
-.python-workspace .python-authoring-fields:has(input[type="datetime-local"]) {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  max-width: 1120px;
-}
 .python-workspace .python-authoring-fields > button {
   align-self: end;
   justify-self: start;
@@ -367,11 +364,368 @@
   .python-workspace .workspace-create-disclosure > .python-authoring {
     padding: 16px;
   }
-  .python-workspace .python-authoring-fields,
-  .python-workspace .python-authoring-fields:has(input[type="datetime-local"]) {
+  .python-workspace .python-authoring-fields {
     grid-template-columns: minmax(0, 1fr);
   }
   .python-workspace .python-authoring-fields > button {
     width: 100%;
   }
+}
+
+/* Local task destinations keep the application rail stable. */
+.destination-section-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 6px var(--workarea-gutter) 0;
+  border-bottom: 1px solid var(--line);
+}
+.destination-section-nav button {
+  min-height: var(--control-height);
+  padding: 5px 12px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  cursor: pointer;
+}
+.destination-section-nav button[aria-current="page"] {
+  color: var(--accent);
+  border-bottom-color: currentColor;
+  font-weight: 650;
+}
+.destination-section-nav button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.workspace-help {
+  color: var(--muted);
+  font-size: 13px;
+}
+.workspace-help summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.workspace-help p {
+  max-width: 65ch;
+}
+@media (max-width: 650px) {
+  :root {
+    --workarea-gutter: 12px;
+    --workarea-inset: 12px;
+  }
+}
+
+.catalog-list-detail {
+  display: grid;
+  grid-template-columns: minmax(280px, 1fr) minmax(320px, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+.catalog-list-detail > * {
+  min-width: 0;
+}
+.catalog-list-detail .react-cube-grid {
+  min-width: 0;
+  width: 100%;
+}
+.catalog-list-detail .react-cube-grid th,
+.catalog-list-detail .react-cube-grid td {
+  padding: 6px 8px;
+  overflow-wrap: anywhere;
+}
+.catalog-list-detail .selected-row {
+  background: var(--accent-soft);
+}
+.catalog-list-detail th button {
+  text-align: left;
+  white-space: normal;
+}
+.catalog-record {
+  padding: 12px 16px;
+  border-left: 1px solid var(--line);
+  background: var(--surface);
+}
+.catalog-record h3 {
+  margin: 0 0 12px;
+}
+.catalog-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.catalog-fields > div {
+  min-width: 0;
+}
+.catalog-fields dt {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.catalog-fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.catalog-fields dd > input,
+.catalog-fields dd > textarea,
+.catalog-fields dd > select {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-height);
+}
+.catalog-fields dd > button {
+  margin: 4px 6px 4px 0;
+}
+.metadata-column-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 1100px) {
+  .catalog-list-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .catalog-record {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+
+/* Keep each existing editor beside its catalogue/result without adding a state owner. */
+.management-catalog-detail,
+.decision-workspace,
+.definition-source-layout {
+  display: grid;
+  gap: 20px;
+  align-items: start;
+  min-width: 0;
+}
+.management-catalog,
+.management-detail,
+.decision-catalog,
+.decision-detail,
+.definition-source-main,
+.definition-source-outcome {
+  min-width: 0;
+}
+.management-detail,
+.definition-source-outcome {
+  border-inline-start: 2px solid var(--line, #e5e7ef);
+  padding-inline-start: 16px;
+}
+.definition-source-outcome:empty {
+  display: none;
+}
+.management-detail > h4 {
+  margin: 0 0 12px;
+}
+.management-detail .python-authoring-fields {
+  margin-top: 0;
+}
+.decision-catalog ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.decision-catalog li {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line, #e5e7ef);
+  font-size: 13px;
+}
+.decision-catalog li button {
+  display: block;
+  text-align: start;
+  margin-bottom: 4px;
+}
+.decision-detail form {
+  margin-top: 16px;
+}
+.decision-detail label {
+  display: grid;
+  gap: 5px;
+  margin-bottom: 12px;
+}
+.decision-detail input,
+.decision-detail textarea {
+  width: 100%;
+  box-sizing: border-box;
+}
+.layout-stage-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  list-style: none;
+  padding: 0;
+  margin: 12px 0;
+  font-size: 13px;
+}
+.layout-stage-summary li {
+  padding-block: 5px;
+  color: var(--muted, #686477);
+}
+.layout-stage-summary [aria-current="step"] {
+  color: var(--ink, #30283e);
+  font-weight: 650;
+  border-bottom: 2px solid var(--accent, #7250b5);
+}
+.layout-stage-caption {
+  font-size: 13px;
+  font-weight: 600;
+}
+.server-administration-page .directory-table th,
+.server-administration-page .directory-table td {
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.server-administration-page .directory-table th {
+  text-transform: none;
+  letter-spacing: normal;
+}
+@media (min-width: 1200px) {
+  .management-catalog-detail {
+    grid-template-columns: minmax(330px, 0.85fr) minmax(0, 1.15fr);
+  }
+  .decision-workspace {
+    grid-template-columns: minmax(220px, 0.65fr) minmax(0, 1.7fr);
+  }
+}
+@media (min-width: 1400px) {
+  .definition-source-layout:has(.definition-source-outcome:not(:empty)) {
+    grid-template-columns: minmax(0, 1.3fr) minmax(340px, 0.85fr);
+  }
+}
+@media (max-width: 700px) {
+  .management-detail,
+  .definition-source-outcome {
+    border-inline-start: 0;
+    padding-inline-start: 0;
+  }
+}
+
+.program-run-details {
+  min-width: 0;
+  padding: 12px 16px;
+  border-inline-start: 3px solid var(--accent);
+  background: #f8f6fc;
+  overflow-wrap: anywhere;
+}
+.program-run-details .section-heading-row {
+  margin: 0 0 12px;
+}
+.program-run-details h4 {
+  margin: 0;
+}
+.program-run-details .execution-status-card {
+  border: 0;
+  padding: 0;
+}
+.react-cube-grid td.program-run-detail-cell {
+  padding: 0;
+  white-space: normal;
+}
+
+.python-schedules,
+.program-schedule-runs,
+.program-schedule-toolbar label,
+.program-schedule-toolbar input {
+  min-width: 0;
+}
+.python-schedules {
+  grid-template-columns: minmax(0, 1fr);
+}
+.program-schedule-toolbar input {
+  width: 100%;
+}
+@media (max-width: 700px) {
+  .program-schedule-toolbar label {
+    flex-wrap: wrap;
+  }
+  .program-runs-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .program-runs-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "schedule inspect" "due status";
+    border-bottom: 1px solid var(--line);
+  }
+  .python-schedules .program-runs-table :is(th, td) {
+    min-width: 0;
+    position: static;
+    border: 0;
+  }
+  .program-runs-table th[scope="row"] {
+    grid-area: schedule;
+  }
+  .program-runs-table td:nth-child(2) {
+    grid-area: due;
+  }
+  .program-runs-table td:nth-child(3) {
+    grid-area: status;
+  }
+  .program-runs-table td:nth-child(4) {
+    grid-area: inspect;
+  }
+  .program-runs-table tbody .program-run-detail-row {
+    display: block;
+  }
+  .python-schedules .program-run-detail-cell {
+    display: block;
+    padding: 0;
+  }
+  .program-run-details .section-heading-row {
+    gap: 8px;
+  }
+}
+
+.python-execution-inspection {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.python-execution-inspection :is(p, h5) {
+  margin: 0;
+}
+.python-execution-inspection h5 {
+  font-size: 13px;
+}
+.python-execution-inspection > button {
+  justify-self: start;
+}
+.python-execution-inspection ul {
+  margin: 8px 0;
+  padding-inline-start: 20px;
+}
+.python-execution-inspection li + li {
+  margin-top: 12px;
+}
+.python-execution-inspection li > :is(span, details) {
+  margin-top: 6px;
+}
+.python-execution-inspection dl {
+  margin: 8px 0;
+}
+.python-execution-inspection dd {
+  margin-inline-start: 0;
+}
+.schedule-run-failure {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: #fff7f6;
+  border-inline-start: 3px solid #b42318;
+  overflow-wrap: anywhere;
+}
+.schedule-run-failure p {
+  margin: 0 0 8px;
 }

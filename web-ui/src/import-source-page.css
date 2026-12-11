@@ -1,0 +1,203 @@
+.import-source-page {
+  min-width: 0;
+}
+.source-view-switch,
+.source-record-pages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 8px 0;
+}
+.source-view-switch button[aria-pressed="true"] {
+  background: #eaf1ff;
+  border-color: #4773c1;
+  color: #173f82;
+}
+.import-source-page h4 {
+  margin: 10px 0;
+  font-size: 14px;
+}
+.source-shared-context {
+  padding: 9px 12px;
+  margin: 10px 0;
+  background: #edf2fa;
+  border: 1px solid var(--line, #d4ddeb);
+  border-radius: 4px;
+}
+.source-shared-context > strong {
+  display: block;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+.source-shared-context dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 0;
+}
+.source-shared-context dl > div {
+  display: flex;
+  gap: 7px;
+  min-width: 0;
+}
+.source-shared-context dt {
+  color: var(--muted, #53647c);
+}
+.source-shared-context dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.source-records-scroll {
+  max-height: 32rem;
+  overflow: auto;
+  border: 1px solid var(--line, #d4ddeb);
+  border-radius: 4px;
+}
+.source-records-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 13px;
+}
+.source-records-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #e8eef7;
+}
+.source-records-table th,
+.source-records-table td {
+  padding: 8px 10px;
+  vertical-align: top;
+  text-align: left;
+  border-bottom: 1px solid var(--line, #d4ddeb);
+  overflow-wrap: anywhere;
+}
+.source-records-table thead th:first-child {
+  width: 72px;
+}
+.source-records-table thead th:nth-child(2) {
+  width: 35%;
+}
+.source-records-table thead th:last-child {
+  width: 74px;
+}
+.source-records-table dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  margin: 0;
+}
+.source-records-table dt,
+.source-record-kind {
+  display: block;
+  color: var(--muted, #53647c);
+  font-size: 12px;
+  margin-bottom: 2px;
+}
+.source-records-table dd {
+  margin: 0;
+  font-weight: 600;
+}
+.source-record-number {
+  display: block;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.source-record-editor {
+  padding: 12px;
+  background: #f5f7fb;
+  border: 1px solid var(--line, #d4ddeb);
+  border-radius: 4px;
+}
+.source-record-editor > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.source-record-editor h4 {
+  margin: 0 0 4px;
+}
+.source-record-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr));
+  gap: 10px 14px;
+  margin: 10px 0;
+}
+.source-record-editor label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.data-load-journey .source-record-field-input,
+.source-record-field-input {
+  min-height: 38px;
+  height: 38px;
+  font-family: inherit;
+}
+.data-load-journey .source-record-value-input,
+.source-record-value-input {
+  min-height: 112px;
+  font-family: inherit;
+}
+.source-record-editor details {
+  margin-top: 12px;
+}
+.source-record-pages {
+  justify-content: flex-end;
+}
+.source-record-pages > span {
+  margin-right: auto;
+}
+@media (max-width: 600px) {
+  .source-records-scroll {
+    max-height: 28rem;
+  }
+  .source-records-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .source-records-table tbody tr {
+    display: grid;
+    grid-template-columns: 42px minmax(0, 1fr) 68px;
+    border-bottom: 1px solid var(--line, #d4ddeb);
+  }
+  .source-records-table th,
+  .source-records-table td {
+    border: 0;
+    min-width: 0;
+    padding: 8px;
+  }
+  .source-records-table td:nth-child(3) {
+    grid-column: 2/4;
+    grid-row: 2;
+    padding-top: 0;
+  }
+  .source-records-table td:last-child {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .source-record-number {
+    text-align: left;
+  }
+  .source-record-fields {
+    grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr));
+  }
+  .source-record-editor > header {
+    flex-wrap: wrap;
+  }
+}
+
+.data-load-journey .source-record-value-input[rows="1"],
+.source-record-value-input[rows="1"] {
+  min-height: 38px;
+  height: 38px;
+  max-width: 24rem;
+}

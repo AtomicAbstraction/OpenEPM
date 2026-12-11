@@ -35,6 +35,7 @@ REQUIRED_OBSERVATIONS = frozenset((
 ))
 SOURCE_FILES = tuple(dict.fromkeys((*CONTRACT_SOURCES,
     'epm_core/postgres_source_batch.py',
+    'epm_core/source_csv_diagnostics.py',
     'epm_core/postgres_source_upload_manifest.py',
     'epm_core/postgres_import_execution.py',
     'epm_core/postgres_transfer_artifacts.py',

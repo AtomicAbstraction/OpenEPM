@@ -13,7 +13,7 @@ from .operation_admission_contract import authenticate_operation_admission, is_s
 from .persistence_contract import ApplicationScope
 from .postgres_access import (AccessDenied,PostgresAccessChecker,
                               VerifiedIdentity,durable_authority_fields)
-from .postgres_application_rules import (_ID_BODY, RUN, RUN_CANCEL, RUN_READ,
+from .postgres_application_rules import (_ID_BODY, RUN, RUN_CANCEL, RUN_READ, RUN_LIST,
     RUN_RECONCILE,
     STORED_FUNCTION,
     PostgresApplicationRules, SealedApplicationRule)
@@ -31,6 +31,20 @@ from .python_program_execution import (SealedPlan, UnitCheckpoint,
 
 _HEX32=re.compile(r'^[0-9a-f]{32}$')
 _KEY=re.compile(r'^[A-Za-z0-9._-]{8,128}$')
+
+# These codes come from the shared numeric evaluator, after authorization and
+# before submission. Other ValueErrors may describe an uncertain operation.
+_NUMERIC_PREVIEW_REJECTIONS=frozenset((
+    'NUMERIC_SEQUENCE_DIVISION_BY_ZERO',
+    'NUMERIC_SEQUENCE_REFERENCED_VALUE_MISSING',
+    'NUMERIC_SEQUENCE_AMOUNT_OUT_OF_RANGE',
+))
+
+
+class _RuleChildPreviewRejected(ValueError):
+    def __init__(self, workflow, operation, code):
+        super().__init__(code)
+        self.workflow, self.operation, self.code = workflow, operation, code
 
 
 def _workflow_id_schema():
@@ -74,6 +88,8 @@ def _workflow_wire_fields():
         'parameters': {'type': 'object'}, 'metadataRevision': revision, 'memberCount': revision})
     bindings = {'bindings': {'type': 'object'}, 'bindingDigest': digest,
         'argumentsDigest': digest, 'memberListPins': {'type': 'array', 'items': rule_binding}}
+    bindings['errorCode']={'type':'string','minLength':1,'maxLength':200,
+        'description':'Recorded native failure cause. Inspect checkpoint receipts and lineage for committed effects.'}
     return fields, bindings, workflow['description']
 
 
@@ -130,6 +146,56 @@ def workflow_effect_program_contract(function: str) -> dict:
         examples=[read_example(function, request, name=name, binding=binding)], semantic_rules=rules)
     contract['programContract']['recovery'] = recovery
     return contract
+
+
+def run_list_program_contract() -> dict:
+    from .metadata_read_contract import read_contract, read_example
+    from .postgres_numeric_catalog import obj
+    from .python_program_execution import MAX_OPERATIONS
+
+    sequence = {'type': 'integer', 'minimum': 0, 'maximum': 9007199254740991}
+    status = {'enum': [item.value for item in WorkflowStatus]}
+    count = {'type': 'integer', 'minimum': 0, 'maximum': MAX_OPERATIONS}
+    arguments = obj({'beforeSequence': {**sequence, 'default': 0},
+        'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100, 'default': 100},
+        'query': {'type': 'string', 'maxLength': 200, 'pattern': r'^[^\x00-\x1f\x7f]*(?![\s\S])'},
+        'status': status}, [])
+    row = obj({'sequence': {**sequence, 'minimum': 1}, 'workflowId': _workflow_id_schema(),
+        'ruleId': {'type': 'string', 'pattern': '^' + _ID_BODY + r'(?![\s\S])'},
+        'status': status, 'unitCount': {**count, 'minimum': 1},
+        'committedUnits': count, 'remainingUnits': count,
+        'createdAt': {'type': 'string', 'format': 'date-time'},
+        'updatedAt': {'type': 'string', 'format': 'date-time'}})
+    return read_contract(RUN_LIST, arguments,
+        obj({'runs': {'type': 'array', 'maxItems': 100, 'items': row},
+             'nextSequence': sequence, 'hasMore': {'type': 'boolean'}}),
+        owner='PostgresApplicationRuleWorkflowStore',
+        examples=[read_example(RUN_LIST, {'limit': 100},
+            name='Find your original calculation runs',
+            binding='Use the selected application. Open a returned workflowId with application.rule.run.read.')],
+        semantic_rules=[
+            'Only the original caller with the same current effective dimensional scope can discover a run. This never grants generic task access.',
+            'Rows are newest admission first. Pass nextSequence as beforeSequence only when hasMore is true; retain the same filters. Refresh from zero to include newer runs.',
+            'Rule and status filters apply before pagination. Status and committed counts are current observations, not a snapshot across pages.',
+            'Each row identifies an original run, independent of the current rule definition. Read that workflowId for original inputs, steps and receipts.'])
+
+
+def parse_run_list(program):
+    if (type(program) is not dict or set(program) != {'languageVersion', 'function', 'arguments'}
+            or type(program.get('languageVersion')) is not int or program['languageVersion'] != 2
+            or program.get('function') != RUN_LIST or type(program.get('arguments')) is not dict):
+        raise ValueError('APPLICATION_RULE_RUN_LIST_PROGRAM_INVALID')
+    args = program['arguments']
+    if set(args) - {'beforeSequence', 'limit', 'query', 'status'}:
+        raise ValueError('APPLICATION_RULE_RUN_LIST_PROGRAM_INVALID')
+    cursor, limit, query, status = (args.get('beforeSequence', 0), args.get('limit', 100),
+        args.get('query', ''), args.get('status'))
+    if (type(cursor) is not int or not 0 <= cursor <= 9007199254740991
+            or type(limit) is not int or not 1 <= limit <= 100
+            or type(query) is not str or len(query) > 200 or re.search(r'[\x00-\x1f\x7f]', query)
+            or ('status' in args and (type(status) is not str or status not in {s.value for s in WorkflowStatus}))):
+        raise ValueError('APPLICATION_RULE_RUN_LIST_PROGRAM_INVALID')
+    return cursor, limit, query.strip(), status
 
 
 def lineage_program_contract() -> dict:
@@ -279,7 +345,7 @@ def _wire(record: WorkflowRecord, *, rule_id: str | None = None,
     if rule_id is not None:value.update(ruleId=rule_id,stateToken=state_token)
     if binding_metadata is not None:
         value.update({key:binding_metadata[key] for key in
-            ('bindings','bindingDigest','argumentsDigest','memberListPins')
+            ('bindings','bindingDigest','argumentsDigest','memberListPins','errorCode')
             if key in binding_metadata})
     return value
 
@@ -349,11 +415,105 @@ class PostgresApplicationRuleWorkflowStore:
 
     def _assert_authorization_scope(self,db,scope,row,*,access=None):
         current=self._authorization_scope_digest(db,scope,access=access)
+        self._require_authorization_scope(row,current)
+        return current
+
+    @staticmethod
+    def _require_authorization_scope(row,current):
         if (row.get('authorization_scope_digest') is None
                 or row['authorization_scope_digest']!=current):
             raise AccessDenied(
                 'APPLICATION_RULE_WORKFLOW_AUTHORIZATION_SCOPE_CHANGED')
-        return current
+
+    def _read_authority(self,db,scope):
+        self._scope(db,scope)
+        return PostgresAccessChecker.check_in_transaction(
+            db,self.identity,scope,'read',function=RUN_READ)
+
+    def _owned_read_rows(self,db,scope,workflow_ids,*,subjects_only=False):
+        # The task projection shares the native read's owner predicate. It
+        # never joins current rule definitions or fetches plans for a label.
+        columns=('workflow_id,rule_id,authorization_scope_digest'
+                 if subjects_only else '*')
+        return db.execute('SELECT '+columns+''' FROM epm.application_rule_workflow
+            WHERE workspace_id=%s AND application_id=%s AND workflow_id=ANY(%s)
+              AND issuer=%s AND subject_id=%s''',(scope.workspace_id,
+            scope.application_id,list(workflow_ids),self.identity.issuer,
+            self.identity.subject_id)).fetchall()
+
+    def task_subjects_in_transaction(self,db,scope,workflow_ids):
+        """Bounded display identities, under the native run-read authority.
+
+        The caller fences directory membership before the workspace. Missing,
+        unowned or no-longer-readable runs contribute no subject; their task
+        status can remain visible under the independent task contract.
+        """
+        if (not isinstance(workflow_ids,(list,tuple)) or len(workflow_ids)>500
+                or any(type(value) is not str or not _HEX32.fullmatch(value)
+                       for value in workflow_ids)):
+            raise ValueError('APPLICATION_RULE_TASK_SUBJECTS_INVALID')
+        if not workflow_ids:return {}
+        current=self._task_read_scope(db,scope)
+        if current is None:return {}
+        rows=self._owned_read_rows(db,scope,workflow_ids,subjects_only=True)
+        if not rows:return {}
+        subjects={}
+        for row in rows:
+            try:self._require_authorization_scope(row,current)
+            except AccessDenied:continue
+            subjects[row['workflow_id']]={'kind':'ApplicationRule','id':row['rule_id']}
+        return subjects
+
+    def _task_read_scope(self,db,scope):
+        configure_statement_timeout(db,5000)
+        try:
+            access=self._read_authority(db,scope)
+            return self._authorization_scope_digest(db,scope,access=access)
+        except AccessDenied:
+            return None
+
+    def task_step_query_in_transaction(self,db,scope):
+        """Fixed relation shared by task paging and bounded step labels.
+
+        The caller holds directory/workspace fences. Only an original caller's
+        currently readable run and its actual visible task can replace a step
+        in the primary list. An unavailable parent leaves its jobs visible.
+        No source plan, current rule definition or synthesized task ID is used.
+        """
+        current=self._task_read_scope(db,scope)
+        if current is None:return None
+        return ('''SELECT child.job_id,parent.task_id,run.rule_id,child.unit_ordinal
+            FROM epm.application_rule_workflow_child child
+            JOIN epm.application_rule_workflow run
+              ON run.workspace_id=child.workspace_id
+              AND run.application_id=child.application_id
+              AND run.workflow_id=child.workflow_id
+            JOIN epm.task parent ON parent.workspace_id=run.workspace_id
+              AND parent.application_id=run.application_id
+              AND parent.source_family='ApplicationRuleWorkflow'
+              AND parent.source_id=run.workflow_id
+              AND parent.issuer=run.issuer AND parent.subject_id=run.subject_id
+            WHERE child.workspace_id=%s AND child.application_id=%s
+              AND run.issuer=%s AND run.subject_id=%s
+              AND run.authorization_scope_digest=%s''',
+            (scope.workspace_id,scope.application_id,self.identity.issuer,
+             self.identity.subject_id,current))
+
+    def task_step_links_in_transaction(self,db,scope,job_ids):
+        if (not isinstance(job_ids,(list,tuple)) or len(job_ids)>500
+                or any(type(value) is not str or not _HEX32.fullmatch(value)
+                       for value in job_ids)):
+            raise ValueError('APPLICATION_RULE_TASK_STEPS_INVALID')
+        if not job_ids:return {}
+        relation=self.task_step_query_in_transaction(db,scope)
+        if relation is None:return {}
+        query,parameters=relation
+        rows=db.execute(query+' AND child.job_id=ANY(%s)',
+            (*parameters,list(job_ids))).fetchall()
+        if len({row['job_id'] for row in rows})!=len(rows):
+            raise ValueError('APPLICATION_RULE_TASK_STEP_RELATION_INVALID')
+        return {row['job_id']:{'taskId':row['task_id'],'ruleId':row['rule_id'],
+                              'stepOrdinal':row['unit_ordinal']} for row in rows}
 
     @staticmethod
     def child_idempotency_key(workflow,ordinal):
@@ -488,18 +648,48 @@ class PostgresApplicationRuleWorkflowStore:
                     link_scheduled_rule_admission(db,workflow.scope,schedule_admission,workflow.workflow_id)
                 return _record(row)
 
+    def list_runs(self, scope, program):
+        cursor, limit, query, status = parse_run_list(program)
+        with connect_postgres(self.dsn, row_factory=dict_row) as db:
+            with db.transaction():
+                db.execute('SET TRANSACTION READ ONLY')
+                configure_statement_timeout(db, 5000)
+                access = self._read_authority(db, scope)
+                current = self._authorization_scope_digest(db, scope, access=access)
+                rows = db.execute("""SELECT t.sequence, r.workflow_id, r.rule_id,
+                    r.workspace_id, r.application_id, r.plan_digest,
+                    r.status, r.result, r.created_at, r.updated_at
+                    FROM epm.task t JOIN epm.application_rule_workflow r
+                      ON r.workspace_id=t.workspace_id AND r.application_id=t.application_id
+                      AND r.workflow_id=t.source_id AND r.issuer=t.issuer AND r.subject_id=t.subject_id
+                    WHERE t.workspace_id=%s AND t.application_id=%s
+                      AND t.source_family='ApplicationRuleWorkflow'
+                      AND t.issuer=%s AND t.subject_id=%s AND r.authorization_scope_digest=%s
+                      AND (%s=0 OR t.sequence<%s)
+                      AND strpos(lower(r.rule_id),lower(%s))>0
+                      AND (%s::text IS NULL OR r.status=%s)
+                    ORDER BY t.sequence DESC LIMIT %s""", (scope.workspace_id, scope.application_id,
+                    self.identity.issuer, self.identity.subject_id, current,
+                    cursor, cursor, query, status, status, limit+1)).fetchall()
+                runs = []
+                for row in rows[:limit]:
+                    record = _record(row)
+                    runs.append({'sequence': row['sequence'], 'workflowId': record.workflow_id,
+                        'ruleId': row['rule_id'], 'status': record.status.value,
+                        'unitCount': record.unit_count, 'committedUnits': record.committed_units,
+                        'remainingUnits': record.remaining_units,
+                        'createdAt': row['created_at'].isoformat(), 'updatedAt': row['updated_at'].isoformat()})
+                return {'runs': runs, 'nextSequence': runs[-1]['sequence'] if runs else cursor,
+                        'hasMore': len(rows) > limit}
+
     def read(self,scope,workflow_id):
         with connect_postgres(self.dsn,row_factory=dict_row) as db:
             with db.transaction():
                 db.execute('SET TRANSACTION READ ONLY')
-                configure_statement_timeout(db,5000);self._scope(db,scope)
-                access=PostgresAccessChecker.check_in_transaction(
-                    db,self.identity,scope,'read',function=RUN_READ)
-                row=db.execute('''SELECT * FROM epm.application_rule_workflow
-                    WHERE workspace_id=%s AND application_id=%s AND workflow_id=%s
-                      AND issuer=%s AND subject_id=%s''',(scope.workspace_id,
-                    scope.application_id,workflow_id,self.identity.issuer,
-                    self.identity.subject_id)).fetchone()
+                configure_statement_timeout(db,5000)
+                access=self._read_authority(db,scope)
+                rows=self._owned_read_rows(db,scope,[workflow_id])
+                row=rows[0] if rows else None
                 if row is None:raise ValueError('APPLICATION_RULE_WORKFLOW_UNAVAILABLE')
                 self._assert_authorization_scope(db,scope,row,access=access)
                 return _record(row)
@@ -753,9 +943,49 @@ class PostgresApplicationRuleWorkflowStore:
                 # Both lookups share the same transaction, owner and freshness
                 # checks. This column is selected by the native read route.
                 column = 'workflow_id' if original_arguments is None else 'idempotency_key'
-                query=sql.SQL('''SELECT * FROM epm.application_rule_workflow
-                    WHERE workspace_id=%s AND application_id=%s
-                      AND {}=%s AND issuer=%s AND subject_id=%s''').format(sql.Identifier(column))
+                # One statement gives the parent, current definition, children
+                # and dependencies one MVCC snapshot. Worker progress between
+                # separate READ COMMITTED statements can otherwise combine an
+                # old parent with several newly admitted children and report a
+                # false conflict. Keep authorization checks in READ COMMITTED
+                # so the final check still detects a directory/scope change.
+                query=sql.SQL('''SELECT w.*,
+                    (SELECT jsonb_build_object(
+                        'metadata_revision',s.metadata_revision,
+                        'policy_revision',s.policy_revision,
+                        'schema_epoch',s.schema_epoch)
+                     FROM epm.application_state s
+                     WHERE s.workspace_id=w.workspace_id
+                       AND s.application_id=w.application_id) AS read_state,
+                    (SELECT jsonb_build_object('state_token',d.state_token,
+                        'status',d.status,'program_digest',d.program_digest,
+                        'program',d.program)
+                     FROM epm.expression_rule_definition d
+                     WHERE d.workspace_id=w.workspace_id
+                       AND d.application_id=w.application_id
+                       AND d.rule_id=w.rule_id) AS read_publication,
+                    COALESCE((SELECT jsonb_agg(to_jsonb(child)
+                                             ORDER BY child.unit_ordinal)
+                     FROM (SELECT c.unit_ordinal,c.job_id,
+                        j.function_name,j.status,j.program_digest,j.plan_digest,
+                        j.receipt_revision,j.error_code,
+                        ARRAY(SELECT dependency.depends_on_job_id
+                            FROM epm.job_dependency dependency
+                            WHERE dependency.workspace_id=c.workspace_id
+                              AND dependency.application_id=c.application_id
+                              AND dependency.job_id=c.job_id
+                            ORDER BY dependency.depends_on_job_id) AS depends_on_job_ids
+                        FROM epm.application_rule_workflow_child c
+                        JOIN epm.job j ON j.workspace_id=c.workspace_id
+                         AND j.application_id=c.application_id
+                         AND j.job_id=c.job_id
+                        WHERE c.workspace_id=w.workspace_id
+                          AND c.application_id=w.application_id
+                          AND c.workflow_id=w.workflow_id) child),
+                        '[]'::jsonb) AS read_children
+                    FROM epm.application_rule_workflow w
+                    WHERE w.workspace_id=%s AND w.application_id=%s
+                      AND w.{}=%s AND w.issuer=%s AND w.subject_id=%s''').format(sql.Identifier(column))
                 row=db.execute(query,(
                     scope.workspace_id,scope.application_id,reference,
                     self.identity.issuer,self.identity.subject_id)).fetchone()
@@ -771,35 +1001,9 @@ class PostgresApplicationRuleWorkflowStore:
                             row['rule_state_token'] != original_arguments['expectedStateToken']
                             or row['program_digest'] != original_arguments['expectedProgramDigest']))):
                     raise ValueError('APPLICATION_RULE_WORKFLOW_UNAVAILABLE')
-                workflow_id = row['workflow_id']
-                state=db.execute('''SELECT metadata_revision,policy_revision,
-                    schema_epoch FROM epm.application_state
-                    WHERE workspace_id=%s AND application_id=%s''',(
-                    scope.workspace_id,scope.application_id)).fetchone()
-                publication=db.execute('''SELECT state_token,status,
-                    program_digest,program
-                    FROM epm.expression_rule_definition
-                    WHERE workspace_id=%s AND application_id=%s
-                      AND rule_id=%s''',(scope.workspace_id,
-                    scope.application_id,row['rule_id'])).fetchone()
-                children=db.execute('''SELECT c.unit_ordinal,c.job_id,
-                    j.function_name,j.status,j.program_digest,j.plan_digest,
-                    j.receipt_revision,j.error_code
-                    FROM epm.application_rule_workflow_child c
-                    JOIN epm.job j ON j.workspace_id=c.workspace_id
-                     AND j.application_id=c.application_id
-                     AND j.job_id=c.job_id
-                    WHERE c.workspace_id=%s AND c.application_id=%s
-                      AND c.workflow_id=%s ORDER BY c.unit_ordinal''',(
-                    scope.workspace_id,scope.application_id,
-                    workflow_id)).fetchall()
-                job_ids=[child['job_id'] for child in children]
-                dependencies=(db.execute('''SELECT job_id,depends_on_job_id
-                    FROM epm.job_dependency WHERE workspace_id=%s
-                      AND application_id=%s AND job_id=ANY(%s::text[])
-                    ORDER BY job_id,depends_on_job_id''',(scope.workspace_id,
-                    scope.application_id,job_ids)).fetchall()
-                    if job_ids else [])
+                state=row.pop('read_state')
+                publication=row.pop('read_publication')
+                children=row.pop('read_children')
                 current=PostgresAccessChecker.check_in_transaction(
                     db,self.identity,scope,'read',function=RUN_READ)
                 if current!=access:
@@ -814,10 +1018,8 @@ class PostgresApplicationRuleWorkflowStore:
         if type(units) is not list or len(units)!=row['result'].get('unitCount'):
             raise ValueError('APPLICATION_RULE_STORED_PLAN_INVALID')
         by_ordinal={child['unit_ordinal']:child for child in children}
-        dependency_map={job_id:[] for job_id in job_ids}
-        for dependency in dependencies:
-            dependency_map[dependency['job_id']].append(
-                dependency['depends_on_job_id'])
+        dependency_map={child['job_id']:child['depends_on_job_ids']
+                        for child in children}
         checkpoints={item['ordinal']:item
             for item in row['result'].get('checkpoints',[])}
         admitted_tail=_admitted_tail_ordinal(checkpoints,by_ordinal)
@@ -856,7 +1058,9 @@ class PostgresApplicationRuleWorkflowStore:
                 'dependsOnJobIds':actual_dependencies,
                 'committed':committed,'receiptId':receipt_id,
                 'receiptRevision':receipt_revision,
-                'errorCode':None if child is None else child['error_code']})
+                'errorCode':(row['result'].get('errorCode')
+                    if child is None and row['result'].get('rejectedUnitOrdinal')==ordinal
+                    else None if child is None else child['error_code'])})
             if child is not None:previous_job=child['job_id']
         reasons=[]
         publication_current=(publication is not None
@@ -935,15 +1139,32 @@ class PostgresApplicationRuleWorkflowStore:
 
     @staticmethod
     def preview_rule_child(language, workflow, operation, authority):
-        # Only this registered child receives the parent admission. Direct
-        # sequence preview retains its ordinary function and capability checks.
-        if operation['function'] != 'facts.numeric.sequence':
+        # Only a registered numeric child receives this exact parent admission.
+        # Direct calls retain their own function and capability checks.
+        if operation['function'] not in ('facts.numeric.sequence', 'facts.numeric.transform'):
             return language.preview(workflow.scope,operation)
         from .postgres_job_origin import bind_public_operation
-        from .postgres_numeric_sequence import preview
+        if operation['function'] == 'facts.numeric.transform':
+            from .postgres_numeric_transform import preview
+        else:
+            from .postgres_numeric_sequence import preview
         admission = bind_public_operation(authority,workflow.scope,language.identity,operation)
         dependencies = tuple(item.job_id for item in workflow.checkpoints[-1:])
-        return preview(language,workflow.scope,operation,rule_admission=admission,dependencies=dependencies)
+        try:
+            return preview(language,workflow.scope,operation,rule_admission=admission,dependencies=dependencies)
+        except ValueError as error:
+            if str(error) not in _NUMERIC_PREVIEW_REJECTIONS:
+                raise
+            raise _RuleChildPreviewRejected(workflow,operation,str(error)) from error
+
+    def reject_unadmitted_child(self, rejection):
+        if not isinstance(rejection,_RuleChildPreviewRejected):
+            raise ValueError('APPLICATION_RULE_PREVIEW_REJECTION_INVALID')
+        current=rejection.workflow
+        updated=current.fail()
+        if not self.compare_and_set(current,updated,rejected_preview=rejection):
+            raise ValueError('PYTHON_WORKFLOW_STALE_CONTROL_STATE')
+        return updated
 
     def authorize_publication(self,workflow):
         with connect_postgres(self.dsn,row_factory=dict_row) as db:
@@ -980,7 +1201,7 @@ class PostgresApplicationRuleWorkflowStore:
                     'public_operation_digest':_canonical_digest(operation),
                     'owner_certificate_digest':row['owner_certificate_digest']}
 
-    def compare_and_set(self,current,updated):
+    def compare_and_set(self,current,updated,*,rejected_preview=None):
         if (current.scope!=updated.scope or current.workflow_id!=updated.workflow_id
                 or current.build_id!=updated.build_id
                 or current.plan_digest!=updated.plan_digest):
@@ -994,7 +1215,7 @@ class PostgresApplicationRuleWorkflowStore:
                 # Match that order when this transition also needs a receipt
                 # revision; other control transitions need only the parent.
                 revision=None
-                if updated.status==WorkflowStatus.PUBLISHED:
+                if updated.status==WorkflowStatus.PUBLISHED or rejected_preview is not None:
                     revision=db.execute('''SELECT commit_revision+1 AS revision
                         FROM epm.application_state WHERE workspace_id=%s
                           AND application_id=%s FOR UPDATE''',(
@@ -1042,6 +1263,35 @@ class PostgresApplicationRuleWorkflowStore:
                     if linked is None or linked['job_id']!=child.job_id:
                         raise ValueError('APPLICATION_RULE_WORKFLOW_CHILD_CONFLICT')
                 result=_result(updated,row['result'])
+                if rejected_preview is not None:
+                    ordinal=len(current.checkpoints)+1
+                    if (not isinstance(rejected_preview,_RuleChildPreviewRejected)
+                            or rejected_preview.workflow!=current
+                            or rejected_preview.code not in _NUMERIC_PREVIEW_REJECTIONS
+                            or current.status!=WorkflowStatus.RUNNING
+                            or any(not point.committed for point in current.checkpoints)
+                            or updated!=current.fail() or ordinal>current.unit_count):
+                        raise ValueError('APPLICATION_RULE_PREVIEW_REJECTION_INVALID')
+                    plan=self._stored_plan(row)
+                    operation=SealedPlanRunner._atomic_operation(
+                        SealedPlanRunner._units(plan)[ordinal-1])
+                    if (operation['function'] not in ('facts.numeric.sequence','facts.numeric.transform')
+                            or _canonical_digest(operation)!=_canonical_digest(rejected_preview.operation)):
+                        raise ValueError('APPLICATION_RULE_PREVIEW_REJECTION_INVALID')
+                    # Admission takes this same application-state/parent fence.
+                    # A preview failure must never conceal a concurrently
+                    # admitted child, including a lost checkpoint acknowledgement.
+                    admitted=db.execute('''SELECT EXISTS(
+                        SELECT 1 FROM epm.application_rule_workflow_child
+                        WHERE workspace_id=%s AND application_id=%s AND workflow_id=%s
+                          AND unit_ordinal>=%s) OR EXISTS(
+                        SELECT 1 FROM epm.job WHERE workspace_id=%s AND application_id=%s
+                          AND idempotency_key=%s) AS found''',(
+                        current.scope.workspace_id,current.scope.application_id,current.workflow_id,ordinal,
+                        current.scope.workspace_id,current.scope.application_id,
+                        self.child_idempotency_key(current,ordinal))).fetchone()['found']
+                    if admitted:return False
+                    result.update(errorCode=rejected_preview.code,rejectedUnitOrdinal=ordinal)
                 parent_receipt=None
                 if updated.status==WorkflowStatus.PUBLISHED:
                     if (not updated.checkpoints
@@ -1171,6 +1421,12 @@ class PostgresApplicationRuleRun:
         self.runner=SealedPlanRunner(language,self.store,
             _JobInspector(PostgresJobQueue(dsn,identity=identity)))
 
+    def _advance(self,current,plan):
+        try:
+            return self.runner.advance(current,plan)
+        except _RuleChildPreviewRejected as rejection:
+            return self.store.reject_unadmitted_child(rejection)
+
     def replay(self,scope,rule_id,*,bindings=None,idempotency_key,
                expected_state_token=None,expected_program_digest=None,
                _schedule_admission=None):
@@ -1204,6 +1460,28 @@ class PostgresApplicationRuleRun:
                          binding_metadata=metadata)
         return None
 
+    def prepare(self,scope,rule_id,*,bindings=None,
+                expected_state_token=None,expected_program_digest=None):
+        """Validate bound inputs without accepting or advancing a run.
+
+        Admission issuance uses this same no-effect preparation as execution.
+        Its result never substitutes for submission's current-state rechecks.
+        """
+        _,pin=self.rules._published_snapshot(scope,rule_id,
+            expected_state_token=expected_state_token,
+            expected_program_digest=expected_program_digest,
+            require_source_pin=True)
+        validator=PostgresPythonBuildOperationValidator(self.store.dsn,
+            identity=self.identity,preview_secret=self.language.preview_secret,
+            metadata_revision=pin['metadataRevision'],
+            policy_revision=pin['policyRevision'],schema_epoch=pin['schemaEpoch'],
+            language=self.language,rule_run_pin=(rule_id,pin['stateToken'],pin['programDigest']))
+        return self.rules.seal_published(scope,rule_id,registry=validator,
+            bindings=bindings,
+            compiler_version='application-rule-v1',
+            expected_state_token=pin['stateToken'],
+            expected_program_digest=pin['programDigest'])
+
     def run(self,scope,rule_id,*,bindings=None,idempotency_key,
             expected_state_token=None,expected_program_digest=None,
             _schedule_admission=None):
@@ -1218,20 +1496,9 @@ class PostgresApplicationRuleRun:
             _schedule_admission=_schedule_admission)
         if prior is not None:
             return prior
-        _,pin=self.rules._published_snapshot(scope,rule_id,
+        sealed=self.prepare(scope,rule_id,bindings=bindings,
             expected_state_token=expected_state_token,
-            expected_program_digest=expected_program_digest,
-            require_source_pin=True)
-        validator=PostgresPythonBuildOperationValidator(self.store.dsn,
-            identity=self.identity,preview_secret=self.language.preview_secret,
-            metadata_revision=pin['metadataRevision'],
-            policy_revision=pin['policyRevision'],schema_epoch=pin['schemaEpoch'],
-            language=self.language,rule_run_pin=(rule_id,pin['stateToken'],pin['programDigest']))
-        sealed=self.rules.seal_published(scope,rule_id,registry=validator,
-            bindings=bindings,
-            compiler_version='application-rule-v1',
-            expected_state_token=pin['stateToken'],
-            expected_program_digest=pin['programDigest'])
+            expected_program_digest=expected_program_digest)
         artifact=sealed.plan.digest[:32]
         proposed=WorkflowRecord(scope,workflow_id(scope,self.identity,
             idempotency_key,schema_epoch=sealed.pin['schemaEpoch'],
@@ -1242,7 +1509,7 @@ class PostgresApplicationRuleRun:
             idempotency_key=idempotency_key,request_digest=digest,
             schedule_admission=_schedule_admission)
         try:
-            current=self.runner.advance(current,sealed.plan)
+            current=self._advance(current,sealed.plan)
         except ValueError as error:
             if str(error)!='PYTHON_WORKFLOW_STALE_CONTROL_STATE':raise
             # A background worker may claim and advance a newly accepted
@@ -1251,10 +1518,13 @@ class PostgresApplicationRuleRun:
             # failure.  Return the authoritative durable state; the worker
             # owns every further checkpoint through its generation fence.
             current=self.store.read(scope,proposed.workflow_id)
+        metadata=(self.store.details(scope,current.workflow_id)[2]
+            if current.status in (WorkflowStatus.FAILED,WorkflowStatus.PARTIALLY_PUBLISHED,
+                                  WorkflowStatus.NEEDS_INSPECTION) else dict(sealed.pin))
         return _wire(current,
                      rule_id=sealed.pin['ruleId'],
                      state_token=sealed.pin['stateToken'],
-                     binding_metadata=dict(sealed.pin))
+                     binding_metadata=metadata)
 
     def advance_existing(self,scope,workflow_id_value):
         current=self.store.read(scope,workflow_id_value)
@@ -1269,7 +1539,11 @@ class PostgresApplicationRuleRun:
         plan=(self.store.sealed_plan(scope,workflow_id_value,_cancellation=current)
             if current.status==WorkflowStatus.CANCEL_REQUESTED
             else self.store.sealed_plan(scope,workflow_id_value))
-        return _wire(self.runner.advance(current,plan),rule_id=rule_id,
+        advanced=self._advance(current,plan)
+        if advanced.status in (WorkflowStatus.FAILED,WorkflowStatus.PARTIALLY_PUBLISHED,
+                               WorkflowStatus.NEEDS_INSPECTION):
+            metadata=self.store.details(scope,workflow_id_value)[2]
+        return _wire(advanced,rule_id=rule_id,
                      state_token=state_token,
                      binding_metadata=metadata)
 

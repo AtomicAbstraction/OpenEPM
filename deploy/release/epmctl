@@ -34,7 +34,6 @@ project_name=${EPM_RELEASE_PROJECT_NAME:-openepm}
 sandbox_socket=${EPM_SANDBOX_CONTROL_SOCKET:-/run/openepm-sandbox/sandbox-launcher.sock}
 maintenance_lock_dir=/run/openepm-release-maintenance
 install_started_services=0
-release_manifest_digest=
 upgrade_candidate_manifest_digest=
 upgrade_candidate_configuration_digest=
 upgrade_proxy_routes_digest=
@@ -294,6 +293,16 @@ require_secret_files() {
         fail "$EX_CONFIG" "secrets directory is unavailable or symbolic: $secrets_dir"
     for name in $(inventory_field secrets); do
         path=$secrets_dir/$name
+        if [ "$name" = python_authoring_catalog ]; then
+            path=$(release_value EPM_PYTHON_AUTHORING_CATALOG_SOURCE_FILE)
+            [ -n "$path" ] || path=$EPM_RELEASE_ASSETS_DIR/python-authoring-catalog.empty.json
+            [ -f "$path" ] && [ ! -L "$path" ] && [ -r "$path" ] && [ -s "$path" ] ||
+                fail "$EX_CONFIG" "SDK authoring catalog is unavailable or symbolic: $path"
+            [ "$(file_uid "$path")" = 0 ] || fail "$EX_CONFIG" "SDK authoring catalog must be root-owned: $path"
+            case "$(file_mode "$path")" in 400|440|444|600|640|644) ;;
+                *) fail "$EX_CONFIG" "SDK authoring catalog is writable by other users: $path" ;; esac
+            continue
+        fi
         [ -f "$path" ] && [ ! -L "$path" ] ||
             fail "$EX_CONFIG" "required secret is unavailable or symbolic in release inventory: $path"
         [ "$(file_uid "$path")" = 0 ] || fail "$EX_CONFIG" "secret must be root-owned: $path"
@@ -485,9 +494,6 @@ validate_release_manifest() {
     case "$manifest_validation_mode" in record|observe) ;; *) fail "$EX_USAGE" 'invalid internal manifest validation mode' ;; esac
     [ -f "$release_manifest" ] && [ -r "$release_manifest" ] ||
         fail "$EX_CONFIG" "release manifest is unavailable: $release_manifest"
-    if [ -z "$release_manifest_digest" ]; then
-        release_manifest_digest=$(release_manifest_sha256) || exit "$?"
-    fi
     for trust_file in "$release_manifest_signature" "$signing_root" "$signing_policy" "$signing_policy_signature" "$bootstrap_verifier"; do
         [ -f "$trust_file" ] && [ -r "$trust_file" ] && [ ! -L "$trust_file" ] ||
             fail "$EX_CONFIG" "release trust material is unavailable or symbolic: $trust_file"
@@ -515,7 +521,6 @@ validate_release_manifest() {
         fail "$EX_CONFIG" 'configured or stored trust-policy sequence is unavailable, invalid or symbolic'
     authenticated_sequence=$(python3 "$bootstrap_verifier" \
         --manifest "$release_manifest" \
-        --expected-manifest-sha256 "$release_manifest_digest" \
         --manifest-signature "$release_manifest_signature" \
         --inventory "$release_inventory" \
         --architecture "$host_arch" \
@@ -545,7 +550,6 @@ validate_release_manifest() {
             "$@" "$operations_image" \
             python -m scripts.validate_release_manifest \
             --manifest "/release/$manifest_name" \
-            --expected-manifest-sha256 "$release_manifest_digest" \
             --environment "/release/$(basename -- "$env_file")" \
             --host-architecture "$host_arch" \
             --manifest-signature /run/openepm-trust/release-manifest.sig \
@@ -964,8 +968,8 @@ restore_release() {
     [ "$target" != "$project_name" ] ||
         fail "$EX_CONFIG" 'restore refuses to target the active source project'
     lock_release_maintenance
+    restore_release_manifest_digest=$(release_manifest_sha256) || exit "$?"
     doctor_local
-    restore_release_manifest_digest=$release_manifest_digest
     require_secret_files
     # The target stages its recovered configuration under the export directory.
     # The serving release's runtime paths and existing export permissions stay in use.
@@ -990,8 +994,8 @@ activate_restored_release() {
     case "$target" in *[!a-z0-9_-]*|'') fail "$EX_CONFIG" 'restore target project name is invalid' ;; esac
     [ "$target" != "$project_name" ] || fail "$EX_CONFIG" 'restored target must differ from prior project'
     lock_release_maintenance
+    restore_release_manifest_digest=$(release_manifest_sha256) || exit "$?"
     doctor_local
-    restore_release_manifest_digest=$release_manifest_digest
     require_secret_files
     require_release_ingress_probe
     require_no_external_sandboxes
@@ -1053,7 +1057,7 @@ upgrade_release() {
     require_secret_files
     require_release_ingress_probe
     validate_release_paths
-    upgrade_candidate_manifest_digest=$release_manifest_digest
+    upgrade_candidate_manifest_digest=$(release_manifest_sha256) || exit "$?"
     upgrade_target_migration=$(python3 -B -c '
 import hashlib, json, re, sys
 from pathlib import Path
@@ -1494,11 +1498,12 @@ operator_status() {
     [ -r "$script_dir/openepm_release_status.py" ] ||
         fail "$EX_CONFIG" 'packaged operator status reader is unavailable'
     [ -r "$release_manifest" ] || fail "$EX_CONFIG" 'release manifest is unavailable'
+    observed_manifest_sha256=$(release_manifest_sha256)
     configure_release_compose observe
     python3 -B "$script_dir/openepm_release_status.py" \
         --inventory "$release_inventory" --manifest "$release_manifest" \
         --host-architecture "linux/$(architecture)" \
-        --verified-manifest-sha256 "$release_manifest_digest" \
+        --verified-manifest-sha256 "$observed_manifest_sha256" \
         --project "$project_name" --launcher-socket "$sandbox_socket" --output "$output" \
         --compose-frontend "$compose_frontend" --env-file "$env_file" \
         --compose-file "$compose_file" --identity-compose-file "$identity_compose_file"

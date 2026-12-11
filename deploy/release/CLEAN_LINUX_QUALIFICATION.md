@@ -416,38 +416,6 @@ available for investigation. Never use a historical software/schema snapshot as
 a rollback path for this redesign. Stable backup retention starts only after
 owner acceptance of the stable sample application.
 
-## Qualifying a packaged schema upgrade
-
-The fourteen-phase installation and restore run and the in-place migration exercise answer different questions. For IP-14-AC-03, use a disposable installation of a supported, signed earlier release with a populated application. Select a signed candidate with a higher migration number. The same-schema software upgrade remains a supported operation. Record the following observations for the forward schema change.
-
-1. Identify both release packages, their independently verified manifest digests, source and tree identities, final migration names, native image digests, and release configurations. Keep credentials in the protected files. Use the actual publisher and trust policy applicable to the run. The source-wheel review and a local signing fixture provide component evidence only.
-2. With the earlier release serving, capture its `epmctl status --json`, the fixture's independently computed population signature, and the paired saved-view readback shown above. Record the subject and scope through the probe's digest. Choose a view with at least one stored value and record which retained business facts, roles or historical receipts the population witness covers. For an older group-assigned application, capture its existing delegation rights, including any absent planning-policy delegation rights. Hold business writes on the disposable fixture through the comparison so that a change can be attributed to the upgrade.
-3. Use the candidate bundle's `epmctl upgrade` against the **same** serving project, Docker daemon and persistent volumes. Preserve the controller's exit status and transcript. Match `candidate_release_manifest_sha256` and `candidate_schema_migration` to the selected candidate. Preserve the source runtime, application database and volume identities, effective Compose digest, before/after migration versions and chain digests, and the pre-upgrade backup identifier and manifest digest. Verify source and target versions against their respective migration chains. A partial transcript is useful for recovery. Acceptance requires the installed runtime digest and the controller's final completion record. Follow the packaged enterprise runbook's migration-failure procedure for an interrupted run.
-4. Capture the candidate's `epmctl status --json`. Run the same population witness and the same saved-view readback with the same actor through browser and MCP. Compare the normalized business signatures to the source, retain the per-client response digests, and verify unsigned requests are denied. Recheck any fixture-specific historical receipt, role and delegation assertions. In a schema-410 group-assigned application, verify schema 411 preserved the original group, role, assignment scope and delegation rights, even when both new policy delegation rights were absent. Exercise the applicable current application contract on the installed release. Retain the server and installed extension versions observed by the `database-version-read` phase.
-5. Preserve the verified report, signed identities, controller transcript digests and cleanup result according to the evidence policy. Reconcile the exact disposable containers, databases, volumes, temporary credentials, exports and scratch by run ownership as described below. Record surviving resource IDs and why any retention is required. An independent reviewer compares the source and installed observations, the retained business data and the cleanup outcome before accepting the migration criterion.
-
-### Binding the serving source to its signed release
-
-The earlier release's `epmctl status --json` checks its signed manifest and running images. The candidate controller records the source runtime fingerprint at the start of the upgrade. To connect the observations, bracket the earlier status and business readback with the candidate's read-only project observer. Use the same Docker endpoint, Compose project and workspace ID throughout. Select the earlier bundle's configuration and trust files when invoking its controller. Set `source_bundle` and `candidate_bundle` to the unpacked bundle directories, and `evidence_dir` to a private, empty directory for this run.
-
-```sh
-set -eu
-observe_source() {
-  python3 -B "$candidate_bundle/openepm_release_upgrade.py" \
-    --inventory "$candidate_bundle/release-inventory.json" \
-    --project "$release_project" --workspace-id "${workspace_id:-}"
-}
-observe_source > "$evidence_dir/source-before.txt"
-"$source_bundle/epmctl" status --json > "$evidence_dir/source-status.json"
-"$source_bundle/browser-probe" --config "$source_bundle/browser-probe.json" \
-  --identity-secrets-directory "$restore_actor_credentials" \
-  --saved-view-readback "$saved_view_probe_config" > "$evidence_dir/source-readback.json"
-observe_source > "$evidence_dir/source-after.txt"
-cmp "$evidence_dir/source-before.txt" "$evidence_dir/source-after.txt"
-```
-
-Verify that the source status reports the intended project, the independently verified source manifest digest, matched images and passing components. Each observer record contains the profile, three persistent container IDs, runtime fingerprint, volume fingerprint and Docker daemon identity, in that order. Match the last three fields to `source_runtime_sha256`, `source_database_volumes_sha256` and `source_docker_daemon` in the candidate's upgrade transcript. A difference means the earlier status or public readback cannot establish the starting state of this migration. Retain the actual mismatching observations and qualify a new, stable disposable run. Use the installed runtime and target checks in step 4 for the other end of the migration.
-
 ## Evidence and cleanup
 
 Bind each acceptance gate to the exact candidate/source tree, migration chain,

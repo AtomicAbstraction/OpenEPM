@@ -39,8 +39,8 @@ ROUTE_MODULES = {
         "member-selection/selection-types.ts",
     ),
     "metadata": (
-        "App.tsx", "CapabilityArea.tsx", "MetadataCreate.tsx",
-        "MetadataDimensionCreateRows.tsx", "MetadataPopulatedLayoutReview.tsx",
+        "App.tsx", "CapabilityArea.tsx", "metadata-create.ts",
+        "MetadataDimensionCreate.tsx", "MetadataPopulatedLayoutReview.tsx",
         "LayoutReplacementRequest.tsx", "LayoutActivation.tsx", "LayoutCancellation.tsx", "layout-activation-contract.ts",
         "MetadataMaintenance.tsx",
         "MetadataMemberGrid.tsx", "MetadataWorkspace.tsx", "MetadataRelationships.tsx",
@@ -97,6 +97,8 @@ def _module(name: str) -> dict:
     controls = set(ARIA.findall(text))
     controls.update(" ".join(item.split()) for item in BUTTON.findall(text))
     test = path.with_name(path.stem + ".test.tsx")
+    if not test.exists():
+        test = path.with_name(path.stem + ".test.ts")
     return {
         "source": path.relative_to(ROOT).as_posix(),
         "endpoints": sorted(set(ENDPOINT.findall(text))),

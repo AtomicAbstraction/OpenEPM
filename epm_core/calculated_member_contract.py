@@ -15,6 +15,43 @@ FORMAT = "openepm-calculated-member-v1"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$")
 _RESULT_KEY = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 
+_PUBLICATION_REPAIRS = {
+    "CALCULATED_MEMBER_TARGET_ALREADY_PUBLISHED": (
+        "Another active calculated member already uses this target.",
+        "Choose a different target member, or edit the existing calculation."),
+    "CALCULATED_MEMBER_DEPENDENCY_UNAVAILABLE": (
+        "A required calculated member is unavailable or not active for the current model.",
+        "Check the dependency and current application metadata, then validate and test again."),
+    "CALCULATED_MEMBER_DEPENDENCY_CYCLE": (
+        "The calculated-member dependencies contain a cycle.",
+        "Remove the circular dependency, then test again."),
+    "CALCULATED_MEMBER_DEPENDENCY_DEPTH_LIMIT": (
+        "The calculated-member dependency chain exceeds the supported depth.",
+        "Shorten the dependency chain, then test again."),
+    "CALCULATED_MEMBER_GRAPH_COST_LIMIT": (
+        "The combined source-cell limits of this calculation and its dependencies exceed the supported budget.",
+        "Reduce the declared source-cell limits or simplify the dependencies, then test again."),
+}
+
+
+class CalculatedMemberPublicationError(ValueError):
+    """Fixed author-repair classification; no names, source or private values."""
+
+    def __init__(self, code: str):
+        if type(code) is not str or code not in _PUBLICATION_REPAIRS:
+            raise ValueError("CALCULATED_MEMBER_PUBLICATION_ERROR_INVALID")
+        self.code = code
+        super().__init__(code)
+
+
+def calculated_member_publication_failure(error: Exception):
+    if type(error) is not CalculatedMemberPublicationError:
+        return None
+    code = error.code
+    if type(code) is str and code in _PUBLICATION_REPAIRS:
+        return (code, *_PUBLICATION_REPAIRS[code])
+    return None
+
 
 def _id(value: object, code: str) -> str:
     if not isinstance(value, str) or not _ID.fullmatch(value):
@@ -129,28 +166,35 @@ def validate_calculated_member_graph(
         by_key[key] = item
     visiting: set[str] = set()
     visited: set[str] = set()
+    heights: dict[str, int] = {}
     order: list[str] = []
     total = 0
 
     def visit(key: str, depth: int) -> None:
         nonlocal total
         if key in visited:
+            # A cached dependency can be deeper under a different parent.
+            # Reusing its traversal must not bypass the full-path limit.
+            if depth + heights[key] - 1 > max_depth:
+                raise CalculatedMemberPublicationError("CALCULATED_MEMBER_DEPENDENCY_DEPTH_LIMIT")
             return
         if key in visiting:
-            raise ValueError("CALCULATED_MEMBER_DEPENDENCY_CYCLE")
+            raise CalculatedMemberPublicationError("CALCULATED_MEMBER_DEPENDENCY_CYCLE")
         if depth > max_depth:
-            raise ValueError("CALCULATED_MEMBER_DEPENDENCY_DEPTH_LIMIT")
+            raise CalculatedMemberPublicationError("CALCULATED_MEMBER_DEPENDENCY_DEPTH_LIMIT")
         item = by_key.get(key)
         if item is None:
-            raise ValueError("CALCULATED_MEMBER_DEPENDENCY_UNAVAILABLE")
+            raise CalculatedMemberPublicationError("CALCULATED_MEMBER_DEPENDENCY_UNAVAILABLE")
         visiting.add(key)
         for dependency in item["dependencies"]:
             visit(dependency["definitionId"], depth + 1)
         visiting.remove(key)
         visited.add(key)
+        heights[key] = 1 + max((heights[dependency["definitionId"]]
+            for dependency in item["dependencies"]), default=0)
         total += item["maxSourceCells"]
         if total > max_total_source_cells:
-            raise ValueError("CALCULATED_MEMBER_GRAPH_COST_LIMIT")
+            raise CalculatedMemberPublicationError("CALCULATED_MEMBER_GRAPH_COST_LIMIT")
         order.append(key)
 
     for key in sorted(by_key):

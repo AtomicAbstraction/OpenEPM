@@ -7,6 +7,15 @@ export const placementApply = "metadata.hierarchy.relationships.apply";
 
 export type PlacementDraftAction = "create" | "copy" | "move";
 
+export type HierarchyPatchChange =
+  | {
+      action: "Create";
+      relationshipId: string;
+      parentMemberId: string;
+      childMemberId: string;
+    }
+  | { action: "Deactivate"; relationshipId: string };
+
 export type HierarchyPatchPreview = {
   previewToken: string;
   hierarchyId: string;
@@ -20,6 +29,7 @@ export type HierarchyPatchPreview = {
 };
 
 type PlacementAttempt = {
+  destination: { memberId: string; relationshipId: string };
   action: PlacementDraftAction;
   actorId: string;
   preview: HierarchyPatchPreview;

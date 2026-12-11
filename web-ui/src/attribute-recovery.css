@@ -1,0 +1,31 @@
+.attribute-save-feedback,
+.attribute-save-recovery {
+  min-width: 0;
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.attribute-save-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.attribute-save-feedback > p {
+  flex: 1 1 300px;
+}
+.attribute-save-recovery {
+  border-left: 3px solid var(--accent, #315eac);
+  padding: 8px 12px;
+  background: var(--surface, #fff);
+}
+.attribute-save-recovery > :is(p, details) {
+  margin: 6px 0;
+}
+.metadata-cell-editor > .editor-actions {
+  grid-column: 1 / -1;
+  margin: 0;
+  padding: 8px;
+}
+.metadata-cell-editor > .editor-actions > .button-row {
+  width: 100%;
+}

@@ -4,13 +4,16 @@ from __future__ import annotations
 import logging
 import os
 from typing import Annotated
-from pydantic import StrictBool, WithJsonSchema
+from pydantic import Field, StrictBool, WithJsonSchema
+from epm_core.postgres_tasks import TASK_SELECTION_LIMIT
 from epm_core.python_execution_contract import historical_read_contract
 from mcp.server import MCPServer
 from epm_core.postgres_mcp_execution import bounded_tool
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from epm_core.mcp_diagnostics import DiagnosticToolError
+from epm_core.source_csv_diagnostics import SourceCsvInputError
+from epm_core.rule_input_diagnostics import RuleInputError
 from openepm.diagnostics import SourceValidationError
 from epm_core.public_program_diagnostics import ProgramValidationError
 from epm_core.application_catalog_projection import CatalogDiscoveryError
@@ -73,7 +76,7 @@ def _assertion(ctx: Context) -> str:
 def _call(operation):
     try:
         return operation()
-    except (SourceValidationError, ProgramValidationError, CatalogDiscoveryError) as error:
+    except (SourceValidationError, ProgramValidationError, CatalogDiscoveryError, RuleInputError, SourceCsvInputError) as error:
         raise DiagnosticToolError(error.diagnostics) from None
     except (AuthError,ValueError) as error:
         raise ToolError(str(error)) from error
@@ -582,6 +585,15 @@ def read_v2_job(workspace_id: str,application_id: str,ctx: Context,
 
 
 @bounded_tool(server)
+def list_v2_jobs(workspace_id: str,application_id: str,ctx: Context,
+                 before_sequence: int=0,limit: int=100) -> dict:
+    """Page your current operations newest first; continue with nextSequence."""
+    return _call(lambda:router().jobs(
+        _assertion(ctx),workspace_id,application_id,
+        before_sequence=before_sequence,limit=limit))
+
+
+@bounded_tool(server)
 def read_v2_events(workspace_id: str,application_id: str,ctx: Context,
                    after_sequence: int=0,limit: int=100) -> dict:
     """Page your durable job events in the selected application."""
@@ -601,11 +613,14 @@ def cancel_v2_job(workspace_id: str,application_id: str,job_id: str,
 @bounded_tool(server)
 def list_v2_tasks(workspace_id: str,application_id: str,ctx: Context,
                   after_sequence: int=0,limit: int=100,
-                  attention_only: StrictBool=False) -> dict:
-    """Page authorized tasks in one application. Set attention_only to true for tasks needing attention."""
+                  attention_only: StrictBool=False,
+                  include_calculation_steps: StrictBool=True,
+                  task_ids: Annotated[list[str], Field(min_length=1, max_length=TASK_SELECTION_LIMIT)] | None=None) -> dict:
+    """Page authorized tasks. Optional task_ids selects 1–100 unique known IDs under the same current access checks. Use attention_only for problems. Excluding routine calculation steps keeps their runs, attention jobs and jobs with unreadable parents visible."""
     return _call(lambda:router().tasks(
         _assertion(ctx),workspace_id,application_id,
-        after_sequence=after_sequence,limit=limit,attention_only=attention_only))
+        after_sequence=after_sequence,limit=limit,attention_only=attention_only,
+        include_calculation_steps=include_calculation_steps,task_ids=task_ids))
 
 
 @bounded_tool(server)

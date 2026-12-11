@@ -840,6 +840,56 @@ class PostgresApplicationSchedules:
         require_state_token(value["expectedStateToken"],
             error="APPLICATION_SCHEDULE_ARGUMENTS_INVALID")
 
+    def task_links_in_transaction(self,db,scope,occurrence_ids):
+        """Bounded task labels and exact children under both native readers.
+
+        The task caller holds directory membership and workspace fences. Task
+        administration alone never authorizes disclosure of a calculation.
+        """
+        if (not isinstance(occurrence_ids,(list,tuple)) or len(occurrence_ids)>500
+                or any(type(value) is not str or not _HEX32.fullmatch(value)
+                       for value in occurrence_ids)):
+            raise ValueError('APPLICATION_SCHEDULE_TASK_LINKS_INVALID')
+        if not occurrence_ids:return {}
+        self._scope(db,scope)
+        configure_statement_timeout(db,5000)
+        try:
+            PostgresAccessChecker.check_in_transaction(
+                db,self.identity,scope,'read',function=READ)
+        except AccessDenied:
+            return {}
+        from .postgres_tasks import PostgresTaskService
+        from .postgres_application_rule_workflow import PostgresApplicationRuleWorkflowStore
+        tasks=PostgresTaskService(self.dsn,identity=self.identity)
+        administrator=tasks._authorized(db,scope,'admin')
+        rows=db.execute('''SELECT occurrence.occurrence_id,occurrence.schedule_id,
+            occurrence.application_rule_workflow_id,child.task_id AS child_task_id
+            FROM epm.application_schedule_occurrence occurrence
+            JOIN epm.task parent ON parent.workspace_id=occurrence.workspace_id
+              AND parent.application_id=occurrence.application_id
+              AND parent.source_family='ApplicationScheduleOccurrence'
+              AND parent.source_id=occurrence.occurrence_id
+            LEFT JOIN epm.task child ON child.workspace_id=occurrence.workspace_id
+              AND child.application_id=occurrence.application_id
+              AND child.source_family='ApplicationRuleWorkflow'
+              AND child.source_id=occurrence.application_rule_workflow_id
+            WHERE occurrence.workspace_id=%s AND occurrence.application_id=%s
+              AND occurrence.occurrence_id=ANY(%s)
+              AND (%s OR (parent.issuer=%s AND parent.subject_id=%s))''',(
+            scope.workspace_id,scope.application_id,list(occurrence_ids),
+            administrator,self.identity.issuer,self.identity.subject_id)).fetchall()
+        children=[row['application_rule_workflow_id'] for row in rows
+                  if row['child_task_id'] is not None]
+        subjects=PostgresApplicationRuleWorkflowStore(
+            self.dsn,identity=self.identity).task_subjects_in_transaction(db,scope,children)
+        return {row['occurrence_id']:{
+            'subject':{'kind':'ApplicationSchedule','id':row['schedule_id']},
+            'relatedCalculation':({'taskId':row['child_task_id'],
+                'ruleId':subjects[row['application_rule_workflow_id']]['id']}
+                if row['child_task_id'] is not None
+                and row['application_rule_workflow_id'] in subjects else None)}
+            for row in rows}
+
     def _occurrence_page(self,db,scope,schedule_id,state_token,request,access):
         from .postgres_tasks import PostgresTaskService
         tasks=PostgresTaskService(self.dsn,identity=self.identity)

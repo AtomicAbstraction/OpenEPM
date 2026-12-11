@@ -1,0 +1,947 @@
+.guided-page.page {
+  display: block;
+}
+.guided-page .page-heading {
+  margin-bottom: 10px;
+  align-items: center;
+}
+.guided-page .page-heading h1 {
+  margin: 0 0 4px;
+}
+.guided-page .page-heading p {
+  margin: 0;
+  font-size: 13px;
+}
+.guided-page button,
+.guided-page input,
+.guided-page select,
+.guided-page textarea {
+  font-size: 13px;
+}
+.guided-page .workflow-starter {
+  margin: 0 0 12px;
+  padding: 0;
+  border-radius: 5px;
+  overflow: hidden;
+}
+.guided-page .workflow-starter[hidden],
+.guided-page[data-activity-view="library"] .guided-layout {
+  display: none;
+}
+.guided-page .workflow-library-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 10px 14px;
+  background: #edf2f8;
+  border-bottom: 1px solid var(--line);
+}
+.guided-page .workflow-library-heading h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.guided-page .workflow-library-heading > span {
+  font-size: 13px;
+  color: var(--muted);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-starter > p,
+.guided-page .workflow-starter > button {
+  margin: 10px 14px;
+}
+.guided-page .workflow-definition-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: min(680px, max(260px, calc(100dvh - 420px)));
+  overflow-y: auto;
+}
+@media (max-width: 760px) {
+  .guided-page .workflow-definition-list {
+    max-height: max(260px, calc(100dvh - 480px));
+  }
+}
+.guided-page .workflow-library-search {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.guided-page .workflow-library-search label {
+  display: grid;
+  gap: 5px;
+  flex: 1 1 300px;
+  min-width: 0;
+  font-size: 13px;
+}
+.guided-page .workflow-library-search input {
+  width: 100%;
+  min-width: 0;
+}
+.guided-page .workflow-library-pages,
+.guided-page .workflow-library-pages > div {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.guided-page .workflow-library-pages {
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-top: 1px solid var(--line);
+  background: #f5f7fb;
+  font-size: 13px;
+}
+.guided-page .workflow-definition-list > li + li {
+  border-top: 1px solid var(--line);
+}
+.guided-page .workflow-definition-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  background: white;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-definition-row > span:first-child {
+  min-width: 0;
+}
+.guided-page .workflow-definition-row strong {
+  font-size: 14px;
+}
+.guided-page .workflow-definition-id {
+  display: block;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 3px;
+}
+.guided-page .workflow-definition-row:hover,
+.guided-page .workflow-definition-row[aria-expanded="true"] {
+  background: #edf4ff;
+}
+.guided-page .workflow-definition-row:focus-visible {
+  outline-offset: -3px;
+}
+.guided-page .workflow-definition-start {
+  padding: 0 14px 12px;
+  background: #edf4ff;
+}
+.guided-page .workflow-definition-start p {
+  margin: 0 0 8px;
+}
+.guided-page .guided-layout {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  margin-bottom: 12px;
+}
+.guided-page .workflow-action-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  background: #edf4ff;
+  border-inline-start: 3px solid var(--accent);
+}
+.guided-page .workflow-action-outcome p {
+  margin: 0;
+  flex: 1 1 240px;
+}
+.guided-page .workflow-action-outcome button {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  white-space: normal;
+}
+.guided-page .workflow-context-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: start;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin: 0 0 12px;
+}
+.guided-page .workflow-context-actions button {
+  min-height: 36px;
+  max-width: 100%;
+  white-space: normal;
+}
+.guided-page .workflow-context-actions button:not(.workflow-refresh) {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent);
+  padding-inline: 6px;
+}
+.guided-page
+  .workflow-context-actions
+  button:not(.workflow-refresh):not(:disabled):hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.guided-page .workflow-context-actions .workflow-refresh {
+  margin-inline-start: auto;
+}
+.guided-page[data-activity-view="detail"] .journey-panel {
+  display: none;
+}
+.guided-page[data-activity-view="list"] .task-companion {
+  display: none;
+}
+.guided-page .journey-panel,
+.guided-page .task-companion,
+.guided-page .progress-panel {
+  border-radius: 5px;
+  padding: 14px;
+  min-width: 0;
+}
+.guided-page .journey-panel {
+  background: #edf2f8;
+}
+.guided-page .journey-panel .section-title {
+  margin: 0 0 10px;
+  display: block;
+}
+.guided-page .journey-panel h2 {
+  margin: 0 0 5px;
+  font-size: 16px;
+}
+.guided-page .journey-panel p {
+  font-size: 13px;
+  margin: 0;
+}
+.guided-page .journey-panel .secondary-link {
+  padding: 4px 0;
+  margin-top: 4px;
+}
+.guided-page .workflow-activity-filter {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.guided-page .workflow-activity-filter input {
+  background: white;
+}
+.guided-page .workspace-window-controls {
+  margin: 9px 0;
+  gap: 6px;
+  font-size: 12px;
+}
+.guided-page .workspace-window-controls button {
+  font-size: 12px;
+  padding: 5px 8px;
+  min-height: 32px;
+}
+.guided-page .assignment-list {
+  gap: 0;
+  max-height: 620px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.guided-page .workflow-run-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+.guided-page .workflow-run-activities {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.guided-page .workflow-run-activities li {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) minmax(150px, 0.45fr);
+  gap: 6px 12px;
+  padding: 10px 8px;
+  border-top: 1px solid var(--line);
+  align-items: baseline;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.guided-page .workflow-run-activities li:nth-child(even) {
+  background: var(--surface-soft);
+}
+.guided-page .workflow-run-position {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.guided-page .workflow-run-activities button {
+  display: block;
+  min-height: 32px;
+  padding: 3px 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-run-activities button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.guided-page .workflow-run-kind,
+.guided-page .workflow-run-status time {
+  display: block;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+@container workflow-activities (max-width: 500px) {
+  .guided-page .workflow-run-activities li {
+    grid-template-columns: 20px minmax(0, 1fr);
+    gap: 2px 8px;
+  }
+  .guided-page .workflow-run-status {
+    grid-column: 2;
+  }
+}
+.guided-page .work-pagination {
+  padding: 8px 0;
+  gap: 7px;
+  font-size: 12px;
+}
+.guided-page .work-pagination button {
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.guided-page .timeline-list span,
+.guided-page .timeline-list time {
+  font-size: 13px;
+  line-height: 1.45;
+}
+.guided-page .workflow-review-evidence small {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.guided-page .assignment-card {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  padding: 10px;
+  gap: 6px;
+  box-shadow: none;
+}
+.guided-page .assignment-card:first-child {
+  border-top: 1px solid var(--line);
+}
+.guided-page .assignment-card strong {
+  font-size: 13px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.guided-page .assignment-card small {
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.guided-page .assignment-card.active {
+  background: #e1ebff;
+  box-shadow: inset 3px 0 #3666bb;
+}
+.guided-page .assignment-card:hover {
+  background: #f6f8fc;
+}
+.guided-page .journey-panel {
+  container: workflow-activities / inline-size;
+}
+.guided-page .assignment-list-heading {
+  display: none;
+}
+@container workflow-activities (min-width: 760px) {
+  .guided-page .assignment-list-heading,
+  .guided-page .assignment-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 0.9fr);
+    gap: 8px 16px;
+    align-items: baseline;
+    padding: 10px;
+  }
+  .guided-page .assignment-list-heading {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: #e4ebf4;
+    color: #32455e;
+    font-size: 12px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--line);
+  }
+  .guided-page .assignment-card {
+    min-height: 48px;
+  }
+  .guided-page .assignment-run-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+}
+.guided-page .workflow-activity-heading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.guided-page .workflow-activity-heading h1,
+.guided-page .workflow-activity-heading h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.guided-page .task-companion p {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-occurrence-context {
+  color: var(--muted);
+}
+.guided-page .progress-label {
+  margin: 10px 0 5px;
+  font-size: 12px;
+}
+.guided-page .task-companion progress {
+  display: block;
+  width: 100%;
+  height: 4px;
+  margin-bottom: 14px;
+}
+.guided-page .task-companion .workflow-section-heading {
+  font-size: 14px;
+  line-height: 1.5;
+  margin: 0 0 8px;
+}
+.guided-page .workflow-destination {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 12px;
+  padding: 10px 12px;
+  background: #edf2f8;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  margin-bottom: 14px;
+}
+.guided-page .workflow-destination .workflow-section-heading {
+  margin: 0;
+}
+.guided-page .workflow-destination p {
+  grid-column: 1;
+}
+.guided-page .workflow-destination button {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  align-self: center;
+  max-width: 270px;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-destination .workflow-destination-unavailable {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--line);
+  margin-top: 6px;
+  padding-top: 8px;
+}
+.guided-page [aria-label="Return instructions"] {
+  background: #fff4dc;
+  border-left: 3px solid #aa7418;
+  padding: 12px;
+  margin: 12px 0;
+}
+.guided-page [aria-label="Return instructions"] p + p {
+  margin-top: 7px;
+  color: var(--ink);
+}
+.guided-page [aria-label="Activity responsibility and evidence"] {
+  margin-bottom: 14px;
+}
+.guided-page [aria-label="Activity responsibility and evidence"] p + p {
+  margin-top: 5px;
+}
+.guided-page .workflow-decision-grid.with-evidence {
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  gap: 14px;
+  align-items: start;
+}
+.guided-page .workflow-review-evidence {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 12px;
+  background: #f7f9fc;
+}
+.guided-page .workflow-review-evidence .timeline-list {
+  margin-top: 0;
+}
+.guided-page .workflow-review-evidence .timeline-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
+  padding: 10px 0;
+  font-size: 13px;
+}
+.guided-page .workflow-review-evidence .timeline-list li:first-child {
+  padding-top: 0;
+}
+.guided-page .workflow-review-evidence button {
+  justify-self: start;
+}
+.guided-page .workflow-evidence-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.guided-page .workflow-evidence-heading .workflow-section-heading {
+  margin: 0;
+}
+.guided-page .workflow-evidence-heading button,
+.guided-page .workflow-evidence-recheck {
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent);
+  min-height: 32px;
+  padding: 5px 0;
+}
+.guided-page .workflow-evidence-progress {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+.guided-page .workflow-actions {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+  gap: 10px;
+}
+.guided-page .workflow-actions h3 {
+  font-size: 14px;
+}
+.guided-page .workflow-return-choice {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.guided-page .workflow-return-choice summary {
+  padding: 4px 0;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.guided-page .workflow-return-choice label {
+  margin: 8px 0;
+}
+.guided-page .workflow-actions label {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--ink);
+  min-width: 0;
+}
+.guided-page .workflow-actions select,
+.guided-page .workflow-actions textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.guided-page .workflow-actions textarea {
+  min-height: 76px;
+  resize: vertical;
+  padding: 8px 10px;
+  border: 1px solid var(--field-border);
+  border-radius: 4px;
+  background: white;
+}
+.guided-page .workflow-actions button {
+  min-height: 36px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-completion-requirement p {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+}
+.guided-page .workflow-actions > .primary-action,
+.guided-page .workflow-actions > .workflow-receipt-inspect {
+  width: auto;
+  max-width: 100%;
+  justify-self: start;
+}
+.guided-page .workflow-actions > .primary-action {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: white;
+  font-weight: 650;
+  padding-inline: 16px;
+}
+.guided-page .workflow-process {
+  margin-top: 18px;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.guided-page .workflow-process summary {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 5px 0;
+  cursor: pointer;
+}
+.guided-page .step-list {
+  margin: 10px 0 0;
+}
+.guided-page .step-list li {
+  padding-bottom: 12px;
+}
+.guided-page .step-list li::after {
+  display: none;
+}
+.guided-page .step-list strong {
+  font-size: 13px;
+}
+.guided-page .step-list small {
+  display: block;
+  font-size: 12px;
+  margin-top: 4px;
+}
+.guided-page .step-list button {
+  margin-top: 7px;
+}
+.guided-page .workflow-administration {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+.guided-page .workflow-administration button {
+  justify-self: start;
+  width: auto;
+}
+.guided-page .progress-panel h2 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+.guided-page .progress-panel p {
+  margin: 0;
+  font-size: 13px;
+}
+.guided-page .progress-panel .timeline-list {
+  margin: 0;
+}
+.guided-page .progress-panel .timeline-list li {
+  padding: 10px 0;
+  font-size: 13px;
+}
+.guided-page .progress-panel .timeline-list small {
+  font-size: 12px;
+}
+@media (max-width: 1150px) {
+  .guided-page .workflow-decision-grid.with-evidence {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 900px) {
+  .guided-page .workflow-activity-heading {
+    flex-wrap: wrap;
+  }
+  .guided-page .workflow-activity-heading h1,
+  .guided-page .workflow-activity-heading h2 {
+    flex: 1 1 250px;
+  }
+}
+@media (max-width: 500px) {
+  .guided-page .workflow-destination {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .guided-page .workflow-destination button {
+    grid-column: 1;
+    grid-row: auto;
+    justify-self: start;
+    max-width: 100%;
+  }
+  .guided-page .journey-panel,
+  .guided-page .task-companion,
+  .guided-page .progress-panel {
+    padding: 12px;
+  }
+  .guided-page .progress-panel .timeline-list li {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.workflow-destination .workflow-operation-detail {
+  grid-column: 1 / -1;
+  font-size: 13px;
+}
+.workflow-destination .workflow-operation-detail summary {
+  cursor: pointer;
+  color: #42536d;
+}
+.workflow-destination .workflow-operation-detail p {
+  margin: 8px 0 0;
+}
+
+.workflow-evidence-picker {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: 13px;
+}
+.workflow-evidence-picker legend {
+  padding: 0 0 8px;
+  font-weight: 650;
+}
+.guided-page .workflow-evidence-picker button {
+  width: auto;
+  max-width: 100%;
+}
+.workflow-evidence-selection {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.workflow-evidence-selection output {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workflow-evidence-selection-actions,
+.workflow-evidence-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.workflow-evidence-choices {
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+.workflow-evidence-choices[hidden] {
+  display: none;
+}
+.workflow-evidence-search {
+  display: grid;
+  gap: 5px;
+  max-width: 30rem;
+  margin-bottom: 12px;
+}
+.workflow-evidence-search input {
+  width: 100%;
+  min-width: 0;
+}
+.workflow-evidence-columns,
+.workflow-evidence-options > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 1fr) 76px;
+  align-items: start;
+  gap: 12px;
+  padding: 10px 8px;
+}
+.workflow-evidence-columns {
+  color: #43536b;
+  font-weight: 650;
+  padding-top: 0;
+  padding-bottom: 6px;
+}
+.workflow-evidence-options {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+}
+.workflow-evidence-options > li {
+  border-top: 1px solid #d5dde7;
+}
+.workflow-evidence-options > li[data-selected="true"] {
+  background: #eaf2ff;
+}
+.workflow-evidence-options li > * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workflow-evidence-name details {
+  margin-top: 4px;
+  color: #43536b;
+}
+.workflow-evidence-name summary {
+  cursor: pointer;
+}
+.workflow-evidence-name code {
+  display: block;
+  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.workflow-evidence-pages {
+  margin-bottom: 10px;
+}
+.workflow-evidence-pages > span {
+  margin-right: auto;
+}
+@media (max-width: 700px) {
+  .workflow-evidence-columns {
+    display: none;
+  }
+  .workflow-evidence-options > li {
+    grid-template-columns: minmax(0, 1fr) 76px;
+    gap: 6px 10px;
+  }
+  .workflow-evidence-options li > :not(button) {
+    grid-column: 1;
+  }
+  .workflow-evidence-options li > button {
+    grid-column: 2;
+    grid-row: 1;
+  }
+}
+
+/* Keep the activity's requirements and work link together, above completion. */
+.guided-page .workflow-task-brief {
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(280px, 1fr);
+  gap: 18px;
+  align-items: start;
+  margin-bottom: 14px;
+}
+.guided-page .workflow-task-brief:empty {
+  display: none;
+}
+.guided-page .workflow-task-brief > * {
+  min-width: 0;
+}
+.guided-page .workflow-task-brief > :only-child {
+  grid-column: 1 / -1;
+}
+.guided-page .workflow-task-brief > .workflow-destination:only-child {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.guided-page .workflow-task-brief > .workflow-destination:only-child button {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+.guided-page
+  .workflow-task-brief
+  > [aria-label="Activity responsibility and evidence"] {
+  margin-bottom: 0;
+}
+.guided-page .workflow-task-brief .workflow-destination {
+  grid-template-columns: minmax(0, 1fr);
+  margin: 0;
+}
+.guided-page .workflow-task-brief .workflow-destination button {
+  grid-column: 1;
+  grid-row: auto;
+  justify-self: start;
+}
+@media (max-width: 1000px) {
+  .guided-page .workflow-task-brief {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+@media (max-width: 500px) {
+  .guided-page .workflow-task-brief > .workflow-destination:only-child {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .guided-page .workflow-task-brief > .workflow-destination:only-child button {
+    grid-column: 1;
+    grid-row: auto;
+  }
+}
+
+/* Shared run context belongs above the rows; cross-run rows keep their identity. */
+.guided-page .workflow-list-context {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  overflow-wrap: anywhere;
+}
+.guided-page .workflow-list-context strong {
+  color: var(--ink);
+}
+.guided-page .workflow-list-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px 16px;
+  margin-bottom: 8px;
+}
+.guided-page .workflow-list-toolbar .workflow-activity-filter {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.guided-page .workflow-list-toolbar .work-pagination {
+  flex: 1 1 280px;
+  margin: 0;
+  padding: 0;
+  min-height: 36px;
+}
+.guided-page .journey-panel[data-shared-run] .assignment-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 64px;
+  align-items: baseline;
+  gap: 8px 16px;
+}
+@container workflow-activities (min-width: 760px) {
+  .guided-page .assignment-card,
+  .guided-page .assignment-list-heading {
+    min-height: 40px;
+    padding: 8px 10px;
+  }
+  .guided-page .journey-panel[data-shared-run] .assignment-list-heading {
+    grid-template-columns: minmax(0, 1fr) 64px;
+  }
+}
+
+.guided-page .workflow-completion-details {
+  border-top: 1px solid var(--line);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.guided-page .workflow-completion-details > summary,
+.guided-page .workflow-history-details > summary {
+  cursor: pointer;
+  font-weight: 600;
+  min-height: 32px;
+  align-content: center;
+}
+.guided-page .workflow-completion-details[open] > summary,
+.guided-page .workflow-history-details[open] > summary {
+  margin-bottom: 8px;
+}
+.guided-page .workflow-history-details > summary h2 {
+  display: inline;
+  margin: 0;
+  font-size: 16px;
+}
+.guided-page .workflow-history-details > summary span {
+  margin-inline-start: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}

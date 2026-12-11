@@ -10,7 +10,7 @@ if TYPE_CHECKING:
 
 from .metadata_references import reference_identity_key
 
-from .model import _canonical_copy, _freeze, _identifier, _thaw
+from .model import _canonical_copy, _freeze, _hierarchy_identifier, _identifier, _thaw
 
 
 FORMAT = "openepm-cube-selection-v1"
@@ -104,7 +104,7 @@ class DimensionSelection:
         if operator == "base" and include_self:
             raise ValueError("base does not accept include_self")
         return cls(dimension_id, {"kind": "hierarchy", "operator": operator,
-            "hierarchyId": _identifier(hierarchy_id, "hierarchy_id"),
+            "hierarchyId": _hierarchy_identifier(hierarchy_id, "hierarchy_id"),
             "memberId": _identifier(member_id, "member_id"), "includeSelf": include_self})
 
     def excluding(self, selector: Mapping[str, Any]) -> "DimensionSelection":

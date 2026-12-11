@@ -82,7 +82,11 @@ export function useMetadataMutationRecovery<Details extends MetadataAttempt>(
         [400, 403, 409, 422].includes(reason.status) &&
         (refusalCodes.has(reason.code) || policy.refuses(reason.code)),
       result: exactMutationReply,
-      receiptResult: exactMutationReceipt,
+      // Group receipt reads disclose planning-policy operations only. Metadata
+      // recovery uses the original admitted packet, as documented by the core.
+      ...(catalog?.applicationAccess.authorizationModel !== "group_assignments"
+        ? { receiptResult: exactMutationReceipt }
+        : {}),
     },
     onRecorded,
   );

@@ -8,6 +8,7 @@ import {
 } from "@testing-library/react";
 import axe from "axe-core";
 import { afterEach, expect, it, vi } from "vitest";
+import { ViewMemoryProvider } from "./view-memory";
 import {
   CalculatedMembers,
   exactCalculatedMemberDetail,
@@ -84,6 +85,246 @@ const inventoryApp = {
   name: "Alpha",
   status: "Active",
 };
+
+function dependencyFixture() {
+  const calls: string[] = [];
+  let hold: ((response: Response) => void) | undefined;
+  let delayedId = "";
+  let unavailableId = "";
+  const values = {
+    "margin.calculated": detail,
+    "revenue.calculated": {
+      ...detail,
+      definitionId: "revenue.calculated",
+      program: {
+        ...detail.program,
+        arguments: {
+          ...detail.program.arguments,
+          definitionId: "revenue.calculated",
+          dependencies: [{ definitionId: "base.calculated" }],
+        },
+      },
+    },
+    "base.calculated": {
+      ...detail,
+      definitionId: "base.calculated",
+      program: {
+        ...detail.program,
+        arguments: {
+          ...detail.program.arguments,
+          definitionId: "base.calculated",
+          dependencies: [],
+        },
+      },
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) => {
+      const { program } = JSON.parse(init.body);
+      if (program.function === "calculated.member.list")
+        return inventoryResponse(target.definitionId);
+      if (program.function === "calculation.status.read")
+        return Response.json({
+          result: { rows: [], nextAfter: null, impactBarrier: {} },
+        });
+      expect(program.function).toBe("calculated.member.read");
+      const id = program.arguments.definitionId as keyof typeof values;
+      calls.push(id);
+      if (id === unavailableId)
+        return Response.json(
+          { code: "RULE_RUN_TARGET_UNAVAILABLE", message: "Unavailable" },
+          { status: 404 },
+        );
+      if (id === delayedId)
+        return new Promise<Response>((resolve) => {
+          hold = resolve;
+        });
+      return Response.json({ result: values[id] });
+    }),
+  );
+  return {
+    calls,
+    delay: (id: string) => {
+      delayedId = id;
+    },
+    deny: (id: string) => {
+      unavailableId = id;
+    },
+    release: () =>
+      hold?.(
+        Response.json({ result: values[delayedId as keyof typeof values] }),
+      ),
+  };
+}
+
+async function openDependency(id: string) {
+  const disclosure = document.querySelector<HTMLDetailsElement>(
+    ".calculation-dependencies",
+  )!;
+  disclosure.open = true;
+  fireEvent.click(
+    screen.getByRole("button", { name: `Open current dependency ${id}` }),
+  );
+  await screen.findByRole("heading", { name: id });
+}
+
+it("traces dependencies, retains the path across workspaces and restores the original status tab and search", async () => {
+  const fixture = dependencyFixture();
+  const catalog = {
+    ...inventoryCatalog,
+    functions: { ...inventoryCatalog.functions, "calculation.status.read": {} },
+  };
+  const workspace = render(rememberedWorkspace(true, catalog));
+  fireEvent.change(
+    await screen.findByRole("textbox", { name: "Find a calculated member" }),
+    { target: { value: "margin" } },
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open current margin.calculated" }),
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  fireEvent.click(screen.getByRole("tab", { name: "Calculation status" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", {
+        name: "Open current dependency revenue.calculated",
+        hidden: true,
+      }),
+    ).not.toBeDisabled(),
+  );
+  await openDependency("revenue.calculated");
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", {
+        name: "Open current dependency base.calculated",
+        hidden: true,
+      }),
+    ).not.toBeDisabled(),
+  );
+  await openDependency("base.calculated");
+  workspace.rerender(rememberedWorkspace(false, catalog));
+  workspace.rerender(rememberedWorkspace(true, catalog));
+  await screen.findByRole("heading", { name: "base.calculated" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to revenue.calculated" }),
+  );
+  await screen.findByRole("heading", { name: "revenue.calculated" });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to margin.calculated" }),
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  expect(
+    screen.getByRole("tab", { name: "Calculation status" }),
+  ).toHaveAttribute("aria-selected", "true");
+  expect(
+    screen.queryByRole("navigation", { name: "Calculation inspection return" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(
+    screen.getByRole("button", { name: "All calculated members" }),
+  );
+  expect(
+    await screen.findByRole("textbox", { name: "Find a calculated member" }),
+  ).toHaveValue("margin");
+  expect(fixture.calls).toEqual([
+    "margin.calculated",
+    "revenue.calculated",
+    "base.calculated",
+    "base.calculated",
+    "revenue.calculated",
+    "margin.calculated",
+  ]);
+});
+
+it("returns from a pending or unavailable dependency without displaying its late reply", async () => {
+  const fixture = dependencyFixture();
+  fixture.delay("revenue.calculated");
+  render(rememberedWorkspace(true));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Open current margin.calculated",
+    }),
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  document.querySelector<HTMLDetailsElement>(
+    ".calculation-dependencies",
+  )!.open = true;
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Open current dependency revenue.calculated",
+    }),
+  );
+  await screen.findByText("Loading current revenue.calculated…");
+  expect(
+    screen.queryByRole("textbox", { name: "Find a calculated member" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "All calculated members" }),
+  ).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to margin.calculated" }),
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  await act(async () => fixture.release());
+  expect(
+    screen.queryByRole("heading", { name: "revenue.calculated" }),
+  ).not.toBeInTheDocument();
+  fixture.deny("revenue.calculated");
+  document.querySelector<HTMLDetailsElement>(
+    ".calculation-dependencies",
+  )!.open = true;
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Open current dependency revenue.calculated",
+    }),
+  );
+  await screen.findByRole("alert");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to margin.calculated" }),
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+});
+
+it("uses the existing draft transition guard and clears the path on changed authority", async () => {
+  dependencyFixture();
+  const transitions: (() => void)[] = [];
+  const workspace = render(
+    <CalculatedMembers
+      app={inventoryApp}
+      catalog={inventoryCatalog}
+      target={target}
+      onRequestTransition={(action) => transitions.push(action)}
+    />,
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  document.querySelector<HTMLDetailsElement>(
+    ".calculation-dependencies",
+  )!.open = true;
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Open current dependency revenue.calculated",
+    }),
+  );
+  expect(
+    screen.getByRole("heading", { name: "margin.calculated" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("navigation", { name: "Calculation inspection return" }),
+  ).not.toBeInTheDocument();
+  await act(async () => transitions.shift()!());
+  await screen.findByRole("heading", { name: "revenue.calculated" });
+  workspace.rerender(
+    <CalculatedMembers
+      app={inventoryApp}
+      catalog={{ ...inventoryCatalog, accessContext: "other-authority" }}
+      target={target}
+    />,
+  );
+  await screen.findByRole("heading", { name: "margin.calculated" });
+  expect(
+    screen.queryByRole("navigation", { name: "Calculation inspection return" }),
+  ).not.toBeInTheDocument();
+});
 function inventoryResponse(definitionId?: string) {
   return new Response(
     JSON.stringify({
@@ -113,6 +354,310 @@ function inventoryResponse(definitionId?: string) {
     }),
   );
 }
+
+function rememberedWorkspace(
+  shown: boolean,
+  catalog = inventoryCatalog,
+  exactTarget?: typeof target,
+) {
+  return (
+    <ViewMemoryProvider identity="reviewer">
+      <button>Another workspace action</button>
+      {shown && (
+        <CalculatedMembers
+          app={inventoryApp}
+          catalog={catalog}
+          target={exactTarget}
+        />
+      )}
+    </ViewMemoryProvider>
+  );
+}
+
+it("returns directly to the current formula and status view, then restores the library search and page", async () => {
+  const ids = Array.from(
+    { length: 80 },
+    (_, i) => `margin.${String(i).padStart(3, "0")}`,
+  );
+  const selectedId = ids[70];
+  const requests: { function: string; arguments: Record<string, unknown> }[] =
+    [];
+  let token = target.stateToken;
+  let currentDigest = digest;
+  const current = {
+    ...inventoryCatalog,
+    functions: { ...inventoryCatalog.functions, "calculation.status.read": {} },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) => {
+      const { program } = JSON.parse(init.body);
+      requests.push(program);
+      if (program.function === "calculated.member.list") {
+        const result = (await inventoryResponse(selectedId).json()).result;
+        return Response.json({
+          result: {
+            ...result,
+            rows: ids.map((definitionId) => ({
+              ...result.rows[0],
+              definitionId,
+              stateToken: token,
+              programDigest: currentDigest,
+            })),
+          },
+        });
+      }
+      if (program.function === "calculated.member.read") {
+        expect(program.arguments).toEqual({ definitionId: selectedId });
+        return Response.json({
+          result: {
+            ...detail,
+            definitionId: selectedId,
+            stateToken: token,
+            programDigest: currentDigest,
+            program: {
+              ...detail.program,
+              arguments: {
+                ...detail.program.arguments,
+                definitionId: selectedId,
+              },
+            },
+          },
+        });
+      }
+      expect(program.function).toBe("calculation.status.read");
+      expect(program.arguments.definitionStateToken).toBe(token);
+      return Response.json({
+        result: {
+          rows: [],
+          nextAfter: null,
+          impactBarrier: { pending: false },
+        },
+      });
+    }),
+  );
+  const workspace = render(rememberedWorkspace(true, current));
+  const search = await screen.findByRole("textbox", {
+    name: "Find a calculated member",
+  });
+  fireEvent.change(search, { target: { value: "margin" } });
+  fireEvent.click(screen.getByRole("button", { name: "Next definitions" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: `Open current ${selectedId}` }),
+  );
+  await screen.findByRole("heading", { name: selectedId });
+  fireEvent.click(screen.getByRole("tab", { name: "Calculation status" }));
+  await screen.findByText(
+    "No materialized calculation scope exists for this definition.",
+  );
+  workspace.rerender(rememberedWorkspace(false, current));
+  token = "e".repeat(64);
+  currentDigest = "f".repeat(64);
+  requests.length = 0;
+  workspace.rerender(rememberedWorkspace(true, current));
+  await screen.findByRole("heading", { name: selectedId });
+  expect(
+    screen.getByRole("tab", { name: "Calculation status" }),
+  ).toHaveAttribute("aria-selected", "true");
+  await screen.findByText(
+    "No materialized calculation scope exists for this definition.",
+  );
+  expect(requests.map((request) => request.function)).toEqual([
+    "calculated.member.read",
+    "calculation.status.read",
+  ]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "All calculated members" }),
+  );
+  const restoredSearch = await screen.findByRole("textbox", {
+    name: "Find a calculated member",
+  });
+  expect(restoredSearch).toHaveValue("margin");
+  await waitFor(() => expect(restoredSearch).toHaveFocus());
+  expect(
+    screen.getByRole("button", { name: `Open current ${selectedId}` }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Open current margin.000" }),
+  ).not.toBeInTheDocument();
+  workspace.rerender(rememberedWorkspace(false, current));
+  requests.length = 0;
+  workspace.rerender(rememberedWorkspace(true, current));
+  await screen.findByRole("button", { name: `Open current ${selectedId}` });
+  expect(requests.map((request) => request.function)).toEqual([
+    "calculated.member.list",
+  ]);
+});
+
+it("honors an exact handoff over remembered selection and isolates hints when access changes", async () => {
+  const reads: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) => {
+      const { program } = JSON.parse(init.body);
+      if (program.function === "calculated.member.list")
+        return inventoryResponse(target.definitionId);
+      reads.push(program.arguments.definitionId);
+      return Response.json({ result: detail });
+    }),
+  );
+  const workspace = render(rememberedWorkspace(true));
+  fireEvent.change(
+    await screen.findByRole("textbox", { name: "Find a calculated member" }),
+    { target: { value: "margin" } },
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open current margin.calculated" }),
+  );
+  await screen.findByRole("heading", { name: target.definitionId });
+  workspace.rerender(rememberedWorkspace(false));
+  reads.length = 0;
+  workspace.rerender(
+    rememberedWorkspace(true, inventoryCatalog, {
+      ...target,
+      definitionId: "different.formula",
+    }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "INVALID_CALCULATED_MEMBER_RESPONSE",
+  );
+  expect(reads).toEqual(["different.formula"]);
+  workspace.rerender(rememberedWorkspace(false));
+  reads.length = 0;
+  workspace.rerender(
+    rememberedWorkspace(true, {
+      ...inventoryCatalog,
+      revisions: { ...inventoryCatalog.revisions, security: 2 },
+    }),
+  );
+  expect(
+    await screen.findByRole("textbox", { name: "Find a calculated member" }),
+  ).toHaveValue("");
+  expect(reads).toEqual([]);
+  expect(
+    screen.queryByRole("heading", { name: target.definitionId }),
+  ).not.toBeInTheDocument();
+});
+
+it.each(["absent", "denied", "malformed"] as const)(
+  "handles a remembered definition that becomes %s without retaining an unverified record",
+  async (outcome) => {
+    let returning = false;
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_path, init) => {
+        const { program } = JSON.parse(init.body);
+        requests.push(program.function);
+        if (program.function === "calculated.member.list")
+          return inventoryResponse(returning ? undefined : target.definitionId);
+        if (!returning) return Response.json({ result: detail });
+        if (outcome === "denied")
+          return Response.json(
+            { code: "RULE_RUN_TARGET_UNAVAILABLE" },
+            { status: 403 },
+          );
+        if (outcome === "malformed")
+          return Response.json({
+            result: { ...detail, programDigest: "invalid" },
+          });
+        return Response.json({
+          result: {
+            definitionId: target.definitionId,
+            defined: false,
+            valid: false,
+            active: false,
+            sourceCurrent: false,
+            executable: false,
+            reason: "not_defined",
+            stateToken: null,
+            programDigest: null,
+            program: null,
+            source: null,
+            definitionMetadataRevision: null,
+            updatedOperationId: null,
+            updatedAt: null,
+            currentMetadataRevision: 7,
+            policyRevision: 3,
+          },
+        });
+      }),
+    );
+    const workspace = render(rememberedWorkspace(true));
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Open current margin.calculated",
+      }),
+    );
+    await screen.findByRole("heading", { name: target.definitionId });
+    workspace.rerender(rememberedWorkspace(false));
+    returning = true;
+    requests.length = 0;
+    workspace.rerender(rememberedWorkspace(true));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      outcome === "malformed"
+        ? "INVALID_CALCULATED_MEMBER_RESPONSE"
+        : "This calculated member is no longer available",
+    );
+    expect(
+      screen.queryByRole("heading", { name: target.definitionId }),
+    ).not.toBeInTheDocument();
+    if (outcome === "malformed") {
+      expect(requests).toEqual(["calculated.member.read"]);
+      expect(
+        screen.queryByText("No calculated members"),
+      ).not.toBeInTheDocument();
+    } else {
+      await screen.findByText("No calculated members");
+      workspace.rerender(rememberedWorkspace(false));
+      requests.length = 0;
+      workspace.rerender(rememberedWorkspace(true));
+      await screen.findByText("No calculated members");
+      expect(requests).toEqual(["calculated.member.list"]);
+    }
+  },
+);
+
+it("does not let a delayed library return take focus after the user moves elsewhere", async () => {
+  let delayList = false;
+  let finish!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) => {
+      if (JSON.parse(init.body).program.function === "calculated.member.read")
+        return Response.json({ result: detail });
+      if (delayList)
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      return inventoryResponse(target.definitionId);
+    }),
+  );
+  const workspace = render(rememberedWorkspace(true));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "Open current margin.calculated",
+    }),
+  );
+  await screen.findByRole("heading", { name: target.definitionId });
+  workspace.rerender(rememberedWorkspace(false));
+  delayList = true;
+  workspace.rerender(rememberedWorkspace(true));
+  await screen.findByRole("heading", { name: target.definitionId });
+  expect(finish).toBeUndefined();
+  fireEvent.click(
+    screen.getByRole("button", { name: "All calculated members" }),
+  );
+  const anotherAction = screen.getByRole("button", {
+    name: "Another workspace action",
+  });
+  anotherAction.focus();
+  await act(async () => finish(inventoryResponse(target.definitionId)));
+  expect(
+    await screen.findByRole("textbox", { name: "Find a calculated member" }),
+  ).toBeVisible();
+  expect(anotherAction).toHaveFocus();
+});
 
 it("distinguishes loading, a successful empty inventory and a failed refresh", async () => {
   let resolve!: (response: Response) => void;
@@ -246,14 +791,34 @@ it("focuses an opened definition and restores its inventory trigger on close", a
   const trigger = await screen.findByRole("button", {
     name: "Open current margin.calculated",
   });
+  const search = screen.getByRole("textbox", {
+    name: "Find a calculated member",
+  });
+  fireEvent.change(search, { target: { value: "margin" } });
   fireEvent.click(trigger);
   const heading = await screen.findByRole("heading", {
     name: "margin.calculated",
   });
   await waitFor(() => expect(heading).toHaveFocus());
+  expect(trigger).not.toBeVisible();
   expect(trigger).toHaveAttribute("aria-expanded", "true");
-  fireEvent.click(screen.getByRole("button", { name: "Close definition" }));
+  const definitionTab = screen.getByRole("tab", { name: "Definition" });
+  const statusTab = screen.getByRole("tab", { name: "Calculation status" });
+  fireEvent.keyDown(definitionTab, { key: "ArrowRight" });
+  expect(statusTab).toHaveFocus();
+  expect(statusTab).toHaveAttribute("aria-selected", "true");
+  expect(
+    screen.getByRole("tabpanel", { name: "Calculation status" }),
+  ).toBeVisible();
+  expect(screen.getByText("Account:Margin")).toBeVisible();
+  fireEvent.keyDown(statusTab, { key: "Home" });
+  expect(definitionTab).toHaveFocus();
+  expect(screen.getByRole("tabpanel", { name: "Definition" })).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "All calculated members" }),
+  );
   expect(trigger).toHaveFocus();
+  expect(search).toHaveValue("margin");
   expect(trigger).toHaveAttribute("aria-expanded", "false");
   expect(
     screen.queryByLabelText("Calculated member detail"),
@@ -341,9 +906,7 @@ it("reads and explains the exact authorized calculated-member definition", async
   expect(inspector).toHaveTextContent("margin.calculated");
   expect(inspector).toHaveTextContent("revenue.calculated");
   expect(inspector).toHaveTextContent("Stored calculation result");
-  expect(inspector).toHaveTextContent(
-    "current calculation scope and a bounded server explanation",
-  );
+  expect(inspector).toHaveTextContent("Account:Margin");
   expect(screen.getByRole("status")).toHaveTextContent(
     "Calculated-member definition loaded",
   );
@@ -414,7 +977,10 @@ it("shows a bounded impact explanation without exposing backend identities", asy
       }}
     />,
   );
-  expect(await screen.findByText("Data changed")).toBeInTheDocument();
+  fireEvent.click(
+    await screen.findByRole("tab", { name: "Calculation status" }),
+  );
+  expect(await screen.findByText("Data changed")).toBeVisible();
   expect(screen.getByText("Europe")).toBeInTheDocument();
   fireEvent.click(
     screen.getByRole("button", { name: "Explain affected work" }),
@@ -625,15 +1191,152 @@ vi.mock("./PythonDefinitionEditor", () => ({
   PythonDefinitionEditor: ({
     kind,
     binding,
+    onChanged,
   }: {
     kind: string;
     binding?: { programId: string };
+    onChanged?: (definition: { kind: string; definitionId: string }) => unknown;
   }) => (
     <div aria-label="Inline Python source">
       {kind}: {binding?.programId || "new"}
+      {!binding && (
+        <>
+          <textarea aria-label="Local new source draft" defaultValue="" />
+          <button
+            onClick={() =>
+              onChanged?.({ kind, definitionId: target.definitionId })
+            }
+          >
+            Announce saved source
+          </button>
+        </>
+      )}
     </div>
   ),
 }));
+it.each([
+  ["inventory", "policy"],
+  ["definition", "policy"],
+  ["inventory", "identity"],
+  ["definition", "identity"],
+  ["inventory", "application"],
+  ["definition", "application"],
+])(
+  "keeps the saved-source destination scoped while its %s read is overtaken by %s change",
+  async (heldRead, change) => {
+    let listCalls = 0;
+    let refreshed = false;
+    let announced = false;
+    let release!: (response: Response) => void;
+    let oldSignal: AbortSignal | undefined;
+    const saved = {
+      ...detail,
+      ...awaitingValidation,
+      program: null,
+      programDigest: null,
+      policyRevision: 4,
+      source: {
+        programId: "saved-current",
+        programSourceToken: "c".repeat(64),
+        sourceDigest: "b".repeat(64),
+        buildId: null,
+        active: false,
+      },
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const listing = body.program.function.endsWith(".list");
+        if (listing) listCalls += 1;
+        if (
+          announced &&
+          !refreshed &&
+          (heldRead === "inventory" ? listing && listCalls === 2 : !listing)
+        ) {
+          oldSignal = init.signal;
+          return new Promise<Response>((done) => {
+            release = done;
+          });
+        }
+        return listing
+          ? inventoryResponse(target.definitionId)
+          : new Response(
+              JSON.stringify({ result: announced ? saved : detail }),
+            );
+      }),
+    );
+    const author = {
+      ...inventoryCatalog,
+      functions: {
+        ...inventoryCatalog.functions,
+        "python.program.save": {},
+        "python.environment.list": {},
+      },
+    };
+    const view = render(
+      <CalculatedMembers app={inventoryApp} catalog={author} />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Open current " + target.definitionId,
+      }),
+    );
+    fireEvent.click(
+      await screen.findByRole("tab", { name: "Calculation status" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "All calculated members" }),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "New calculated member" }),
+    );
+    announced = true;
+    fireEvent.click(
+      screen.getByRole("button", { name: "Announce saved source" }),
+    );
+    await waitFor(() => expect(release).toBeDefined());
+    refreshed = true;
+    view.rerender(
+      <CalculatedMembers
+        app={
+          change === "application"
+            ? { ...inventoryApp, applicationId: "other-app" }
+            : inventoryApp
+        }
+        catalog={{
+          ...author,
+          applicationAccess:
+            change === "identity"
+              ? { ...author.applicationAccess, subjectId: "other-user" }
+              : author.applicationAccess,
+          revisions: { ...author.revisions, policy: 4 },
+        }}
+      />,
+    );
+    function expectCurrentDestination() {
+      if (change === "policy") {
+        expect(screen.getByLabelText("Inline Python source")).toHaveTextContent(
+          "saved-current",
+        );
+        expect(screen.getByLabelText("Inline Python source")).toBeVisible();
+      } else
+        expect(
+          screen.queryByLabelText("Inline Python source"),
+        ).not.toBeInTheDocument();
+    }
+    await waitFor(expectCurrentDestination);
+    expect(oldSignal?.aborted).toBe(true);
+    await act(async () =>
+      release(
+        heldRead === "inventory"
+          ? inventoryResponse()
+          : new Response(JSON.stringify({ result: detail })),
+      ),
+    );
+    expectCurrentDestination();
+  },
+);
 it("reopens an inactive source-bound calculated member as Python without a duplicate compiled payload", async () => {
   const value = {
     ...detail,
@@ -673,7 +1376,7 @@ it("reopens an inactive source-bound calculated member as Python without a dupli
     screen.queryByLabelText("Calculated-member expression"),
   ).not.toBeInTheDocument();
   expect(screen.getByLabelText("Calculated member detail")).toHaveTextContent(
-    "Inactive · Current definition validation required",
+    "Inactive · Awaiting activation",
   );
   expect(
     screen.getByText(/Current compiled details are unavailable/),
@@ -713,6 +1416,111 @@ it("guards the new calculated member source editor transition", async () => {
     "CalculatedMember: new",
   );
 });
+
+it.each(["policy", "metadata", "security"])(
+  "retains the new source editor and draft through the same owner's %s refresh",
+  async (revision) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => inventoryResponse()),
+    );
+    const author = {
+      ...inventoryCatalog,
+      functions: {
+        ...inventoryCatalog.functions,
+        "python.program.save": {},
+        "python.environment.list": {},
+      },
+    };
+    const view = render(
+      <CalculatedMembers app={inventoryApp} catalog={author} />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "New calculated member" }),
+    );
+    const draft = screen.getByRole("textbox", {
+      name: "Local new source draft",
+    });
+    fireEvent.change(draft, {
+      target: { value: "Unsubmitted cost calculation" },
+    });
+    draft.focus();
+    view.rerender(
+      <CalculatedMembers
+        app={inventoryApp}
+        catalog={{
+          ...author,
+          revisions: { ...author.revisions, [revision]: 9 },
+        }}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("textbox", { name: "Local new source draft" }),
+      ).toBe(draft),
+    );
+    expect(draft).toHaveValue("Unsubmitted cost calculation");
+    expect(draft).toHaveFocus();
+  },
+);
+
+it.each(["identity", "application", "authoring access"])(
+  "withdraws the new source draft after changing %s",
+  async (change) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => inventoryResponse()),
+    );
+    const author = {
+      ...inventoryCatalog,
+      functions: {
+        ...inventoryCatalog.functions,
+        "python.program.save": {},
+        "python.environment.list": {},
+      },
+    };
+    const view = render(
+      <CalculatedMembers app={inventoryApp} catalog={author} />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "New calculated member" }),
+    );
+    fireEvent.change(
+      screen.getByRole("textbox", { name: "Local new source draft" }),
+      { target: { value: "Original owner's draft" } },
+    );
+    view.rerender(
+      <CalculatedMembers
+        app={
+          change === "application"
+            ? { ...inventoryApp, applicationId: "different-app" }
+            : inventoryApp
+        }
+        catalog={
+          change === "identity"
+            ? {
+                ...author,
+                applicationAccess: {
+                  ...author.applicationAccess,
+                  subjectId: "different-user",
+                },
+              }
+            : change === "authoring access"
+              ? inventoryCatalog
+              : author
+        }
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("textbox", { name: "Local new source draft" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByDisplayValue("Original owner's draft"),
+    ).not.toBeInTheDocument();
+  },
+);
 
 it("opens a native uncompiled inventory owner and keeps result inspection separate", async () => {
   const summary = {
@@ -779,7 +1587,7 @@ it("opens a native uncompiled inventory owner and keeps result inspection separa
     name: "Current calculated members",
   });
   expect(inventory).toHaveTextContent("Inactive");
-  expect(inventory).toHaveTextContent("Current definition validation required");
+  expect(inventory).toHaveTextContent("Awaiting activation");
   expect(
     within(inventory).getAllByText("Compiled details unavailable"),
   ).toHaveLength(2);
@@ -791,6 +1599,7 @@ it("opens a native uncompiled inventory owner and keeps result inspection separa
   expect(
     await screen.findByLabelText("Inline Python source"),
   ).toHaveTextContent("calculation-source");
+  fireEvent.click(screen.getByRole("tab", { name: "Calculation status" }));
   expect(
     await screen.findByText(
       "No materialized calculation scope exists for this definition.",

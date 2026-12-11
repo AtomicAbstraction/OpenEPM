@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -7,44 +8,53 @@ import {
   useState,
   type Ref,
 } from "react";
-import { ApiError, isDefiniteEffectRefusal, request } from "./api";
+import { ApiError, request } from "./api";
 import type { ApplicationCatalog, ApplicationSummary, Scope } from "./types";
-import { useUnsavedWork } from "./unsaved-work";
-import { ReceiptInspector, outcomeAuthorityKey } from "./ReceiptInspector";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
+import { TaskJob } from "./TaskJob";
+import { OwnedJobActivity } from "./OwnedJobActivity";
 import { ApplicationQueue } from "./ApplicationQueue";
 import { LayoutActivation } from "./LayoutActivation";
 import { focusWhenInteractive } from "./MetadataReceiptRecovery";
 import { workflowCountBasis } from "./workflow-outcome";
+import { useViewMemory } from "./view-memory";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
+import { TaskRuleRun } from "./TaskRuleRun";
+import { CalculationFailure } from "./CalculationFailure";
+import { authoringContextKey } from "./python-authoring";
+import type { ReferenceHandoff } from "./reference-handoff";
 import {
   isTaskProgressState,
   mergeTaskListPage,
+  mergeTaskObservation,
+  taskObservationIds,
+  readTaskListRange,
+  taskListRange,
   taskListBody,
+  taskFunctionLabel,
+  taskFamilyLabel,
+  taskStatusLabel,
+  taskSubjectId,
+  taskCalculation,
+  taskStepLabel,
 } from "./task-list";
 import type { TaskListPage, TaskListRow } from "./task-list";
+import { TaskHistoryTimeline, type TaskEvent } from "./TaskHistoryTimeline";
+import "./activity-workspace.css";
 
 type TaskSummary = TaskListRow & {
+  relatedCalculation?: unknown;
   sourceFamily: string;
   sourceId?: string;
   interruptible: boolean;
   rerunSupported: boolean;
   createdAt?: string;
   updatedAt?: string;
-  initiatorKind?: string;
-  initiatedBy?: string;
   latestEvent: TaskEvent | null;
   recoveryState?:
     | "workflowCancellationPaused"
     | "scheduleCancellationUnresolved"
     | null;
-};
-
-type TaskEvent = {
-  event?: number;
-  status: string;
-  occurredAt?: string;
-  claimGeneration?: number | null;
-  receiptRevision?: number | null;
-  errorCode?: string | null;
 };
 
 type TaskDetail = TaskSummary & {
@@ -58,7 +68,7 @@ type TaskSourceLog = {
   kind?: string;
   text?: string;
   totalCharacters?: number;
-  nextAfterCharacter?: number | null;
+  nextCharacter?: number | null;
   hasMore?: boolean;
 };
 
@@ -87,8 +97,8 @@ export function mergeTaskLogPage(
         typeof next.sourceLog.text !== "string" ||
         !Number.isSafeInteger(next.sourceLog.totalCharacters) ||
         (next.sourceLog.totalCharacters ?? -1) < 0 ||
-        !Number.isSafeInteger(next.sourceLog.nextAfterCharacter) ||
-        (next.sourceLog.nextAfterCharacter ?? -1) < 0 ||
+        !Number.isSafeInteger(next.sourceLog.nextCharacter) ||
+        (next.sourceLog.nextCharacter ?? -1) < 0 ||
         typeof next.sourceLog.hasMore !== "boolean"))
   )
     throw new Error("Task diagnostic response is invalid.");
@@ -122,7 +132,18 @@ export function mergeTaskLogPage(
       throw new Error("Task diagnostic lifecycle repeated an event.");
     eventOrdinals.add(event.event as number);
   }
-  let sourceLog = current.sourceLog;
+  let eventCursor = current.lifecycle.nextEvent;
+  for (const event of nextEvents) {
+    if ((event.event as number) <= eventCursor)
+      throw new Error("Task diagnostic events are out of order.");
+    eventCursor = event.event as number;
+  }
+  if (
+    next.lifecycle.nextEvent !== eventCursor ||
+    (next.lifecycle.hasMore && !nextEvents.length)
+  )
+    throw new Error("Task diagnostic event cursor is invalid.");
+  let sourceLog: TaskSourceLog | null = null;
   if (next.sourceLog) {
     const prior = current.sourceLog;
     if (
@@ -132,13 +153,22 @@ export function mergeTaskLogPage(
     )
       throw new Error("Task diagnostic source identity changed between pages.");
     const nextText = next.sourceLog.text || "";
-    const priorCursor = prior?.nextAfterCharacter ?? 0;
+    const priorCursor = prior?.nextCharacter ?? 0;
     if (
       nextText &&
-      (typeof next.sourceLog.nextAfterCharacter !== "number" ||
-        next.sourceLog.nextAfterCharacter <= priorCursor)
+      (typeof next.sourceLog.nextCharacter !== "number" ||
+        next.sourceLog.nextCharacter <= priorCursor)
     )
       throw new Error("Task diagnostic character cursor did not advance.");
+    if (
+      next.sourceLog.nextCharacter !==
+        priorCursor + Array.from(nextText).length ||
+      next.sourceLog.nextCharacter! > next.sourceLog.totalCharacters! ||
+      next.sourceLog.hasMore !==
+        next.sourceLog.nextCharacter! < next.sourceLog.totalCharacters! ||
+      (next.sourceLog.hasMore && !nextText)
+    )
+      throw new Error("Task diagnostic character cursor is invalid.");
     sourceLog = {
       ...next.sourceLog,
       text: `${prior?.text || ""}${nextText}`,
@@ -164,25 +194,6 @@ export type TaskProgressRow = {
   other: number;
   total: number;
 };
-
-export const jobReadBody = (scope: Scope, jobId: string) => ({
-  ...scope,
-  jobId,
-});
-
-export const jobCancelBody = (scope: Scope, jobId: string) => ({
-  ...scope,
-  jobId,
-  confirmed: true,
-});
-
-function initiator(task: TaskSummary) {
-  const kind = (task.initiatorKind || "").toLowerCase();
-  if (kind.includes("agent") || kind.includes("mcp")) return "MCP agent";
-  if (kind.includes("schedule")) return "Schedule";
-  if (kind.includes("recover")) return "Recovery";
-  return task.initiatedBy ? `Human · ${task.initiatedBy}` : "Verified user";
-}
 
 async function readTaskDetail(
   scope: Scope,
@@ -212,6 +223,29 @@ function taskStateClass(task: TaskSummary) {
   if (task.progressState === "inProgress") return "running";
   if (task.progressState === "other") return "neutral";
   return task.progressState;
+}
+
+const TASK_PAGE_SIZE = 100;
+
+function matchingTasks(
+  tasks: TaskSummary[],
+  query: string,
+  family: string,
+  state: string,
+) {
+  const search = query.trim().toLocaleLowerCase();
+  return tasks.filter(
+    (task) =>
+      (!family || task.sourceFamily === family) &&
+      (state === "all" ||
+        (state === "other"
+          ? taskStateClass(task) === "neutral"
+          : taskStateClass(task) === state)) &&
+      (!search ||
+        `${taskSubjectId(task) || ""} ${taskStepLabel(task) || ""} ${task.taskId} ${task.sourceId || ""} ${task.function} ${taskFunctionLabel(task.function)} ${task.sourceFamily} ${taskFamilyLabel(task.sourceFamily)} ${task.status} ${taskStatusLabel(task.status)}`
+          .toLocaleLowerCase()
+          .includes(search)),
+  );
 }
 
 export function taskProgressRows(tasks: TaskSummary[]): TaskProgressRow[] {
@@ -249,47 +283,126 @@ function time(value?: string) {
   return Number.isNaN(parsed.getTime()) ? value : parsed.toLocaleString();
 }
 
-type MonitorProps = {
+function fitTaskTableViewport(element: HTMLDivElement) {
+  if (window.innerWidth <= 1200 || window.innerHeight <= 500) {
+    element.style.removeProperty("--task-table-height");
+    return;
+  }
+  const footer = element.parentElement?.querySelector("footer");
+  const documentTop = element.getBoundingClientRect().top + window.scrollY;
+  const available =
+    window.innerHeight -
+    documentTop -
+    (footer?.getBoundingClientRect().height || 0) -
+    16;
+  element.style.setProperty(
+    "--task-table-height",
+    `${Math.max(200, Math.min(620, available))}px`,
+  );
+}
+
+function observeTaskTableViewport(element: HTMLDivElement | null) {
+  if (!element || typeof ResizeObserver === "undefined") return;
+  const update = () => fitTaskTableViewport(element);
+  const observer = new ResizeObserver(update);
+  // Header wrapping and expanded workload information change the space above
+  // the table. Page scrolling must not continuously resize its inner viewport.
+  observer.observe(element);
+  const main = element.closest("main");
+  const workspace = element.closest(".monitor-page");
+  if (main) observer.observe(main);
+  if (workspace) observer.observe(workspace);
+  window.addEventListener("resize", update);
+  update();
+  return () => {
+    observer.disconnect();
+    window.removeEventListener("resize", update);
+    element.style.removeProperty("--task-table-height");
+  };
+}
+
+import { CalculationRunActivity } from "./CalculationRunActivity";
+
+export type MonitorProps = {
+  activitySection?: string;
+  targetCalculationRunId?: string;
+  onCalculationRunChange?: (workflowId: string | null) => void;
+  onOwnedJobChange?: (jobId: string | null) => void;
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   onRefreshCatalog?: (signal?: AbortSignal) => Promise<ApplicationCatalog>;
   onRequestTransition?: (action: () => void, preserveDrafts?: boolean) => void;
   targetTaskId?: string;
   onTaskContextChange?: (taskId: string | null) => void;
-  // Origin navigation owns its guard; local closes use onRequestTransition.
+  onTaskSelectionChange?: (taskId: string | null) => void;
   onCloseTask?: () => void;
+  onOpenReference?: (reference: ReferenceHandoff) => void;
 };
 
 export function Monitor(props: MonitorProps) {
-  const { app, catalog, onRefreshCatalog } = props;
-  if (catalog?.applicationAccess.authorizationModel === "group_assignments") {
-    if (!app || !catalog.ownedJobOperations?.includes("events")) return null;
-    const scope = {
-      workspaceId: app.workspaceId,
-      applicationId: app.applicationId,
-    };
-    return (
-      <div className="monitor-page">
-        <JobConsole
-          key={outcomeAuthorityKey(scope, catalog)}
-          scope={scope}
+  const { app, catalog } = props;
+  if (!app || !catalog) return <p role="status">Reading application access…</p>;
+  if (catalog.applicationAccess.authorizationModel === "group_assignments") {
+    const calculations = Boolean(
+      catalog.functions["application.rule.run.list"] &&
+        catalog.functions["application.rule.run.read"],
+    );
+    const section =
+      props.activitySection ||
+      (props.targetTaskId
+        ? "changes"
+        : calculations
+          ? "calculations"
+          : "changes");
+    if (section === "calculations") {
+      if (!calculations)
+        return <p>Calculation runs are unavailable for your current access.</p>;
+      return (
+        <CalculationRunActivity
+          {...props}
+          app={app}
           catalog={catalog}
-          onRefreshCatalog={onRefreshCatalog}
+          key={JSON.stringify([
+            outcomeAuthorityKey(app, catalog),
+            catalog.revisions.metadata,
+            catalog.revisions.policy,
+            catalog.revisions.schemaEpoch,
+            Boolean(catalog.functions["application.rule.run.list"]),
+            Boolean(catalog.functions["application.rule.run.read"]),
+          ])}
         />
-      </div>
+      );
+    }
+    if (!catalog.ownedJobOperations?.includes("list"))
+      return <p>Activity is unavailable for your current access.</p>;
+    return (
+      <OwnedJobActivity
+        {...props}
+        app={app}
+        catalog={catalog}
+        key={JSON.stringify([
+          outcomeAuthorityKey(app, catalog),
+          catalog.revisions.metadata,
+          catalog.revisions.policy,
+          catalog.revisions.schemaEpoch,
+          catalog.ownedJobOperations,
+        ])}
+      />
     );
   }
-  return <TaskMonitor {...props} />;
+  return <TaskActivity {...props} />;
 }
 
-function TaskMonitor({
+function TaskActivity({
   app,
   catalog,
   onRefreshCatalog,
   onRequestTransition = (action) => action(),
   targetTaskId,
   onTaskContextChange,
+  onTaskSelectionChange,
   onCloseTask,
+  onOpenReference,
 }: MonitorProps) {
   const scope = app
     ? { workspaceId: app.workspaceId, applicationId: app.applicationId }
@@ -301,27 +414,114 @@ function TaskMonitor({
   >("loading");
   const [nextSequence, setNextSequence] = useState<number | null>(null);
   const [hasMore, setHasMore] = useState(false);
-  const [attentionOnly, setAttentionOnly] = useState(false);
+  const [view, setView] = useViewMemory<{
+    query: string;
+    attentionOnly: boolean;
+    includeCalculationSteps: boolean;
+    family: string;
+    state: string;
+    beforeSequence: number;
+    throughSequence: number;
+    lastTaskId: string;
+    pageStart: number;
+  }>(scope && catalog ? outcomeAuthorityKey(scope, catalog) : "", "activity", {
+    query: "",
+    attentionOnly: false,
+    includeCalculationSteps: false,
+    family: "",
+    state: "all",
+    beforeSequence: 0,
+    throughSequence: 0,
+    lastTaskId: "",
+    pageStart: 0,
+  });
+  const [resumedList, setResumedList] = useState(false);
+  const [resultRefreshGeneration, setResultRefreshGeneration] = useState(0);
+  const attentionOnly = view.attentionOnly;
+  const includeCalculationSteps = view.includeCalculationSteps === true;
+  const query = view.query;
+  const selectedFamily = view.family;
+  const selectedState = view.state as ProgressState | "all";
+  const setQuery = (query: string) => {
+    resetTaskScroll();
+    setView((current) => ({ ...current, query, pageStart: 0 }));
+  };
+  const setSelectedFamily = (family: string) => {
+    resetTaskScroll();
+    setView((current) => ({ ...current, family, pageStart: 0 }));
+  };
+  const setSelectedState = (state: ProgressState | "all") => {
+    resetTaskScroll();
+    setView((current) => ({ ...current, state, pageStart: 0 }));
+  };
   const [selected, setSelected] = useState<TaskDetail | null>(null);
-  const [selectedFamily, setSelectedFamily] = useState("");
-  const [selectedState, setSelectedState] = useState<ProgressState | "all">(
-    "all",
-  );
   const [readingTaskId, setReadingTaskId] = useState<string | null>(null);
   const [listError, setListError] = useState("");
   const [detailError, setDetailError] = useState("");
+  const [statusGeneration, setStatusGeneration] = useState(0);
+  const [statusAnnouncement, setStatusAnnouncement] = useState("");
+  const lastObservedSequence = useRef(0);
+  const observationFocus = useRef<HTMLElement | null>(null);
+  const listControls = useRef<HTMLDivElement | null>(null);
   const busy = taskListState === "loading" || readingTaskId !== null;
   const error = detailError || listError;
-  const [query, setQuery] = useState("");
   const taskListRead = useRef<AbortController | null>(null);
   const taskDetailRead = useRef<AbortController | null>(null);
+  const initialTaskListRead = useRef<AbortSignal | null>(null);
+  // A route requests an initial selection. Close and filtering may dismiss it
+  // without changing that route; list reloads must respect the current intent.
+  const requestedTask = useRef<string | null>(targetTaskId || null);
+  const routedTaskSelection = Boolean(onTaskSelectionChange);
+  const selectionRouteEcho = useRef<{ taskId: string | null } | null>(null);
+  function publishTaskSelection(taskId: string | null) {
+    if (!onTaskSelectionChange || taskId === (targetTaskId || null)) return;
+    selectionRouteEcho.current = { taskId };
+    onTaskSelectionChange(taskId);
+  }
+  useLayoutEffect(() => {
+    requestedTask.current = targetTaskId || null;
+  }, [app?.workspaceId, app?.applicationId, targetTaskId]);
   const taskOpener = useRef<{
     element: HTMLButtonElement;
+    returnElement?: HTMLButtonElement;
     entering: boolean;
   } | null>(null);
   const closeTaskButton = useRef<HTMLButtonElement>(null);
   const taskSearch = useRef<HTMLInputElement>(null);
   const returnTaskFocus = useRef<HTMLElement | null>(null);
+  const taskButtons = useRef(new Map<string, HTMLButtonElement>());
+  const taskRecords = useRef<HTMLDivElement>(null);
+  const bindTaskRecords = useCallback((element: HTMLDivElement | null) => {
+    taskRecords.current = element;
+    return observeTaskTableViewport(element);
+  }, []);
+  const restoreTaskPosition = useRef<string | null>(null);
+  function resetTaskScroll() {
+    if (taskRecords.current) taskRecords.current.scrollTop = 0;
+  }
+
+  useLayoutEffect(() => {
+    if (
+      taskListState !== "ready" ||
+      readingTaskId ||
+      !restoreTaskPosition.current
+    )
+      return;
+    const button = taskButtons.current.get(restoreTaskPosition.current);
+    const region = taskRecords.current;
+    restoreTaskPosition.current = null;
+    if (!button || !region) return;
+    fitTaskTableViewport(region);
+    const row = button.closest("tr")!;
+    const headerHeight =
+      region.querySelector("thead")?.getBoundingClientRect().height || 0;
+    // Restore the row inside its table, without scrolling the whole page or
+    // stealing focus from the returning detail or a control the user chose.
+    region.scrollTop +=
+      row.getBoundingClientRect().top -
+      region.getBoundingClientRect().top -
+      headerHeight;
+  }, [tasks, selected, taskListState, readingTaskId]);
 
   useLayoutEffect(() => {
     if (selected) {
@@ -329,7 +529,11 @@ function TaskMonitor({
       if (!opener?.entering) return;
       opener.entering = false;
       // Keep the user's new position if they moved elsewhere while reading.
-      if (opener.element.ownerDocument.activeElement === opener.element)
+      if (
+        opener.element.ownerDocument.activeElement === opener.element ||
+        (!opener.element.isConnected &&
+          document.activeElement === document.body)
+      )
         return focusWhenInteractive(closeTaskButton.current);
     } else if (returnTaskFocus.current) {
       const opener = returnTaskFocus.current;
@@ -340,29 +544,148 @@ function TaskMonitor({
     }
   }, [selected]);
 
-  function changeTaskContext(action?: () => void) {
+  function changeTaskContext(action?: () => void, clearRoute = true) {
     onRequestTransition(() => {
+      requestedTask.current = null;
       taskDetailRead.current?.abort();
       taskOpener.current = null;
       setReadingTaskId(null);
       setDetailError("");
       setSelected(null);
       onTaskContextChange?.(null);
+      if (clearRoute) publishTaskSelection(null);
       action?.();
     }, true);
   }
 
   function closeTaskDetail() {
     // Search stays mounted even when the refreshed list removes the prior row.
+    const original =
+      taskOpener.current?.returnElement ?? taskOpener.current?.element;
     const opener =
-      taskListState === "loading" ? null : taskOpener.current?.element;
+      taskListState === "loading"
+        ? null
+        : original?.isConnected
+          ? original
+          : routedTaskSelection && selected
+            ? taskButtons.current.get(selected.taskId)
+            : null;
     changeTaskContext(() => {
       returnTaskFocus.current = opener ?? taskSearch.current;
     });
   }
 
-  async function load(append = false) {
+  useLayoutEffect(() => {
+    const prior = observationFocus.current;
+    observationFocus.current = null;
+    if (
+      prior &&
+      (!prior.isConnected ||
+        (prior instanceof HTMLButtonElement && prior.disabled)) &&
+      document.activeElement === document.body
+    )
+      return focusWhenInteractive(taskSearch.current);
+  }, [tasks, taskListState]);
+  const taskObserver = useTransferStatusObserver({
+    contextKey: JSON.stringify([
+      scope && catalog ? outcomeAuthorityKey(scope, catalog) : "",
+      attentionOnly,
+      includeCalculationSteps,
+      statusGeneration,
+    ]),
+    enabled:
+      taskListState === "ready" &&
+      tasks.some((task) => task.progressState === "inProgress"),
+    paused: false,
+    intervalMs: 5000,
+    read: async (signal) => {
+      if (!scope) return false;
+      const ids = taskObservationIds(tasks, lastObservedSequence.current);
+      if (!ids.length) return false;
+      const rememberFocus = () => {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLElement &&
+          listControls.current?.contains(active)
+        )
+          observationFocus.current = active;
+      };
+      try {
+        const page = await request<TaskListPage<TaskSummary>>(
+          "/api/tasks",
+          {
+            ...taskListBody(scope, 0, attentionOnly, includeCalculationSteps),
+            taskIds: ids,
+          },
+          signal,
+        );
+        if (signal.aborted) return false;
+        const current = mergeTaskObservation(tasks, page, ids);
+        const removed = current.length < tasks.length;
+        const priorById = new Map(tasks.map((task) => [task.taskId, task]));
+        const changed = page.tasks.filter((task) => {
+          const prior = priorById.get(task.taskId)!;
+          return (
+            task.status !== prior.status ||
+            task.progressState !== prior.progressState ||
+            task.recoveryState !== prior.recoveryState
+          );
+        });
+        rememberFocus();
+        if (removed)
+          setStatusAnnouncement(
+            `Task list updated. ${current.length} tasks loaded.`,
+          );
+        else if (changed.length === 1) {
+          const task = changed[0];
+          setStatusAnnouncement(
+            `${taskSubjectId(task) || taskStepLabel(task) || taskFunctionLabel(task.function)} #${task.sequence}: ${taskStatusLabel(task.status)}.`,
+          );
+        } else if (changed.length > 1) {
+          const counts = new Map<string, number>();
+          for (const task of changed)
+            counts.set(task.status, (counts.get(task.status) || 0) + 1);
+          setStatusAnnouncement(
+            `${changed.length} tasks updated: ${[...counts].map(([status, count]) => `${count} ${taskStatusLabel(status).toLowerCase()}`).join(", ")}.`,
+          );
+        }
+        lastObservedSequence.current = tasks.find(
+          (task) => task.taskId === ids.at(-1),
+        )!.sequence;
+        setTasks(current);
+        return current.some((task) => task.progressState === "inProgress");
+      } catch (reason) {
+        if (signal.aborted) return false;
+        rememberFocus();
+        setTasks([]);
+        setNextSequence(null);
+        setHasMore(false);
+        setStatusAnnouncement("");
+        setTaskListState("unavailable");
+        setListError(
+          reason instanceof Error
+            ? reason.message
+            : "Unable to read task status",
+        );
+        if (reason instanceof ApiError && [401, 403].includes(reason.status)) {
+          taskDetailRead.current?.abort();
+          setReadingTaskId(null);
+          if (document.activeElement?.closest(".task-drawer"))
+            returnTaskFocus.current = taskSearch.current;
+          setSelected(null);
+          onTaskContextChange?.(null);
+        }
+        return false;
+      }
+    },
+  });
+
+  async function load(append = false, restore = false, keepRange = false) {
     if (!scope) return;
+    taskObserver.stop();
+    setStatusGeneration((value) => value + 1);
+    lastObservedSequence.current = 0;
+    setStatusAnnouncement("");
     taskListRead.current?.abort();
     const controller = new AbortController();
     taskListRead.current = controller;
@@ -370,18 +693,69 @@ function TaskMonitor({
     setTaskListState("loading");
     setListError("");
     try {
+      const range =
+        (restore || keepRange) && view.throughSequence > 0
+          ? {
+              beforeSequence: view.beforeSequence,
+              throughSequence: view.throughSequence,
+            }
+          : null;
+      if (!append && !keepRange) {
+        setResumedList(Boolean(range));
+        restoreTaskPosition.current = range ? view.lastTaskId : null;
+      }
+      const readPage = (cursor: number) =>
+        request<TaskListPage<TaskSummary>>(
+          "/api/tasks",
+          taskListBody(scope, cursor, attentionOnly, includeCalculationSteps),
+          signal,
+        );
       const cursor = append ? nextSequence || 0 : 0;
-      const page = await request<TaskListPage<TaskSummary>>(
-        "/api/tasks",
-        taskListBody(scope, cursor, attentionOnly),
-        signal,
-      );
+      const list = range
+        ? await readTaskListRange(readPage, range, signal)
+        : mergeTaskListPage(tasks, await readPage(cursor), cursor, append);
       if (signal.aborted) return;
-      const list = mergeTaskListPage(tasks, page, cursor, append);
       setTasks(list.tasks);
       setNextSequence(list.nextSequence);
       setHasMore(list.hasMore);
       setTaskListState("ready");
+      const remembered = taskListRange(list.tasks);
+      setView((current) => {
+        const matches = matchingTasks(
+          list.tasks,
+          current.query,
+          current.family,
+          current.state,
+        );
+        let pageStart = range || keepRange ? current.pageStart : 0;
+        if (append) {
+          const previous = matchingTasks(
+            tasks,
+            current.query,
+            current.family,
+            current.state,
+          ).length;
+          // Show the first newly loaded match; an empty older page leaves the
+          // existing result page in place and still advances the server cursor.
+          pageStart =
+            matches.length > previous
+              ? Math.floor(previous / TASK_PAGE_SIZE) * TASK_PAGE_SIZE
+              : current.pageStart;
+          restoreTaskPosition.current = matches[previous]?.taskId ?? null;
+        } else if (range && !keepRange) {
+          const anchor = matches.findIndex(
+            (task) => task.taskId === current.lastTaskId,
+          );
+          if (anchor >= 0)
+            pageStart = Math.floor(anchor / TASK_PAGE_SIZE) * TASK_PAGE_SIZE;
+        }
+        return {
+          ...current,
+          pageStart,
+          beforeSequence: remembered?.beforeSequence ?? 0,
+          throughSequence: remembered?.throughSequence ?? 0,
+        };
+      });
     } catch (reason) {
       if (signal.aborted) return;
       setTasks([]);
@@ -398,10 +772,16 @@ function TaskMonitor({
     task: Pick<TaskSummary, "taskId">,
     {
       opener,
+      returnElement,
       refresh = false,
-    }: { opener?: HTMLButtonElement; refresh?: boolean } = {},
+    }: {
+      opener?: HTMLButtonElement;
+      returnElement?: HTMLButtonElement;
+      refresh?: boolean;
+    } = {},
   ) {
     if (!scope) return;
+    requestedTask.current = task.taskId;
     taskDetailRead.current?.abort();
     const controller = new AbortController();
     taskDetailRead.current = controller;
@@ -409,15 +789,24 @@ function TaskMonitor({
     setReadingTaskId(task.taskId);
     setDetailError("");
     if (!refresh) {
-      taskOpener.current = opener ? { element: opener, entering: true } : null;
+      taskOpener.current = opener
+        ? { element: opener, returnElement, entering: true }
+        : null;
       setSelected(null);
       onTaskContextChange?.(null);
     }
     try {
       const detail = await readTaskDetail(scope, task.taskId, signal);
-      if (signal.aborted) return;
+      if (signal.aborted || requestedTask.current !== task.taskId) return;
+      if (!refresh) {
+        setView((current) => ({ ...current, lastTaskId: detail.taskId }));
+        const returnedRow = taskButtons.current.get(detail.taskId);
+        if (!opener && returnedRow)
+          taskOpener.current = { element: returnedRow, entering: false };
+      }
       setSelected(detail);
       if (!refresh) onTaskContextChange?.(detail.taskId);
+      if (!refresh && opener) publishTaskSelection(detail.taskId);
     } catch (reason) {
       if (signal.aborted) return;
       if (refresh) {
@@ -427,32 +816,83 @@ function TaskMonitor({
       setDetailError(
         reason instanceof Error ? reason.message : "Unable to read task",
       );
+      if (!refresh && opener) publishTaskSelection(task.taskId);
     } finally {
       if (!signal.aborted) setReadingTaskId(null);
     }
   }
 
+  useLayoutEffect(
+    () => () => {
+      taskListRead.current?.abort();
+      taskDetailRead.current?.abort();
+    },
+    [app?.workspaceId, app?.applicationId],
+  );
   useEffect(() => {
     if (!scope) return;
+    taskListRead.current?.abort();
+    taskDetailRead.current?.abort();
     taskOpener.current = null;
     setTasks([]);
     setSelected(null);
     setReadingTaskId(null);
     setDetailError("");
     onTaskContextChange?.(null);
-    setSelectedFamily("");
-    setSelectedState("all");
-    const loading = load();
+    const requested = requestedTask.current;
+    const loading = load(false, !requested || requested === view.lastTaskId);
     const signal = taskListRead.current?.signal;
+    initialTaskListRead.current = signal ?? null;
     void loading.then(() => {
-      if (signal && !signal.aborted && targetTaskId)
-        void open({ taskId: targetTaskId });
+      if (initialTaskListRead.current === signal)
+        initialTaskListRead.current = null;
+      if (signal && !signal.aborted && requestedTask.current)
+        void open({ taskId: requestedTask.current });
     });
-    return () => {
-      taskListRead.current?.abort();
-      taskDetailRead.current?.abort();
-    };
-  }, [app?.workspaceId, app?.applicationId, attentionOnly, targetTaskId]);
+  }, [
+    app?.workspaceId,
+    app?.applicationId,
+    attentionOnly,
+    includeCalculationSteps,
+  ]);
+  useEffect(() => {
+    const target = targetTaskId || null;
+    // Ignore an older effect after a newer local close/selection. Route changes
+    // inspect a task; they do not replace or cancel the current list page.
+    if (target !== requestedTask.current) return;
+    if (selectionRouteEcho.current?.taskId === target) {
+      selectionRouteEcho.current = null;
+      return;
+    }
+    // Initial/context reads open the latest requested task after loading rows.
+    if (
+      initialTaskListRead.current?.aborted === false ||
+      taskListState !== "ready" ||
+      target === (selected?.taskId || null)
+    )
+      return;
+    taskDetailRead.current?.abort();
+    if (target) void open({ taskId: target });
+    else {
+      taskOpener.current = null;
+      setSelected(null);
+      setReadingTaskId(null);
+      setDetailError("");
+      onTaskContextChange?.(null);
+    }
+  }, [targetTaskId]);
+  useEffect(() => {
+    if (
+      routedTaskSelection &&
+      (selected?.taskId || null) === (targetTaskId || null)
+    )
+      onTaskContextChange?.(selected?.taskId || null);
+  }, [
+    selected?.taskId,
+    targetTaskId,
+    routedTaskSelection,
+    onTaskContextChange,
+  ]);
 
   const progressRows = useMemo(() => taskProgressRows(tasks), [tasks]);
   const counts = useMemo(
@@ -469,20 +909,24 @@ function TaskMonitor({
     [progressRows],
   );
   const visibleTasks = useMemo(
-    () =>
-      tasks.filter(
-        (task) =>
-          `${task.function} ${task.sourceFamily} ${task.status} ${initiator(task)}`
-            .toLocaleLowerCase()
-            .includes(query.trim().toLocaleLowerCase()) &&
-          (!selectedFamily || task.sourceFamily === selectedFamily) &&
-          (selectedState === "all" ||
-            (selectedState === "other"
-              ? taskStateClass(task) === "neutral"
-              : taskStateClass(task) === selectedState)),
-      ),
+    () => matchingTasks(tasks, query, selectedFamily, selectedState),
     [tasks, selectedFamily, selectedState, query],
   );
+  const pageStart = Math.min(
+    view.pageStart,
+    Math.max(
+      0,
+      Math.floor((visibleTasks.length - 1) / TASK_PAGE_SIZE) * TASK_PAGE_SIZE,
+    ),
+  );
+  const pageTasks = visibleTasks.slice(pageStart, pageStart + TASK_PAGE_SIZE);
+  const taskPageId = useId();
+  function changeResultPage(start: number) {
+    changeTaskContext(() => {
+      resetTaskScroll();
+      setView((current) => ({ ...current, pageStart: start }));
+    });
+  }
 
   function selectProgress(sourceFamily: string, state: ProgressState) {
     if (selectedFamily === sourceFamily && selectedState === state) {
@@ -495,47 +939,10 @@ function TaskMonitor({
   }
 
   return (
-    <div className="page monitor-page">
-      <div className="page-heading">
-        <div>
-          <span>{app?.name || "Application"}</span>
-          <h1>Monitor</h1>
-          <p>One history for human, MCP-agent, scheduled and recovery work.</p>
-        </div>
-        <div className="page-actions">
-          <button
-            className={attentionOnly ? "active" : ""}
-            aria-pressed={attentionOnly}
-            onClick={() =>
-              changeTaskContext(() => {
-                setAttentionOnly((value) => !value);
-                setNextSequence(null);
-              })
-            }
-            disabled={busy}
-          >
-            {attentionOnly ? "Show all work" : "Needs attention"}
-          </button>
-          <button
-            aria-disabled={busy || undefined}
-            onClick={() => {
-              if (busy) return;
-              void load();
-              if (selected) void open(selected, { refresh: true });
-            }}
-          >
-            Refresh
-          </button>
-        </div>
-      </div>
+    <div className="page monitor-page task-activity-page">
       {targetTaskId && readingTaskId === targetTaskId && !selected && (
         <p className="context-note" role="status">
           Checking current access to the referenced task…
-        </p>
-      )}
-      {attentionOnly && taskListState === "ready" && (
-        <p className="context-note" role="status">
-          Showing the newest server-filtered tasks that need attention.
         </p>
       )}
       {error && (
@@ -543,7 +950,14 @@ function TaskMonitor({
           {error}
         </div>
       )}
-      <p id={taskResultsStatusId} role="status" aria-live="polite">
+      <p
+        className="sr-only"
+        id={taskResultsStatusId}
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        aria-label="Task updates"
+      >
         <span>
           {taskListState === "loading"
             ? "Reading task results…"
@@ -551,139 +965,222 @@ function TaskMonitor({
               ? "Task results are unavailable. Refresh to retry."
               : busy
                 ? "Reading task details…"
-                : `${counts.visible} ${counts.visible === 1 ? "task" : "tasks"} loaded.${hasMore ? " More tasks are available." : ""}`}
+                : statusAnnouncement ||
+                  `${counts.visible} ${counts.visible === 1 ? "task" : "tasks"} loaded.${hasMore ? " More tasks are available." : ""}`}
         </span>
       </p>
-      <div
-        className="monitor-summary"
-        role="group"
-        aria-label="Loaded task counts"
-      >
-        <SummaryMetric
-          label="Loaded work"
-          value={taskListState === "ready" ? counts.visible : null}
-        />
-        <SummaryMetric
-          label="Needs attention"
-          value={taskListState === "ready" ? counts.attention : null}
-          tone="attention"
-        />
-        <SummaryMetric
-          label="In progress"
-          value={taskListState === "ready" ? counts.running : null}
-          tone="running"
-        />
-        <SummaryMetric
-          label="Succeeded"
-          value={taskListState === "ready" ? counts.succeeded : null}
-          tone="succeeded"
-        />
-      </div>
       <div
         className={
           selected ? "monitor-workspace with-task" : "monitor-workspace"
         }
       >
-        <div className="monitor-data">
-          <section
-            className="panel workload-matrix"
-            aria-labelledby="workload-title"
-          >
-            <div className="section-title">
-              <div>
-                <span>Authoritative durable tasks</span>
-                <h2 id="workload-title">Workload and bottlenecks</h2>
-                <p>Select a count to filter the loaded task records.</p>
-              </div>
-              {(selectedFamily || selectedState !== "all") && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedFamily("");
-                    setSelectedState("all");
-                  }}
-                >
-                  Clear matrix filter
-                </button>
-              )}
+        <div className="monitor-data" ref={listControls}>
+          <div className="page-heading">
+            <div>
+              <h1>Activity</h1>
+              <p>Operations and their current status in this application.</p>
             </div>
-            <div
-              className="workload-matrix-scroll"
-              tabIndex={0}
-              role="region"
-              aria-label="Task progress matrix"
-              aria-busy={taskListState === "loading"}
-            >
-              <table>
-                <caption>Task progress by work family</caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Work family</th>
-                    <th scope="col">Needs attention</th>
-                    <th scope="col">In progress</th>
-                    <th scope="col">Succeeded</th>
-                    <th scope="col">Other</th>
-                    <th scope="col">Total</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {progressRows.map((row) => (
-                    <tr key={row.sourceFamily}>
-                      <th scope="row">{row.sourceFamily}</th>
-                      {(
-                        [
-                          ["attention", row.attention],
-                          ["running", row.running],
-                          ["succeeded", row.succeeded],
-                          ["other", row.other],
-                        ] as Array<[ProgressState, number]>
-                      ).map(([state, value]) => (
-                        <td key={state}>
-                          <button
-                            type="button"
-                            className={
-                              selectedFamily === row.sourceFamily &&
-                              selectedState === state
-                                ? `matrix-count ${state} selected`
-                                : `matrix-count ${state}`
-                            }
-                            aria-pressed={
-                              selectedFamily === row.sourceFamily &&
-                              selectedState === state
-                            }
-                            aria-label={`${row.sourceFamily}, ${state === "running" ? "in progress" : state}, ${value}`}
-                            disabled={!value}
-                            onClick={() =>
-                              selectProgress(row.sourceFamily, state)
-                            }
-                          >
-                            {value}
-                          </button>
-                        </td>
-                      ))}
-                      <td>{row.total}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="page-actions">
+              <button
+                aria-pressed={includeCalculationSteps}
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (busy) return;
+                  changeTaskContext(() => {
+                    setView((current) => ({
+                      ...current,
+                      includeCalculationSteps: !includeCalculationSteps,
+                      family: "",
+                      state: "all",
+                      beforeSequence: 0,
+                      throughSequence: 0,
+                      lastTaskId: "",
+                    }));
+                    setNextSequence(null);
+                  });
+                }}
+              >
+                {includeCalculationSteps
+                  ? "Hide calculation steps"
+                  : "Show calculation steps"}
+              </button>
+              <button
+                className={attentionOnly ? "active" : ""}
+                aria-pressed={attentionOnly}
+                aria-disabled={busy || undefined}
+                onClick={() => {
+                  if (busy) return;
+                  changeTaskContext(() => {
+                    setView((current) => ({
+                      ...current,
+                      attentionOnly: !current.attentionOnly,
+                      family: "",
+                      state: "all",
+                      beforeSequence: 0,
+                      throughSequence: 0,
+                      lastTaskId: "",
+                    }));
+                    setNextSequence(null);
+                  });
+                }}
+              >
+                {attentionOnly ? "Show all operations" : "Needs attention"}
+              </button>
+              <button
+                aria-disabled={
+                  readingTaskId !== null ||
+                  (taskListState === "loading" && !resumedList) ||
+                  undefined
+                }
+                onClick={() => {
+                  if (
+                    readingTaskId !== null ||
+                    (taskListState === "loading" && !resumedList)
+                  )
+                    return;
+                  setResultRefreshGeneration((value) => value + 1);
+                  void load();
+                  if (requestedTask.current)
+                    void open(
+                      { taskId: requestedTask.current },
+                      { refresh: selected !== null },
+                    );
+                }}
+              >
+                {resumedList ? "Show newest work" : "Refresh"}
+              </button>
             </div>
-            {!progressRows.length && !busy && taskListState === "ready" && (
-              <p className="empty-monitor">No task families are visible.</p>
-            )}
-          </section>
-          {scope && catalog?.applicationAccess.role === "Administrator" && (
-            <ApplicationQueue
-              key={outcomeAuthorityKey(scope, catalog)}
-              scope={scope}
-            />
+          </div>
+          {attentionOnly && !resumedList && taskListState === "ready" && (
+            <p className="context-note" role="status">
+              Showing the newest server-filtered tasks that need attention.
+            </p>
           )}
-          {scope && catalog && (
-            <JobConsole
-              key={`background-jobs:${outcomeAuthorityKey(scope, catalog)}`}
-              scope={scope}
-              catalog={catalog}
-              onRefreshCatalog={onRefreshCatalog}
+          {resumedList && taskListState !== "unavailable" && (
+            <p className="context-note" role="status">
+              {taskListState === "loading"
+                ? "Restoring your previous task list…"
+                : "Previous task list · current results"}
+            </p>
+          )}
+          <div
+            className="monitor-summary"
+            role="group"
+            aria-label="Loaded task counts"
+          >
+            <SummaryMetric
+              label="Loaded work"
+              value={taskListState === "ready" ? counts.visible : null}
             />
+            <SummaryMetric
+              label="Needs attention"
+              value={taskListState === "ready" ? counts.attention : null}
+              tone="attention"
+            />
+            <SummaryMetric
+              label="In progress"
+              value={taskListState === "ready" ? counts.running : null}
+              tone="running"
+            />
+            <SummaryMetric
+              label="Succeeded"
+              value={taskListState === "ready" ? counts.succeeded : null}
+              tone="succeeded"
+            />
+          </div>
+          <details className="monitor-breakdown">
+            <summary>Workload by type</summary>
+            <section
+              className="panel workload-matrix"
+              aria-labelledby="workload-title"
+            >
+              <div className="section-title">
+                <div>
+                  <h2 id="workload-title">Workload by type</h2>
+                  <p>Select a count to filter the loaded task records.</p>
+                </div>
+              </div>
+              <div
+                className="workload-matrix-scroll"
+                tabIndex={0}
+                role="region"
+                aria-label="Task progress matrix"
+                aria-busy={taskListState === "loading"}
+              >
+                <table>
+                  <caption>Task progress by work family</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Work family</th>
+                      <th scope="col">Needs attention</th>
+                      <th scope="col">In progress</th>
+                      <th scope="col">Succeeded</th>
+                      <th scope="col">Other</th>
+                      <th scope="col">Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {progressRows.map((row) => (
+                      <tr key={row.sourceFamily}>
+                        <th scope="row">{taskFamilyLabel(row.sourceFamily)}</th>
+                        {(
+                          [
+                            ["attention", row.attention],
+                            ["running", row.running],
+                            ["succeeded", row.succeeded],
+                            ["other", row.other],
+                          ] as Array<[ProgressState, number]>
+                        ).map(([state, value]) => (
+                          <td key={state}>
+                            <button
+                              type="button"
+                              className={
+                                selectedFamily === row.sourceFamily &&
+                                selectedState === state
+                                  ? `matrix-count ${state} selected`
+                                  : `matrix-count ${state}`
+                              }
+                              aria-pressed={
+                                selectedFamily === row.sourceFamily &&
+                                selectedState === state
+                              }
+                              aria-label={`${taskFamilyLabel(row.sourceFamily)}, ${state === "running" ? "in progress" : state}, ${value}`}
+                              disabled={!value}
+                              onClick={() =>
+                                selectProgress(row.sourceFamily, state)
+                              }
+                            >
+                              {value}
+                            </button>
+                          </td>
+                        ))}
+                        <td>{row.total}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              {!progressRows.length && !busy && taskListState === "ready" && (
+                <p className="empty-monitor">No task families are visible.</p>
+              )}
+            </section>
+          </details>
+          {(selectedFamily || selectedState !== "all") && (
+            <div className="monitor-active-filter">
+              <span>
+                Loaded records: {taskFamilyLabel(selectedFamily)} ·{" "}
+                {selectedState === "running" ? "in progress" : selectedState}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedFamily("");
+                  setSelectedState("all");
+                }}
+              >
+                Clear matrix filter
+              </button>
+            </div>
           )}
           <section className="monitor-table panel">
             <div className="monitor-search">
@@ -693,7 +1190,7 @@ function TaskMonitor({
                   ref={taskSearch}
                   type="search"
                   value={query}
-                  placeholder="Task, operation, status or initiator"
+                  placeholder="Rule, task ID, operation or status"
                   onChange={(event) => setQuery(event.target.value)}
                 />
               </label>
@@ -706,27 +1203,42 @@ function TaskMonitor({
             </div>
             <div
               className="table-scroll"
+              ref={bindTaskRecords}
               tabIndex={0}
               role="region"
               aria-label="Task records"
             >
-              <table>
-                <caption>Durable application tasks</caption>
+              <table aria-rowcount={visibleTasks.length + 1}>
+                <caption>Loaded operations</caption>
                 <thead>
                   <tr>
-                    <th scope="col">Task</th>
-                    <th scope="col">Initiator</th>
                     <th scope="col">Work</th>
                     <th scope="col">Status</th>
-                    <th scope="col">Controls</th>
+                    <th scope="col" className="task-updated-column">
+                      Updated
+                    </th>
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleTasks.map((task) => (
-                    <tr key={task.taskId}>
+                  {pageTasks.map((task, index) => (
+                    <tr
+                      key={task.taskId}
+                      aria-rowindex={pageStart + index + 2}
+                      className={
+                        selected?.taskId === task.taskId
+                          ? "selected"
+                          : undefined
+                      }
+                    >
                       <td>
                         <button
                           className="task-link"
+                          aria-describedby={`${taskResultsStatusId}-${task.taskId}`}
+                          ref={(element) => {
+                            if (element)
+                              taskButtons.current.set(task.taskId, element);
+                            else taskButtons.current.delete(task.taskId);
+                          }}
                           aria-disabled={busy || undefined}
                           aria-pressed={selected?.taskId === task.taskId}
                           onClick={(event) => {
@@ -734,22 +1246,42 @@ function TaskMonitor({
                             const opener = event.currentTarget;
                             changeTaskContext(
                               () => void open(task, { opener }),
+                              false,
                             );
                           }}
                         >
-                          {task.function}
+                          {taskSubjectId(task) ||
+                            taskStepLabel(task) ||
+                            taskFunctionLabel(task.function)}
                         </button>
-                      </td>
-                      <td>{initiator(task)}</td>
-                      <td>
-                        <strong>{task.sourceFamily}</strong>
+                        <span
+                          className="task-source"
+                          id={`${taskResultsStatusId}-${task.taskId}`}
+                        >
+                          <span>
+                            {taskSubjectId(task) || taskStepLabel(task)
+                              ? taskFunctionLabel(task.function)
+                              : taskFamilyLabel(task.sourceFamily)}
+                          </span>
+                          <span>#{task.sequence}</span>
+                        </span>
+                        <time
+                          className="task-inline-date"
+                          dateTime={task.updatedAt}
+                        >
+                          Updated {time(task.updatedAt)}
+                        </time>
                       </td>
                       <td>
                         <span className={`task-state ${taskStateClass(task)}`}>
-                          {task.status}
+                          {taskStatusLabel(task.status)}
                         </span>
                       </td>
-                      <td>Use the originating business workflow</td>
+                      <td className="task-time task-updated-column">
+                        <time dateTime={task.updatedAt}>
+                          {time(task.updatedAt)}
+                        </time>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -759,24 +1291,73 @@ function TaskMonitor({
               <p className="empty-monitor">
                 {tasks.length
                   ? "No loaded tasks match the current filters."
-                  : attentionOnly
-                    ? "No visible tasks need attention."
-                    : "No visible durable tasks for this application."}
+                  : resumedList
+                    ? "No tasks remain visible in this previous list. Show newest work to restart."
+                    : attentionOnly
+                      ? "No visible tasks need attention."
+                      : "No visible durable tasks for this application."}
               </p>
             )}
             <footer>
+              {visibleTasks.length > TASK_PAGE_SIZE && (
+                <nav
+                  className="task-result-pages"
+                  aria-label="Task result pages"
+                >
+                  <button
+                    aria-disabled={busy || pageStart === 0 || undefined}
+                    aria-describedby={taskPageId}
+                    onClick={() => {
+                      if (!busy && pageStart > 0)
+                        changeResultPage(pageStart - TASK_PAGE_SIZE);
+                    }}
+                  >
+                    Previous page
+                  </button>
+                  <span id={taskPageId} aria-live="polite" aria-atomic="true">
+                    {pageStart + 1}–{pageStart + pageTasks.length} of{" "}
+                    {visibleTasks.length} matching
+                  </span>
+                  <button
+                    aria-disabled={
+                      busy ||
+                      pageStart + TASK_PAGE_SIZE >= visibleTasks.length ||
+                      undefined
+                    }
+                    aria-describedby={taskPageId}
+                    onClick={() => {
+                      if (
+                        !busy &&
+                        pageStart + TASK_PAGE_SIZE < visibleTasks.length
+                      )
+                        changeResultPage(pageStart + TASK_PAGE_SIZE);
+                    }}
+                  >
+                    Next page
+                  </button>
+                </nav>
+              )}
               <button
                 aria-disabled={busy || !hasMore || undefined}
                 aria-describedby={taskResultsStatusId}
                 tabIndex={hasMore ? 0 : -1}
                 onClick={() => {
-                  if (!busy && hasMore) void load(true);
+                  if (!busy && hasMore)
+                    changeTaskContext(() => void load(true));
                 }}
               >
-                Next tasks
+                Load older tasks
               </button>
             </footer>
           </section>
+          <div className="monitor-specialist">
+            {scope && catalog?.applicationAccess.role === "Administrator" && (
+              <ApplicationQueue
+                key={outcomeAuthorityKey(scope, catalog)}
+                scope={scope}
+              />
+            )}
+          </div>
         </div>
         {selected && (
           <TaskPanel
@@ -784,12 +1365,36 @@ function TaskMonitor({
               scope!.workspaceId,
               scope!.applicationId,
               selected.taskId,
-              selected.status,
+              catalog ? outcomeAuthorityKey(scope!, catalog) : null,
             ])}
             task={selected}
             scope={scope!}
             catalog={catalog}
+            onOpenReference={onOpenReference}
+            onOpenCalculation={(taskId, opener) => {
+              const returnElement =
+                taskOpener.current?.returnElement ??
+                taskOpener.current?.element;
+              onRequestTransition(
+                () => void open({ taskId }, { opener, returnElement }),
+                true,
+              );
+            }}
+            onRefreshCatalog={onRefreshCatalog}
+            resultRefreshGeneration={resultRefreshGeneration}
+            onOutcomeChanged={() => {
+              void load(false, false, true);
+              void open(selected, { refresh: true });
+            }}
             closeButtonRef={closeTaskButton}
+            onUnavailable={(message) => {
+              taskDetailRead.current?.abort();
+              setReadingTaskId(null);
+              returnTaskFocus.current = taskSearch.current;
+              setSelected(null);
+              onTaskContextChange?.(null);
+              setDetailError(message);
+            }}
             close={
               selected.taskId === targetTaskId && onCloseTask
                 ? onCloseTask
@@ -799,512 +1404,6 @@ function TaskMonitor({
         )}
       </div>
     </div>
-  );
-}
-
-type JobRecord = {
-  jobId: string;
-  status: string;
-  hasReceipt: boolean;
-  retryAt: string | null;
-  retryLimit: boolean;
-};
-
-type JobEvent = {
-  sequence: number;
-  job_id: string;
-  status: string;
-  occurred_at?: string;
-  error_code?: string | null;
-};
-
-const JOB_ID = /^[0-9a-f]{32}$/;
-const CANCELLABLE = new Set(["accepted", "ready", "running", "staged"]);
-const JOB_STATES = new Set([
-  ...CANCELLABLE,
-  "published",
-  "failed",
-  "cancel_requested",
-  "cancelled",
-  "needs_inspection",
-]);
-const CANCELLATION_REFUSALS = new Set([
-  "APPLICATION_GRANT_REQUIRED",
-  "APPLICATION_UNAVAILABLE",
-  "WORKSPACE_UNAVAILABLE",
-  "JOB_UNAVAILABLE",
-]);
-const JOB_ACCESS_CHANGES = new Set([
-  "JOB_UNAVAILABLE",
-  "JOB_READ_AUTHORIZATION_STALE",
-  "APPLICATION_UNAVAILABLE",
-  "WORKSPACE_UNAVAILABLE",
-]);
-
-function jobAccessChanged(reason: unknown) {
-  return (
-    reason instanceof ApiError &&
-    (reason.kind === "authorization" ||
-      isDefiniteEffectRefusal(reason, JOB_ACCESS_CHANGES))
-  );
-}
-
-function exactJob(value: unknown, jobId: string): JobRecord {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("The job response could not be verified.");
-  const result = value as Record<string, unknown>;
-  if (
-    (result.job_id ?? result.jobId) !== jobId ||
-    (result.jobId !== undefined && result.jobId !== jobId)
-  )
-    throw new Error("The response does not match the requested job.");
-  if (typeof result.status !== "string" || !JOB_STATES.has(result.status))
-    throw new Error("The job response could not be verified.");
-  return {
-    jobId,
-    status: result.status,
-    hasReceipt:
-      (result.status === "published" || result.status === "needs_inspection") &&
-      typeof result.receipt_revision === "number" &&
-      Number.isSafeInteger(result.receipt_revision) &&
-      result.receipt_revision > 0,
-    retryAt:
-      result.status === "ready" &&
-      typeof result.next_attempt_at === "string" &&
-      /^\d{4}-\d{2}-\d{2}T/.test(result.next_attempt_at) &&
-      Number.isFinite(Date.parse(result.next_attempt_at))
-        ? result.next_attempt_at
-        : null,
-    retryLimit:
-      result.status === "failed" && result.error_code === "RETRY_LIMIT",
-  };
-}
-
-function JobConsole({
-  scope,
-  catalog,
-  onRefreshCatalog,
-}: {
-  scope: Scope;
-  catalog: ApplicationCatalog;
-  onRefreshCatalog?: (signal?: AbortSignal) => Promise<ApplicationCatalog>;
-}) {
-  const [open, setOpen] = useState(false);
-  const [jobId, setJobId] = useState("");
-  const [job, setJob] = useState<JobRecord | null>(null);
-  const [events, setEvents] = useState<JobEvent[]>([]);
-  const [eventsAfter, setEventsAfter] = useState(0);
-  const [eventsMore, setEventsMore] = useState(false);
-  const [eventsState, setEventsState] = useState<
-    "idle" | "loading" | "ready" | "unavailable"
-  >("idle");
-  const [cancelReviewed, setCancelReviewed] = useState(false);
-  const [accessNeedsRefresh, setAccessNeedsRefresh] = useState(false);
-  const [cancellationNotice, setCancellationNotice] = useState<
-    "unconfirmed" | "refused" | null
-  >(null);
-  const [operation, setOperation] = useState<
-    "read" | "cancel" | "events" | null
-  >(null);
-  const busy = operation !== null;
-  const [error, setError] = useState("");
-  const [inspectReceipt, setInspectReceipt] = useState("");
-  const activeRequest = useRef<AbortController | null>(null);
-  const refreshJobs = useRef<HTMLButtonElement>(null);
-  const jobEvents = useRef<HTMLDivElement>(null);
-  const moreJobs = useRef<HTMLButtonElement>(null);
-  const checkJob = useRef<HTMLButtonElement>(null);
-  const cancelJob = useRef<HTMLButtonElement>(null);
-  const restoreCancellationFocus = useRef(false);
-
-  useEffect(() => {
-    if (!cancellationNotice || busy || !restoreCancellationFocus.current)
-      return;
-    restoreCancellationFocus.current = false;
-    const control = checkJob.current;
-    if (
-      control &&
-      (control.closest("[inert]") || document.activeElement === document.body)
-    )
-      return focusWhenInteractive(control);
-  }, [busy, cancellationNotice]);
-
-  function startRequest() {
-    activeRequest.current?.abort();
-    const controller = new AbortController();
-    activeRequest.current = controller;
-    return controller.signal;
-  }
-
-  const selectedStatus = job?.status ?? "";
-  const groupAssigned =
-    catalog.applicationAccess.authorizationModel === "group_assignments";
-  const cancelReady = Boolean(
-    (groupAssigned
-      ? catalog.ownedJobOperations?.includes("cancel")
-      : ["Editor", "Administrator"].includes(catalog.applicationAccess.role)) &&
-      !accessNeedsRefresh &&
-      !cancellationNotice &&
-      job?.jobId === jobId &&
-      CANCELLABLE.has(selectedStatus),
-  );
-  const selectableJobs = useMemo(() => {
-    const latest = new Map<string, JobEvent>();
-    for (const event of events) {
-      const current = latest.get(event.job_id);
-      if (!current || event.sequence > current.sequence)
-        latest.set(event.job_id, event);
-    }
-    return [...latest.values()].sort(
-      (left, right) => right.sequence - left.sequence,
-    );
-  }, [events]);
-  useUnsavedWork(
-    "monitor-job-cancellation",
-    "Unsubmitted job cancellation review",
-    cancelReviewed,
-  );
-
-  useEffect(() => {
-    setJob(null);
-    setEvents([]);
-    setEventsAfter(0);
-    setEventsMore(false);
-    setEventsState("idle");
-    setCancelReviewed(false);
-    setAccessNeedsRefresh(false);
-    setCancellationNotice(null);
-    setInspectReceipt("");
-    setOperation(null);
-    return () => activeRequest.current?.abort();
-  }, [scope.workspaceId, scope.applicationId]);
-
-  function clearJobEvents() {
-    setEvents([]);
-    setEventsAfter(0);
-    setEventsMore(false);
-    setEventsState("unavailable");
-  }
-
-  function invalidateJobAccess() {
-    setAccessNeedsRefresh(true);
-    setJob(null);
-    setCancelReviewed(false);
-    setInspectReceipt("");
-  }
-
-  async function refreshJobAccess(signal: AbortSignal) {
-    if (accessNeedsRefresh && onRefreshCatalog) {
-      await onRefreshCatalog(signal);
-      signal.throwIfAborted();
-      setAccessNeedsRefresh(false);
-    }
-  }
-
-  async function read(id = jobId) {
-    if (!JOB_ID.test(id) || busy) return;
-    const origin = document.activeElement;
-    const originInEvents = jobEvents.current?.contains(origin);
-    const signal = startRequest();
-    setOperation("read");
-    setError("");
-    setCancelReviewed(false);
-    setJob(null);
-    setInspectReceipt("");
-    if (id !== jobId) setCancellationNotice(null);
-    setJobId(id);
-    try {
-      if (accessNeedsRefresh) await refreshJobAccess(signal);
-      const result = await request<unknown>(
-        "/api/job",
-        jobReadBody(scope, id),
-        signal,
-      );
-      if (signal.aborted) return;
-      setJob(exactJob(result, id));
-      setCancellationNotice(null);
-    } catch (reason) {
-      if (signal.aborted) return;
-      setJob(null);
-      if (jobAccessChanged(reason)) {
-        if (
-          originInEvents &&
-          (document.activeElement === origin ||
-            document.activeElement === document.body)
-        )
-          checkJob.current?.focus();
-        clearJobEvents();
-        invalidateJobAccess();
-      }
-      setError(reason instanceof Error ? reason.message : "Unable to read job");
-    } finally {
-      if (!signal.aborted) setOperation(null);
-    }
-  }
-
-  async function readEvents(append = false) {
-    if (busy) return;
-    const signal = startRequest();
-    setOperation("events");
-    setEventsState("loading");
-    setError("");
-    try {
-      if (accessNeedsRefresh) await refreshJobAccess(signal);
-      const page = await request<{
-        events: JobEvent[];
-        nextSequence: number;
-        hasMore: boolean;
-      }>(
-        "/api/events",
-        {
-          ...scope,
-          afterSequence: append ? eventsAfter : 0,
-          limit: 100,
-        },
-        signal,
-      );
-      if (signal.aborted) return;
-      if (
-        !Array.isArray(page.events) ||
-        typeof page.hasMore !== "boolean" ||
-        !Number.isSafeInteger(page.nextSequence) ||
-        page.nextSequence < 0
-      )
-        throw new Error("Background job response is invalid.");
-      setEvents((current) =>
-        append ? [...current, ...page.events] : page.events,
-      );
-      setEventsAfter(page.nextSequence);
-      setEventsMore(page.hasMore);
-      setEventsState("ready");
-    } catch (reason) {
-      if (signal.aborted) return;
-      if (document.activeElement === moreJobs.current)
-        refreshJobs.current?.focus();
-      clearJobEvents();
-      if (jobAccessChanged(reason)) invalidateJobAccess();
-      setError(
-        reason instanceof Error ? reason.message : "Unable to read job events",
-      );
-    } finally {
-      if (!signal.aborted) setOperation(null);
-    }
-  }
-
-  async function cancel() {
-    if (!cancelReady || !cancelReviewed || busy) return;
-    if (!window.confirm("Request cancellation of this current job?")) return;
-    restoreCancellationFocus.current =
-      document.activeElement === cancelJob.current;
-    if (restoreCancellationFocus.current) checkJob.current?.focus();
-    const signal = startRequest();
-    setOperation("cancel");
-    setError("");
-    setJob(null);
-    setCancelReviewed(false);
-    setInspectReceipt("");
-    try {
-      const result = await request<unknown>(
-        "/api/cancel",
-        jobCancelBody(scope, jobId),
-        signal,
-      );
-      if (signal.aborted) return;
-      const confirmed = exactJob(result, jobId);
-      if (CANCELLABLE.has(confirmed.status))
-        throw new Error("Cancellation response is inconclusive.");
-      setJob(confirmed);
-    } catch (reason) {
-      if (signal.aborted) return;
-      const refused = isDefiniteEffectRefusal(reason, CANCELLATION_REFUSALS);
-      setCancellationNotice(refused ? "refused" : "unconfirmed");
-      if (refused) setError(reason.message);
-      if (jobAccessChanged(reason)) {
-        clearJobEvents();
-        invalidateJobAccess();
-      }
-    } finally {
-      if (!signal.aborted) setOperation(null);
-    }
-  }
-
-  return (
-    <section className="panel job-console" aria-labelledby="job-console-title">
-      <div className="section-title">
-        <div>
-          <span>BACKGROUND WORK</span>
-          <h2 id="job-console-title">
-            {groupAssigned ? "My numeric jobs" : "Background jobs"}
-          </h2>
-          <p>
-            Review recent background work and request cancellation while it is
-            still running.
-          </p>
-        </div>
-        <button
-          aria-expanded={open}
-          aria-controls="job-console-body"
-          onClick={() => {
-            const next = !open;
-            setOpen(next);
-            if (next && eventsState !== "ready") void readEvents(false);
-          }}
-        >
-          {open ? "Hide jobs" : "Show jobs"}
-        </button>
-      </div>
-      {open && (
-        <div id="job-console-body" className="job-console-body">
-          <div className="job-read-controls">
-            <button
-              ref={refreshJobs}
-              aria-disabled={busy || undefined}
-              onClick={() => void readEvents(false)}
-            >
-              Refresh jobs
-            </button>
-          </div>
-          {selectableJobs.length > 0 && (
-            <div
-              ref={jobEvents}
-              className="job-events"
-              aria-label="Recent background jobs"
-            >
-              {selectableJobs.map((event) => (
-                <button
-                  key={event.job_id}
-                  disabled={busy}
-                  aria-pressed={jobId === event.job_id}
-                  onClick={() => void read(event.job_id)}
-                >
-                  <strong>{event.status}</strong>
-                  <small>{time(event.occurred_at)}</small>
-                </button>
-              ))}
-              <button
-                ref={moreJobs}
-                aria-disabled={busy || !eventsMore || undefined}
-                onClick={() => {
-                  if (eventsMore) void readEvents(true);
-                }}
-              >
-                More jobs
-              </button>
-            </div>
-          )}
-          {eventsState !== "idle" && (
-            <p className="empty-monitor" role="status">
-              {eventsState === "loading"
-                ? "Reading recent background jobs…"
-                : eventsState === "unavailable"
-                  ? "Background job results are unavailable. Refresh jobs to retry."
-                  : selectableJobs.length === 0
-                    ? "No recent jobs are visible."
-                    : null}
-            </p>
-          )}
-          {jobId && (
-            <div className="job-record">
-              {(operation === "read" || operation === "cancel") && (
-                <p role="status">
-                  {operation === "read"
-                    ? "Reading current job…"
-                    : "Requesting cancellation…"}
-                </p>
-              )}
-              {job && (
-                <div>
-                  <small>Last confirmed job state</small>
-                  <strong>{job.status}</strong>
-                </div>
-              )}
-              {job?.retryAt && (
-                <p role="status">
-                  The same job is eligible for another worker attempt from{" "}
-                  <time dateTime={job.retryAt}>
-                    {new Date(job.retryAt).toLocaleString()}
-                  </time>
-                  . Check this job again for its current state.
-                </p>
-              )}
-              {job?.retryLimit && (
-                <p role="status">
-                  This job reached its worker retry limit. Check its recorded
-                  outcome before starting new work.
-                </p>
-              )}
-              {selectedStatus === "needs_inspection" && (
-                <p role="status">
-                  This job needs inspection. Review its recorded outcome before
-                  starting new work.
-                </p>
-              )}
-              {cancellationNotice && (
-                <p role="status">
-                  {cancellationNotice === "unconfirmed"
-                    ? "Cancellation outcome unconfirmed. Check the current job before requesting cancellation again."
-                    : "Cancellation was refused. Check the current job before requesting cancellation again."}
-                </p>
-              )}
-              {selectedStatus === "cancel_requested" && (
-                <p role="status">
-                  Cancellation requested. Check the job again to confirm its
-                  final state.
-                </p>
-              )}
-              <button
-                type="button"
-                ref={checkJob}
-                aria-disabled={busy || undefined}
-                onClick={() => void read()}
-              >
-                Check current job
-              </button>
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={cancelReviewed}
-                  disabled={!cancelReady || busy}
-                  onChange={(event) => setCancelReviewed(event.target.checked)}
-                />
-                I reviewed cancellation of this current job.
-              </label>
-              <button
-                className="danger-action"
-                ref={cancelJob}
-                disabled={!cancelReady || !cancelReviewed || busy}
-                onClick={cancel}
-              >
-                Request cancellation
-              </button>
-              {job?.hasReceipt && !groupAssigned && (
-                <button
-                  type="button"
-                  onClick={() => setInspectReceipt(job.jobId)}
-                >
-                  {selectedStatus === "published"
-                    ? "View publication outcome"
-                    : "Inspect recorded receipt"}
-                </button>
-              )}
-            </div>
-          )}
-          {error && (
-            <p className="inline-error" role="alert">
-              {error}
-            </p>
-          )}
-          {inspectReceipt && (
-            <ReceiptInspector
-              scope={scope}
-              catalog={catalog}
-              operationId={inspectReceipt}
-              close={() => setInspectReceipt("")}
-            />
-          )}
-        </div>
-      )}
-    </section>
   );
 }
 
@@ -1331,66 +1430,33 @@ function TaskPanel({
   catalog,
   close,
   closeButtonRef,
+  onUnavailable,
+  onOpenReference,
+  onRefreshCatalog,
+  onOutcomeChanged,
+  resultRefreshGeneration,
+  onOpenCalculation,
 }: {
   task: TaskDetail;
   scope: Scope;
   catalog: ApplicationCatalog | null;
   close: () => void;
   closeButtonRef: Ref<HTMLButtonElement>;
+  onUnavailable: (message: string) => void;
+  onOpenReference?: (reference: ReferenceHandoff) => void;
+  onRefreshCatalog?: (signal?: AbortSignal) => Promise<ApplicationCatalog>;
+  onOutcomeChanged: () => void;
+  resultRefreshGeneration: number;
+  onOpenCalculation: (taskId: string, opener: HTMLButtonElement) => void;
 }) {
   const latest = task.latestEvent;
+  const calculation = taskCalculation(task);
   const layoutTarget =
     task.sourceId && task.sourceFamily === "LayoutReplacementBuild"
       ? { kind: "replacement" as const, id: task.sourceId }
       : task.sourceId && task.sourceFamily === "LayoutActivation"
         ? { kind: "activation" as const, id: task.sourceId }
         : null;
-  const [log, setLog] = useState<TaskLogPage | null>(null);
-  const [logBusy, setLogBusy] = useState(false);
-  const [actionError, setActionError] = useState("");
-  const logRequest = useRef<AbortController | null>(null);
-
-  // TaskPanel is keyed by the full action context above. Fresh context starts
-  // with fresh state before controls become interactive; a passive reset could
-  // otherwise erase an edit made immediately after the task read completes.
-  useEffect(() => () => logRequest.current?.abort(), []);
-
-  async function readLogs(append = false) {
-    logRequest.current?.abort();
-    const controller = new AbortController();
-    logRequest.current = controller;
-    setLogBusy(true);
-    setActionError("");
-    try {
-      const next = await request<TaskLogPage>(
-        "/api/task-logs",
-        {
-          ...scope,
-          taskId: task.taskId,
-          afterEvent: append ? log?.lifecycle.nextEvent || 0 : 0,
-          eventLimit: 100,
-          afterCharacter: append ? log?.sourceLog?.nextAfterCharacter || 0 : 0,
-          characterLimit: 16384,
-        },
-        controller.signal,
-      );
-      if (controller.signal.aborted) return;
-      const baseline: TaskLogPage = (append && log) || {
-        taskId: task.taskId,
-        lifecycle: { events: [], nextEvent: 0, hasMore: true },
-        sourceLog: null,
-      };
-      setLog(mergeTaskLogPage(baseline, next));
-    } catch (reason) {
-      if (controller.signal.aborted) return;
-      setActionError(
-        reason instanceof Error ? reason.message : "Unable to read task logs",
-      );
-    } finally {
-      if (!controller.signal.aborted) setLogBusy(false);
-    }
-  }
-
   return (
     <aside
       className="task-drawer"
@@ -1404,34 +1470,133 @@ function TaskPanel({
     >
       <div className="drawer-heading">
         <div>
-          <span>Durable task</span>
-          <h2>{task.function}</h2>
+          <span>
+            {taskFamilyLabel(task.sourceFamily)} · #{task.sequence}
+          </span>
+          <h2>
+            {taskSubjectId(task) ||
+              taskStepLabel(task) ||
+              taskFunctionLabel(task.function)}
+          </h2>
+          {(taskSubjectId(task) || taskStepLabel(task)) && (
+            <p>{taskFunctionLabel(task.function)}</p>
+          )}
         </div>
         <button
           ref={closeButtonRef}
           aria-label="Close task detail"
           onClick={close}
         >
-          ×
+          Close
         </button>
       </div>
-      <div className="task-detail-cards">
-        <DetailMetric label="Status" valueText={task.status} />
-        <DetailMetric label="Work type" valueText={task.sourceFamily} />
-        <DetailMetric label="Created" valueText={time(task.createdAt)} />
-        <DetailMetric label="Last updated" valueText={time(task.updatedAt)} />
-      </div>
-      <p className={`task-outcome ${taskStateClass(task)}`}>
-        {task.progressState === "succeeded"
-          ? task.sourceFamily === "LayoutReplacementBuild"
-            ? "Private layout validation completed. Publication requires a separate activation."
-            : "Completed successfully. The timeline is the durable execution evidence."
-          : task.status === "Failed"
-            ? `This task failed${latest?.errorCode ? `: ${latest.errorCode}` : ""}.`
-            : `Current durable state: ${task.status}.`}
-      </p>
+      {task.sourceFamily === "Job" &&
+      catalog &&
+      /^[a-f0-9]{32}$/.test(task.taskId) ? (
+        <TaskJob
+          scope={scope}
+          catalog={catalog}
+          jobId={task.taskId}
+          refreshGeneration={resultRefreshGeneration}
+          onRefreshCatalog={onRefreshCatalog}
+          onChanged={onOutcomeChanged}
+        />
+      ) : (
+        <section
+          className={`task-outcome ${taskStateClass(task)}`}
+          aria-label="Recorded task outcome"
+        >
+          <strong>{taskStatusLabel(task.status)}</strong>
+          {task.progressState === "succeeded" &&
+            task.sourceFamily === "LayoutReplacementBuild" && (
+              <p>
+                Private layout validation completed. Publication requires a
+                separate activation.
+              </p>
+            )}
+          {latest?.errorCode && <CalculationFailure code={latest.errorCode} />}
+        </section>
+      )}
+      {calculation && (
+        <section
+          className="task-outcome"
+          aria-label={
+            calculation.stepOrdinal
+              ? "Calculation run"
+              : "Scheduled calculation"
+          }
+        >
+          <strong>{calculation.ruleId}</strong>
+          <p>
+            <button
+              onClick={(event) =>
+                onOpenCalculation(calculation.taskId, event.currentTarget)
+              }
+            >
+              Open calculation
+            </button>
+          </p>
+        </section>
+      )}
+      {task.sourceFamily === "ApplicationRuleWorkflow" &&
+        task.sourceId &&
+        /^[a-f0-9]{32}$/.test(task.sourceId) &&
+        Boolean(catalog?.functions["application.rule.run.read"]) &&
+        catalog && (
+          <TaskRuleRun
+            key={JSON.stringify([
+              authoringContextKey(scope, catalog),
+              catalog.revisions.capability,
+              task.sourceId,
+            ])}
+            scope={scope}
+            catalog={catalog}
+            workflowId={task.sourceId}
+            taskId={task.taskId}
+            refreshGeneration={resultRefreshGeneration}
+            onChanged={onOutcomeChanged}
+            displayedRuleId={taskSubjectId(task)}
+            onOpenReference={onOpenReference}
+          />
+        )}
+      <dl className="task-dates">
+        <div>
+          <dt>Created</dt>
+          <dd>{time(task.createdAt)}</dd>
+        </div>
+        <div>
+          <dt>Updated</dt>
+          <dd>{time(task.updatedAt)}</dd>
+        </div>
+      </dl>
+      <details className="task-identifiers">
+        <summary>Operation identifiers</summary>
+        <dl>
+          <dt>Function</dt>
+          <dd>{task.function}</dd>
+          <dt>Task</dt>
+          <dd>{task.taskId}</dd>
+          {task.sourceId && (
+            <>
+              <dt>Source</dt>
+              <dd>{task.sourceId}</dd>
+            </>
+          )}
+          {taskStatusLabel(task.status) !== task.status && (
+            <>
+              <dt>Stored status</dt>
+              <dd>{task.status}</dd>
+            </>
+          )}
+        </dl>
+      </details>
       {layoutTarget && (
         <LayoutActivation
+          key={JSON.stringify([
+            task.status,
+            task.updatedAt,
+            task.latestEvent?.event,
+          ])}
           scope={scope}
           catalog={catalog}
           target={layoutTarget}
@@ -1439,19 +1604,18 @@ function TaskPanel({
       )}
       {task.status === "NeedsInspection" && (
         <p className="context-note" role="status">
-          Review the diagnostic timeline. Reconcile the original task and
-          receipt before submitting new work. Recovery could not establish a
-          final outcome.
+          Review the task history. Reconcile the original task and receipt
+          before submitting new work. Recovery could not establish a final
+          outcome.
         </p>
       )}
       {task.recoveryState === "workflowCancellationPaused" && (
         <p className="context-note" role="status">
-          Cancellation recovery is paused. Review the diagnostic timeline,
-          restore required access or resolve the child task, then request
-          interruption again for this same task with an authorized client.{" "}
-          {workflowCountBasis} Committed work is retained. Repeating
-          interruption continues cancellation reconciliation only; it does not
-          restart the workflow.
+          Cancellation recovery is paused. Review the task history, restore
+          required access or resolve the child task, then request interruption
+          again for this same task with an authorized client.{" "}
+          {workflowCountBasis} Repeating interruption continues cancellation
+          reconciliation only; it does not restart the workflow.
         </p>
       )}
       {task.recoveryState === "scheduleCancellationUnresolved" && (
@@ -1467,92 +1631,191 @@ function TaskPanel({
           receipts and confirmed work are retained.
         </p>
       )}
-      <h3>Timeline</h3>
-      <ol className="task-timeline">
-        {(task.events || []).map((event, index) => (
-          <li
-            className={
-              index === (task.events?.length || 0) - 1 ? "current" : ""
-            }
-            key={`${event.status}-${event.occurredAt || index}`}
+      <TaskHistory
+        key={JSON.stringify([
+          task.status,
+          task.updatedAt,
+          task.latestEvent?.event,
+        ])}
+        task={task}
+        scope={scope}
+        onUnavailable={onUnavailable}
+      />
+    </aside>
+  );
+}
+
+function TaskHistory({
+  task,
+  scope,
+  onUnavailable,
+}: {
+  task: TaskDetail;
+  scope: Scope;
+  onUnavailable: (message: string) => void;
+}) {
+  const [log, setLog] = useState<TaskLogPage | null>(null);
+  const [logBusy, setLogBusy] = useState(false);
+  const [showMoreLog, setShowMoreLog] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const logRequest = useRef<AbortController | null>(null);
+  const initialHistory = {
+    events: task.events || [],
+    nextEvent: task.nextEvent ?? 0,
+    hasMore: task.hasMoreEvents === true,
+  };
+  const history = log?.lifecycle || initialHistory;
+  const latestHistoryEvent =
+    !history.hasMore && history.events.at(-1)?.event === task.latestEvent?.event
+      ? task.latestEvent?.event
+      : undefined;
+  const historyHeadingId = useId();
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+
+  // History is keyed by its exact task revision. New history withdraws stale
+  // diagnostics without remounting cancellation controls or moving focus.
+  useEffect(() => () => logRequest.current?.abort(), []);
+
+  async function readLogs(append = false) {
+    if (logRequest.current) return;
+    const controller = new AbortController();
+    logRequest.current = controller;
+    setLogBusy(true);
+    setActionError("");
+    try {
+      const next = await request<TaskLogPage>(
+        "/api/task-logs",
+        {
+          ...scope,
+          taskId: task.taskId,
+          afterEvent: append ? history.nextEvent : 0,
+          eventLimit: 100,
+          afterCharacter: append ? log?.sourceLog?.nextCharacter || 0 : 0,
+          characterLimit: 16384,
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+      const baseline: TaskLogPage = (append && log) || {
+        taskId: task.taskId,
+        lifecycle: append
+          ? initialHistory
+          : { events: [], nextEvent: 0, hasMore: true },
+        sourceLog: null,
+      };
+      setLog(mergeTaskLogPage(baseline, next));
+      setShowMoreLog((wasShown) =>
+        append
+          ? wasShown || next.sourceLog?.hasMore === true
+          : next.sourceLog?.hasMore === true,
+      );
+    } catch (reason) {
+      if (controller.signal.aborted) return;
+      const message =
+        reason instanceof Error ? reason.message : "Unable to read task logs";
+      if (
+        reason instanceof ApiError &&
+        (reason.kind === "authorization" || reason.code === "TASK_UNAVAILABLE")
+      ) {
+        setLog(null);
+        onUnavailable(message);
+      } else setActionError(message);
+    } finally {
+      if (logRequest.current === controller) logRequest.current = null;
+      if (!controller.signal.aborted) setLogBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <section className="task-history" aria-labelledby={historyHeadingId}>
+        <div className="section-title">
+          <h3 id={historyHeadingId}>History</h3>
+          <span role="status">
+            {history.events.length}{" "}
+            {history.events.length === 1 ? "event" : "events"} loaded
+            {history.hasMore ? " · more available" : ""}
+          </span>
+        </div>
+        <div
+          className="task-history-scroll"
+          role="region"
+          aria-label="Task history"
+          tabIndex={0}
+        >
+          <TaskHistoryTimeline
+            events={history.events}
+            latestEvent={latestHistoryEvent}
+            formatTime={time}
+          />
+          {!history.events.length && <p>No history events were returned.</p>}
+        </div>
+        {(initialHistory.hasMore || history.hasMore) && (
+          <button
+            type="button"
+            aria-disabled={logBusy || !history.hasMore || undefined}
+            tabIndex={history.hasMore ? 0 : -1}
+            onClick={() => {
+              if (!logBusy && history.hasMore) void readLogs(true);
+            }}
           >
-            <span />
-            <div>
-              <strong>{event.status}</strong>
-              <small>
-                {time(event.occurredAt)}
-                {event.errorCode ? ` · ${event.errorCode}` : ""}
-              </small>
-            </div>
-          </li>
-        ))}
-      </ol>
+            More history
+          </button>
+        )}
+      </section>
       {actionError && (
         <p className="inline-error" role="alert">
           {actionError}
         </p>
       )}
-      <section className="task-control-section">
-        <div className="section-title">
-          <div>
-            <h3>Worker diagnostics</h3>
-            <p>Read the bounded log stream attached to this durable task.</p>
-          </div>
-          <button disabled={logBusy} onClick={() => void readLogs(false)}>
-            {logBusy ? "Reading…" : "Read logs"}
+      <details
+        className="task-diagnostics"
+        open={diagnosticsOpen}
+        onToggle={(event) => {
+          const open = event.currentTarget.open;
+          setDiagnosticsOpen(open);
+          if (open && !log && !logBusy && !actionError) void readLogs();
+        }}
+      >
+        <summary>Diagnostic log</summary>
+        <div className="task-log">
+          {logBusy && <p role="status">Reading diagnostics…</p>}
+          {log?.sourceLog ? (
+            <>
+              <p>
+                {Array.from(log.sourceLog.text || "").length} of{" "}
+                {log.sourceLog.totalCharacters} characters loaded
+              </p>
+              <pre role="region" tabIndex={0} aria-label="Task diagnostic log">
+                {log.sourceLog.text || "The source log is empty."}
+              </pre>
+              {showMoreLog && (
+                <button
+                  type="button"
+                  aria-disabled={logBusy || !log.sourceLog.hasMore || undefined}
+                  tabIndex={log.sourceLog.hasMore ? 0 : -1}
+                  onClick={() => {
+                    if (!logBusy && log.sourceLog?.hasMore) void readLogs(true);
+                  }}
+                >
+                  More log
+                </button>
+              )}
+            </>
+          ) : (
+            log && <p>No source log is available for this task.</p>
+          )}
+          <button
+            type="button"
+            aria-disabled={logBusy || undefined}
+            onClick={() => {
+              if (!logBusy) void readLogs();
+            }}
+          >
+            {actionError ? "Retry diagnostics" : "Refresh history and log"}
           </button>
         </div>
-        {log && (
-          <div className="task-log">
-            <small>Lifecycle · {log.lifecycle.events.length} events</small>
-            <ol className="task-timeline">
-              {log.lifecycle.events.map((event, index) => (
-                <li key={`${event.status}-${event.occurredAt || index}`}>
-                  <span />
-                  <div>
-                    <strong>{event.status}</strong>
-                    <small>{time(event.occurredAt)}</small>
-                  </div>
-                </li>
-              ))}
-            </ol>
-            <small>
-              {log.sourceLog?.kind || "Worker"} ·{" "}
-              {(log.sourceLog?.text || "").length} of{" "}
-              {log.sourceLog?.totalCharacters ??
-                (log.sourceLog?.text || "").length}{" "}
-              characters
-            </small>
-            <pre>
-              {log.sourceLog?.text ||
-                "No source diagnostic characters recorded."}
-            </pre>
-            <button
-              disabled={
-                logBusy || (!log.lifecycle.hasMore && !log.sourceLog?.hasMore)
-              }
-              onClick={() => void readLogs(true)}
-            >
-              Next diagnostics page
-            </button>
-          </div>
-        )}
-      </section>
-    </aside>
-  );
-}
-
-function DetailMetric({
-  label,
-  valueText,
-}: {
-  label: string;
-  valueText: string;
-}) {
-  return (
-    <div>
-      <small>{label}</small>
-      <strong>{valueText}</strong>
-    </div>
+      </details>
+    </>
   );
 }

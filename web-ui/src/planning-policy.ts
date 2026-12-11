@@ -68,6 +68,12 @@ export type PolicyPage = {
   collectionToken: string;
   nextAfterPolicyId: string | null;
 };
+export type PolicyCursor = Pick<
+  PolicyPage,
+  "collectionToken" | "nextAfterPolicyId"
+> & {
+  policies: Pick<Policy, "policyId">[];
+};
 export function newRule(): Rule {
   return {
     ruleId: "",
@@ -217,7 +223,7 @@ export function policyRecord(
 export function policyPage(
   value: unknown,
   scope: Scope,
-  cursor?: PolicyPage,
+  cursor?: PolicyCursor,
 ): PolicyPage {
   if (
     !isObject(value) ||

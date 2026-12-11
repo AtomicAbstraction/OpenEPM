@@ -28,6 +28,10 @@ import {
 } from "./unsaved-work";
 
 afterEach(resetUnsavedWorkForTests);
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
 
 it("maintains one application-wide dirty registry without exposing draft values", () => {
   const listener = vi.fn();
@@ -444,6 +448,27 @@ function recoveryHook(editor = "operation", restore = vi.fn()) {
   );
 }
 
+it("publishes retained-request classification from the lease without exposing its packet", () => {
+  const hook = recoveryHook();
+  const snapshots: UnsavedWorkItem[][] = [];
+  const unsubscribe = subscribeUnsavedWork((items) => snapshots.push(items));
+  let lease!: DraftRecoveryLease;
+  act(() => {
+    lease = hook.result.current.retain({ value: "private exact request" });
+  });
+  expect(snapshots.at(-1)?.[0].retainedOperation).toBe(true);
+  expect(JSON.stringify(snapshots)).not.toContain("private exact request");
+  const id = snapshots.at(-1)?.[0].id;
+  // A terminal operation may leave an editable draft under the same key/label.
+  // Subscribers must learn that the recovery consequence has changed.
+  act(() =>
+    hook.result.current.release(lease, { value: "editable draft" }, true),
+  );
+  expect(snapshots.at(-1)).toEqual([{ id, label: "Unconfirmed operation" }]);
+  expect(unsavedWorkSnapshot()[0].retainedOperation).toBeUndefined();
+  unsubscribe();
+});
+
 it("reserves an exact cloned packet synchronously and preserves it through clean renders, discard and remount", async () => {
   const first = recoveryHook();
   const input = { value: "original signed packet" };
@@ -735,4 +760,119 @@ it("keeps a remounted owner's newer recovery when the old owner later updates or
   expect(third.result.current.lease).toEqual(next);
   act(() => third.result.current.release(next, { value: "" }));
   expect(unsavedWorkSnapshot()).toEqual([]);
+});
+
+it("restores exact immutable attachment bytes, detects equal-size replacements and avoids re-snapshotting restored blobs", async () => {
+  // Node structuredClone cannot clone jsdom's Blob wrapper. Use the actual
+  // native Blob implementation for this native-clone contract.
+  const { Blob: NativeBlob } = await vi.importActual<{ Blob: typeof Blob }>(
+    "node:buffer",
+  );
+  vi.stubGlobal("Blob", NativeBlob);
+  const firstSource = new Blob(['original, "東京 📈"\r\n']);
+  const secondSource = new Blob(['replaced, "東京 📈"\r\n']);
+  expect(firstSource.size).toBe(secondSource.size);
+  const clones = vi.spyOn(globalThis, "structuredClone");
+  function AttachmentDraft() {
+    const [source, setSource] = useState<Blob | null>(null);
+    const recovery = usePreservedDraft(
+      "ws",
+      "app",
+      "attachment",
+      "Import",
+      !!source,
+      { source },
+      (saved) => setSource(saved.source),
+    );
+    return { source, setSource, recovery };
+  }
+  const first = renderHook(AttachmentDraft);
+  await act(async () => undefined);
+  act(() => first.result.current.setSource(firstSource));
+  first.unmount();
+  const second = renderHook(AttachmentDraft);
+  await waitFor(() =>
+    expect(second.result.current.source).toBeInstanceOf(Blob),
+  );
+  expect(await second.result.current.source!.text()).toBe(
+    await firstSource.text(),
+  );
+  const afterRestore = clones.mock.calls.length;
+  second.rerender();
+  second.rerender();
+  expect(clones).toHaveBeenCalledTimes(afterRestore);
+  act(() => second.result.current.setSource(secondSource));
+  second.unmount();
+  const third = renderHook(AttachmentDraft);
+  await waitFor(() => expect(third.result.current.source).toBeInstanceOf(Blob));
+  expect(await third.result.current.source!.text()).toBe(
+    await secondSource.text(),
+  );
+  act(discardUnsavedWork);
+  third.rerender();
+  expect(unsavedWorkSnapshot()).toEqual([]);
+  act(() => third.result.current.setSource(firstSource));
+  expect(canPreserveUnsavedWork()).toBe(true);
+  expect(unsavedWorkSnapshot()).toHaveLength(1);
+  clones.mockRestore();
+});
+
+it("counts attachment bytes at entry and total limits without replacing exact pinned recovery", async () => {
+  const { Blob: NativeBlob } = await vi.importActual<{ Blob: typeof Blob }>(
+    "node:buffer",
+  );
+  vi.stubGlobal("Blob", NativeBlob);
+  // Native immutable bytes/cloning remain real; only the reported byte size is
+  // scaled to the production limits, avoiding a 300 MiB unit-test allocation.
+  const size = vi
+    .spyOn(Blob.prototype, "size", "get")
+    .mockReturnValue(100 * 1024 * 1024);
+  const source = new Blob(["exact retained source"]);
+  const hook = (editor: string, restore = vi.fn()) =>
+    renderHook(() =>
+      usePreservedDraft(
+        "ws",
+        "app",
+        editor,
+        "Import",
+        false,
+        { source: null as Blob | null },
+        restore,
+      ),
+    );
+  try {
+    const first = hook("attachment-first");
+    let lease!: DraftRecoveryLease;
+    act(() => {
+      lease = first.result.current.retain({ source });
+    });
+    size.mockReturnValue(141 * 1024 * 1024);
+    expect(() => first.result.current.retain({ source }, lease)).toThrow(
+      "too large",
+    );
+    size.mockReturnValue(100 * 1024 * 1024);
+    act(() => {
+      lease = first.result.current.retain({ source }, lease);
+    });
+    first.unmount();
+    const second = hook("attachment-second");
+    act(() => {
+      second.result.current.retain({ source });
+    });
+    second.unmount();
+    const third = hook("attachment-third");
+    expect(() => third.result.current.retain({ source })).toThrow(
+      "cannot retain another",
+    );
+    third.unmount();
+    const restored = vi.fn();
+    const reopened = hook("attachment-first", restored);
+    await waitFor(() => expect(restored).toHaveBeenCalledTimes(1));
+    expect(await restored.mock.calls[0][0].source.text()).toBe(
+      "exact retained source",
+    );
+    expect(reopened.result.current.lease).toEqual(lease);
+  } finally {
+    size.mockRestore();
+  }
 });

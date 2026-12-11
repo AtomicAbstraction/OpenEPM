@@ -2,7 +2,7 @@
 
 This module never changes a fact, event, receipt or revision. It validates the
 whole retained source chain before comparing current projections. Values stay
-in PostgreSQL (including opaque JSON numbers); only counts leave the database.
+in PostgreSQL; only counts leave the database.
 Publication/recovery privilege is deliberately not granted by this preflight.
 """
 from psycopg.rows import dict_row
@@ -28,10 +28,6 @@ _SOURCES = {
                'committed_revision DESC',
                'present,items,total,change_id,committed_revision AS last_revision',
                'items,total,change_id,last_revision', 'present'),
-    'generic': ('generic_fact_event', 'generic_fact_current', 'table_id,series_key',
-                'committed_revision DESC',
-                'action,after_value AS value,resulting_change_id AS change_id,committed_revision AS last_revision',
-                'value,change_id,last_revision', "action<>'Delete'"),
 }
 
 
@@ -56,13 +52,12 @@ def _inspect_sources(db, scope, head, *, maximum_ms=5000):
     # A corrupt historical event must fail even when the latest state happens
     # to look correct. Never infer canonical validity from current projections.
     for family, (event, *_rest) in _SOURCES.items():
-        actor = ' OR e.actor_id<>r.actor_id' if family == 'generic' else ''
         reject(f'''SELECT 1 FROM epm.{event} e LEFT JOIN epm.operation_receipt r
             USING(workspace_id,application_id,operation_id)
             WHERE e.workspace_id=%s AND e.application_id=%s AND
               (r.operation_id IS NULL OR NOT r.sealed OR
                e.committed_revision<>r.committed_revision OR
-               e.committed_revision>%s {actor}) LIMIT 1''',
+               e.committed_revision>%s) LIMIT 1''',
             'RECONSTRUCTION_RECEIPT_INVALID', (*keys, head))
 
     reject('''WITH h AS (SELECT *,lag(resulting_amount) OVER chain AS prior_amount
@@ -89,18 +84,6 @@ def _inspect_sources(db, scope, head, *, maximum_ms=5000):
           OR total IS DISTINCT FROM (SELECT coalesce(sum((x->>'amount')::numeric),0)
               FROM jsonb_array_elements(items)x) LIMIT 1''',
         'RECONSTRUCTION_DETAIL_LINEAGE_INVALID')
-    reject('''WITH h AS (SELECT *,lag(action) OVER chain AS previous_action,
-          lag(after_value) OVER chain AS previous_value,lag(resulting_change_id) OVER chain AS previous_id
-        FROM epm.generic_fact_event WHERE workspace_id=%s AND application_id=%s
-        WINDOW chain AS (PARTITION BY table_id,series_key ORDER BY committed_revision))
-        SELECT 1 FROM h WHERE
-          before_value IS DISTINCT FROM CASE WHEN previous_action<>'Delete' THEN previous_value ELSE NULL END
-          OR before_change_id IS DISTINCT FROM CASE WHEN previous_action<>'Delete' THEN previous_id ELSE '' END
-          OR (action='Create') IS DISTINCT FROM (previous_action IS NULL OR previous_action='Delete')
-          OR resulting_change_id!~'^[0-9a-f]{32}$'
-          OR (action='Delete' AND after_value IS NOT NULL)
-          OR (action<>'Delete' AND (after_value IS NULL OR after_value='null'::jsonb))
-          LIMIT 1''', 'RECONSTRUCTION_GENERIC_LINEAGE_INVALID')
 
     reject(f'''WITH n AS ({_latest('numeric')}),t AS ({_latest('text')})
         SELECT 1 FROM n JOIN t USING(coordinate_id) WHERE n.present AND t.present LIMIT 1''',
@@ -156,7 +139,7 @@ class PostgresFactReconstruction:
         if not isinstance(identity, VerifiedIdentity):
             raise ValueError('A verified identity is required')
         assert_nonowner_role(dsn, 'epm_runtime', ('application_state', 'numeric_fact_event',
-            'text_fact_event', 'line_detail_event', 'generic_fact_event'))
+            'text_fact_event', 'line_detail_event'))
         self.dsn, self.identity = dsn, identity
 
     @lock_busy_boundary

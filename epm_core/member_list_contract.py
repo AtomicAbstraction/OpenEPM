@@ -12,6 +12,8 @@ import json
 import re
 from typing import Any
 
+from openepm._hierarchy_identity import hierarchy_identifier, hierarchy_identifier_schema
+
 
 FORMAT = "openepm-member-list-v1"
 MAX_DEPTH = 16
@@ -88,7 +90,7 @@ def _expression(
                 or type(item["allParents"]) is not bool):
             raise ValueError("MEMBER_LIST_NAVIGATION_INVALID")
         if hierarchy is not None:
-            hierarchy = _identifier(hierarchy, "HIERARCHY_ID")
+            hierarchy = hierarchy_identifier(hierarchy, error="MEMBER_LIST_HIERARCHY_ID_INVALID")
         if hierarchy is None and (scope == "hierarchy" or operation not in {"top", "all"}):
             raise ValueError("MEMBER_LIST_NAVIGATION_HIERARCHY_REQUIRED")
         if scope == "dimension" and operation not in {"top", "all", "leaves", "unplaced"}:
@@ -154,7 +156,7 @@ def _expression(
             raise ValueError("MEMBER_LIST_MEMBER_REFERENCE_LIMIT_EXCEEDED")
         return {
             "kind": kind,
-            "hierarchyId": _identifier(item["hierarchyId"], "HIERARCHY_ID"),
+            "hierarchyId": hierarchy_identifier(item["hierarchyId"], error="MEMBER_LIST_HIERARCHY_ID_INVALID"),
             "memberId": _identifier(item["memberId"], "MEMBER_ID"),
             "includeSelf": item["includeSelf"],
         }
@@ -344,7 +346,7 @@ def structural_schema_definitions(*, parameters=True):
     navigation = obj({'kind': {'const': 'navigation'},
         'operation': {'enum': list(NAVIGATION_OPERATIONS)},
         'scope': {'enum': ['dimension', 'hierarchy']},
-        'hierarchyId': {'anyOf': [identifier, {'type': 'null'}]},
+        'hierarchyId': {'anyOf': [hierarchy_identifier_schema(), {'type': 'null'}]},
         'anchor': anchor, 'includeSelf': {'type': 'boolean'},
         'allParents': {'type': 'boolean'}})
     navigation['allOf'] = [
@@ -364,7 +366,7 @@ def structural_schema_definitions(*, parameters=True):
              'anchor': {'anyOf': [{'type': 'null'}, {'type': 'object',
                  'properties': {'pathRelationshipIds': {'type': 'null'}}}]}}}}]
     hierarchy = obj({'kind': {'enum': sorted(_HIERARCHY_KINDS)},
-        'hierarchyId': identifier, 'memberId': identifier, 'includeSelf': {'type': 'boolean'}})
+        'hierarchyId': hierarchy_identifier_schema(), 'memberId': identifier, 'includeSelf': {'type': 'boolean'}})
     hierarchy['allOf'] = [{'if': {'properties': {'kind': {'const': 'base'}}},
         'then': {'properties': {'includeSelf': {'const': False}}}}]
     attribute = obj({'kind': {'const': 'attribute'}, 'attributeId': identifier,

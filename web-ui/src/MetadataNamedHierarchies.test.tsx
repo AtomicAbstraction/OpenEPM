@@ -211,6 +211,170 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it("opens creation only after the hierarchy catalogue resolves and retains input while membership loads", async () => {
+  const { calls, fetcher } = mockReads();
+  const original = fetcher.getMockImplementation()!;
+  let finishCatalogue!: (response: Response) => void;
+  let finishMembership!: (response: Response) => void;
+  fetcher.mockImplementation(async (url, init) => {
+    const body = JSON.parse(String(init.body));
+    if (body.program.function === "metadata.hierarchy.list")
+      return new Promise<Response>((resolve) => {
+        finishCatalogue = resolve;
+      });
+    if (body.program.function === "metadata.hierarchy.members.list")
+      return new Promise<Response>((resolve) => {
+        finishMembership = resolve;
+      });
+    return original(url, init);
+  });
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      metadataRevision={46}
+      mode="tree"
+      onChanged={async () => {}}
+    />,
+  );
+  expect(
+    screen.queryByText("Create hierarchy", { selector: "summary" }),
+  ).not.toBeInTheDocument();
+  await act(async () => finishCatalogue(response(page(trees))));
+  fireEvent.click(
+    await screen.findByText("Create hierarchy", { selector: "summary" }),
+  );
+  const name = screen.getByLabelText("New hierarchy name");
+  fireEvent.change(screen.getByLabelText("New hierarchy ID"), {
+    target: { value: "H_NEW" },
+  });
+  fireEvent.change(name, { target: { value: "New reporting" } });
+  const create = screen.getByRole("button", { name: "Create hierarchy" });
+  expect(create).toBeDisabled();
+  await act(async () =>
+    finishMembership(
+      response(
+        page(
+          ["Root", "A", "Isolated"].map((memberId) => ({
+            memberId,
+            status: "Active",
+          })),
+        ),
+      ),
+    ),
+  );
+  await waitFor(() => expect(create).toBeEnabled());
+  expect(screen.getByLabelText("New hierarchy name")).toBe(name);
+  expect(name).toHaveValue("New reporting");
+  expect(screen.getByLabelText("New hierarchy ID")).toHaveValue("H_NEW");
+  expect(
+    calls.every((call) =>
+      String((call.program as { function: string }).function).endsWith(".list"),
+    ),
+  ).toBe(true);
+});
+
+it("shows the member's named hierarchy context and opens its exact placement separately from member properties", async () => {
+  const { calls } = mockReads();
+  const select = vi.fn();
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      hierarchyId="H_ALT"
+      members={members.map((member) =>
+        member.member_id === "Root"
+          ? { ...member, name: "Group total" }
+          : member,
+      )}
+      metadataRevision={46}
+      mode="members"
+      onChanged={async () => {}}
+      onSelectedMemberIdChange={select}
+    />,
+  );
+  const placement = await screen.findByRole("button", {
+    name: "Open placement of B under Group total Root in Alternate",
+  });
+  expect(
+    screen.getByRole("columnheader", { name: "Parent placements Alternate" }),
+  ).toBeVisible();
+  const table = screen.getByRole("table", { name: "Member attribute grid" });
+  expect(
+    within(table)
+      .getByRole("button", { name: "Select member A (A)" })
+      .closest("tr"),
+  ).toHaveTextContent("Not included");
+  expect(
+    within(table)
+      .getByRole("button", { name: "Select member C (C)" })
+      .closest("tr"),
+  ).toHaveTextContent("No active parent");
+  fireEvent.click(screen.getByRole("button", { name: "Select member B (B)" }));
+  expect(select).toHaveBeenLastCalledWith("B", undefined);
+  fireEvent.click(placement);
+  expect(select).toHaveBeenLastCalledWith("B", "H_ALT-edge", "H_ALT");
+  expect(
+    calls.every((call) =>
+      [
+        "metadata.hierarchy.list",
+        "metadata.hierarchy.members.list",
+        "metadata.relationship.list",
+      ].includes(call.program.function),
+    ),
+  ).toBe(true);
+});
+
+it("never labels members unplaced while relationships are pending or unavailable", async () => {
+  const { fetcher } = mockReads();
+  const original = fetcher.getMockImplementation()!;
+  let finish!: (value: Response) => void;
+  fetcher.mockImplementation(async (url, init) => {
+    if (
+      JSON.parse(String(init.body)).program.function ===
+      "metadata.relationship.list"
+    )
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    return original(url, init);
+  });
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      hierarchyId="H_ALT"
+      members={members}
+      metadataRevision={46}
+      mode="members"
+      onChanged={async () => {}}
+    />,
+  );
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  const row = screen
+    .getByRole("button", { name: "Select member B (B)" })
+    .closest("tr");
+  expect(row).toHaveTextContent("Loading…");
+  expect(screen.queryByText("No active parent")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /Open placement/ }),
+  ).not.toBeInTheDocument();
+  await act(async () =>
+    finish(
+      new Response(JSON.stringify({ code: "APPLICATION_ACCESS_DENIED" }), {
+        status: 403,
+      }),
+    ),
+  );
+  await waitFor(() => expect(row).toHaveTextContent("Unavailable"));
+  expect(screen.queryByText("No active parent")).not.toBeInTheDocument();
+  expect(screen.queryByText("Unplaced")).not.toBeInTheDocument();
+});
+
 it("switches independent named trees with isolated roots and placement-specific operators", async () => {
   const { calls } = mockReads();
   const guard = vi.fn((change: () => void) => change());
@@ -230,32 +394,36 @@ it("switches independent named trees with isolated roots and placement-specific 
   fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
   let tree = screen.getByRole("tree");
   expect(
-    within(tree).getByRole("button", { name: "Select Isolated in hierarchy" }),
+    within(tree).getByRole("treeitem", {
+      name: "Select Isolated in hierarchy",
+    }),
   ).toBeVisible();
   expect(
-    within(tree).queryByRole("button", { name: "Select Outside in hierarchy" }),
+    within(tree).queryByRole("treeitem", {
+      name: "Select Outside in hierarchy",
+    }),
   ).toBeNull();
   fireEvent.change(screen.getByRole("combobox", { name: "Hierarchy" }), {
     target: { value: "H_ALT" },
   });
   await waitFor(() =>
     expect(
-      within(screen.getByRole("tree")).getByRole("button", {
+      within(screen.getByRole("tree")).getByRole("treeitem", {
         name: "Select B in hierarchy under Root",
       }),
     ).toBeVisible(),
   );
   tree = screen.getByRole("tree");
   expect(
-    within(tree).queryByRole("button", { name: "Select A in hierarchy" }),
+    within(tree).queryByRole("treeitem", { name: "Select A in hierarchy" }),
   ).toBeNull();
   expect(
-    within(tree).queryByRole("button", {
+    within(tree).queryByRole("treeitem", {
       name: "Select Isolated in hierarchy",
     }),
   ).toBeNull();
   fireEvent.click(
-    within(tree).getByRole("button", {
+    within(tree).getByRole("treeitem", {
       name: "Select B in hierarchy under Root",
     }),
   );
@@ -281,33 +449,78 @@ async function openPlacementReview() {
     ).not.toBeDisabled(),
   );
   expect(screen.queryByLabelText("Stable ID")).toBeNull();
-  fireEvent.click(screen.getByLabelText("Parent member"));
+  fireEvent.click(screen.getByRole("button", { name: "Add placement…" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Parent member:/ }));
   const parentChooser = await screen.findByRole("dialog", {
-    name: "Choose one Account member",
+    name: /Choose a (parent|member to place)/,
   });
+  const rootChoice = (
+    await within(parentChooser).findByText("Root", { selector: "strong" })
+  ).closest("button");
+  fireEvent.click(rootChoice!);
+
   fireEvent.click(
     within(parentChooser).getByRole("button", { name: "Apply selection" }),
   );
-  fireEvent.click(screen.getByLabelText("Child member"));
+  fireEvent.click(screen.getByRole("button", { name: /^Child member:/ }));
   const chooser = await screen.findByRole("dialog", {
-    name: "Choose one Account member",
+    name: /Choose a (parent|member to place)/,
   });
   const cChoice = (
     await within(chooser).findByText("C", { selector: "strong" })
   ).closest("button");
   expect(cChoice).not.toBeNull();
   fireEvent.click(cChoice!);
-  fireEvent.click(
-    within(chooser).getByRole("button", { name: "Add selected member" }),
-  );
+
   fireEvent.click(
     within(chooser).getByRole("button", { name: "Apply selection" }),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  );
-  await screen.findByText("Exact server preview");
+  await screen.findByText("Change preview");
 }
+
+it("renews the preview when the same parent is selected again without changing the exact draft", async () => {
+  const { calls } = mockReads();
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      metadataRevision={46}
+      mode="relationships"
+      onChanged={async () => {}}
+    />,
+  );
+  await openPlacementReview();
+  const reads = () =>
+    calls.filter(
+      (c) => c.program.function === "metadata.hierarchy.relationships.preview",
+    );
+  expect(reads()).toHaveLength(1);
+  const original = structuredClone(reads()[0].program.arguments);
+  fireEvent.click(screen.getByRole("button", { name: /^Parent member:/ }));
+  const chooser = await screen.findByRole("dialog", {
+    name: /Choose a parent/,
+  });
+  const root = (
+    await within(chooser).findByText("Root", {
+      selector: ".member-source-choice strong",
+    })
+  ).closest("button");
+  fireEvent.click(root!);
+  fireEvent.click(
+    within(chooser).getByRole("button", { name: "Apply selection" }),
+  );
+  await waitFor(() => expect(reads()).toHaveLength(2));
+  await screen.findByText("Change preview");
+  expect(reads()[1].program.arguments).toEqual(original);
+  expect(screen.getByRole("button", { name: /^Parent member:/ })).toHaveFocus();
+  expect(
+    calls.some(
+      (c) => c.program.function === "metadata.hierarchy.relationships.apply",
+    ),
+  ).toBe(false);
+});
 
 it("creates a placement and builds only the selected canonical hierarchy", async () => {
   const { calls } = mockReads();
@@ -328,9 +541,7 @@ it("creates a placement and builds only the selected canonical hierarchy", async
     />,
   );
   await openPlacementReview();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Apply reviewed changeset" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Create placement" }));
   await waitFor(() => expect(changed).toHaveBeenCalledTimes(1));
   expect(
     calls.find(
@@ -362,7 +573,7 @@ it("creates a placement and builds only the selected canonical hierarchy", async
     />,
   );
   await screen.findByText(/1 current relationships/);
-  fireEvent.click(screen.getByLabelText(/I reviewed this dimension/));
+
   fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
   await waitFor(() =>
     expect(
@@ -378,7 +589,7 @@ it("creates a placement and builds only the selected canonical hierarchy", async
     expectedMetadataRevision: 46,
     expectedStateToken: "3".repeat(64),
   });
-  await screen.findByText("The reviewed hierarchy was built.");
+  await screen.findByText("The hierarchy was built.");
 });
 
 it("omits the prior token when the reviewed named hierarchy is unbuilt", async () => {
@@ -410,9 +621,9 @@ it("omits the prior token when the reviewed named hierarchy is unbuilt", async (
     />,
   );
   await screen.findByText(/1 current relationships/);
-  fireEvent.click(screen.getByLabelText(/I reviewed this dimension/));
+
   fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
-  await screen.findByText("The reviewed hierarchy was built.");
+  await screen.findByText("The hierarchy was built.");
   expect(
     calls.find((c) => c.program.function === "metadata.hierarchy.build")
       ?.program.arguments,
@@ -474,13 +685,13 @@ it.each(["lost", "wrong hierarchy"])(
     }
     const original = render(editor(catalog));
     await screen.findByText(/1 current relationships/);
-    fireEvent.click(screen.getByLabelText(/I reviewed this dimension/));
+
     fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
     const pending = await screen.findByRole("heading", {
       name: "Hierarchy build awaiting confirmation",
     });
     await waitFor(() => expect(pending).toHaveFocus());
-    expect(screen.queryByText("The reviewed hierarchy was built.")).toBeNull();
+    expect(screen.queryByText("The hierarchy was built.")).toBeNull();
     expect(refresh).not.toHaveBeenCalled();
     original.unmount();
     const { "metadata.hierarchy.build": _build, ...readerFunctions } =
@@ -576,15 +787,54 @@ it("hides old hierarchy context immediately and discards late responses after au
   expect(screen.queryByRole("option", { name: "Alternate" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
   expect(
-    within(screen.getByRole("tree")).getByRole("button", {
+    within(screen.getByRole("tree")).getByRole("treeitem", {
       name: "Select C in hierarchy",
     }),
   ).toBeVisible();
   expect(
-    within(screen.getByRole("tree")).queryByRole("button", {
+    within(screen.getByRole("tree")).queryByRole("treeitem", {
       name: "Select A in hierarchy",
     }),
   ).toBeNull();
+});
+
+it("deactivates the selected nondefault hierarchy directly without personal confirmation", async () => {
+  const { calls } = mockReads();
+  const confirm = vi.fn(() => false);
+  vi.stubGlobal("confirm", confirm);
+  const changed = vi.fn(async () => {});
+  render(
+    <MetadataHierarchyEditor
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      metadataRevision={46}
+      members={members}
+      current
+      hierarchy={trees[1]}
+      hierarchies={trees}
+      memberships={[]}
+      onChanged={changed}
+    />,
+  );
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Deactivate hierarchy" }));
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  expect(confirm).not.toHaveBeenCalled();
+  expect(calls.at(-1)?.program).toEqual({
+    languageVersion: 2,
+    function: "metadata.hierarchy.status.set",
+    arguments: {
+      dimensionId: "Account",
+      hierarchyId: "H_ALT",
+      status: "Inactive",
+      expectedMetadataRevision: 46,
+    },
+  });
 });
 
 it("uses ordinary typed controls for hierarchy creation, renaming and membership changes", async () => {
@@ -827,10 +1077,11 @@ it("pins a changed placement operator to its exact named-graph relationship", as
   await screen.findByText(/1 current relationships/);
   fireEvent.click(screen.getByRole("button", { name: "Tree View" }));
   fireEvent.click(
-    within(screen.getByRole("tree")).getByRole("button", {
+    within(screen.getByRole("tree")).getByRole("treeitem", {
       name: "Select B in hierarchy under Root",
     }),
   );
+  fireEvent.click(screen.getByRole("button", { name: "Placement properties" }));
   expect(screen.getByLabelText("Placement aggregation operator")).toHaveValue(
     "NeverAggregate",
   );
@@ -909,19 +1160,13 @@ it("checks only the original receipt after a lost response and preserves the att
   }
   const first = render(editor());
   await openPlacementReview();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Apply reviewed changeset" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Create placement" }));
   const heading = await screen.findByRole("heading", {
     name: "Placement change awaiting confirmation",
   });
   await waitFor(() => expect(heading).toHaveFocus());
-  expect(
-    screen.queryByRole("button", { name: "Apply reviewed changeset" }),
-  ).toBeNull();
-  expect(
-    screen.getByRole("button", { name: "Preview exact changes" }),
-  ).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Create placement" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Retry preview" })).toBeNull();
   expect(
     packets.filter(({ path }) => path === "/api/metadata-action"),
   ).toHaveLength(1);
@@ -1025,9 +1270,7 @@ it("retries only the exact admitted placement packet after an absent receipt", a
     />,
   );
   await openPlacementReview();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Apply reviewed changeset" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Create placement" }));
   const check = await screen.findByRole("button", {
     name: "Check original placement receipt",
   });
@@ -1045,9 +1288,7 @@ it("retries only the exact admitted placement packet after an absent receipt", a
     ),
   ).toBeVisible();
   fireEvent.click(retry);
-  await screen.findByText(
-    "The reviewed placement creation was applied atomically.",
-  );
+  await screen.findByText("The placement creation was applied.");
   expect(admissions).toBe(1);
   expect(sent).toHaveLength(2);
   expect(sent[0]).toEqual(sent[1]);
@@ -1244,4 +1485,829 @@ it("retries the exact hierarchy packet after an absent receipt and keeps a denie
   expect(writes[1]).toEqual(writes[0]);
   expect(writes[2]).toEqual(writes[0]);
   expect(changed).toHaveBeenCalledTimes(1);
+});
+
+async function openRefreshingHierarchy() {
+  let savedName = "Alternate";
+  let savedRevision = 46;
+  const { calls, fetcher } = mockReads();
+  fetcher.mockImplementation(async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    calls.push(body);
+    const { function: fn, arguments: args } = body.program;
+    const revision = args.expectedMetadataRevision ?? savedRevision;
+    if (fn === "metadata.hierarchy.list")
+      return response({
+        ...page([hierarchy("H_ALT", savedName)]),
+        metadataRevision: revision,
+      });
+    if (fn === "metadata.hierarchy.members.list")
+      return response({
+        ...page([{ memberId: "Root", status: "Active" }]),
+        metadataRevision: revision,
+      });
+    if (fn === "metadata.relationship.list")
+      return response({
+        hierarchyId: "H_ALT",
+        metadataRevision: revision,
+        nextCursor: null,
+        rows: [],
+      });
+    throw new Error(`Unexpected operation: ${fn}`);
+  });
+  const element = (revision: number) => (
+    <MetadataRelationships
+      app={app}
+      catalog={{
+        ...catalog,
+        revisions: { ...catalog.revisions, metadata: revision },
+      }}
+      dimensionId="Account"
+      hierarchyId="H_ALT"
+      metadataRevision={revision}
+      members={members}
+      onChanged={async () => {}}
+    />
+  );
+  const view = render(element(46));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  const input = screen.getByLabelText("Hierarchy name") as HTMLInputElement;
+  return {
+    input,
+    calls,
+    view,
+    element,
+    async renameRemotely(next: string, revision = 47) {
+      savedName = next;
+      savedRevision = revision;
+      view.rerender(element(revision));
+      await waitFor(() =>
+        expect(screen.getByLabelText(`Include Root in ${next}`)).toBeVisible(),
+      );
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: "Build hierarchy" }),
+        ).toBeEnabled(),
+      );
+    },
+  };
+}
+
+it("updates a clean hierarchy name from a current parent read without inventing unsaved work", async () => {
+  const { input, renameRemotely, calls } = await openRefreshingHierarchy();
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+  input.focus();
+  await renameRemotely("Regional reporting");
+  expect(screen.getByLabelText("Hierarchy name")).toBe(input);
+  expect(input).toHaveValue("Regional reporting");
+  expect(input).toHaveFocus();
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy name" }),
+  ).toBeDisabled();
+  expect(
+    screen.queryByRole("button", { name: "Update hierarchy draft" }),
+  ).toBeNull();
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+  expect(calls.every((call) => call.program.function.endsWith(".list"))).toBe(
+    true,
+  );
+});
+
+it("refreshes an untouched name independently of pending membership and retains only user edits on remount", async () => {
+  const { input, renameRemotely, view, element } =
+    await openRefreshingHierarchy();
+  fireEvent.click(screen.getByLabelText("Include Isolated in Alternate"));
+  await renameRemotely("Regional reporting");
+  expect(input).toHaveValue("Regional reporting");
+  expect(
+    screen.getByLabelText("Include Isolated in Regional reporting"),
+  ).toBeChecked();
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy membership" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy name" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Update hierarchy draft" }),
+  ).toBeEnabled();
+  view.unmount();
+  render(element(47));
+  await screen.findByLabelText("Hierarchy name");
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  expect(screen.getByLabelText("Hierarchy name")).toHaveValue(
+    "Regional reporting",
+  );
+  expect(
+    screen.getByLabelText("Include Isolated in Regional reporting"),
+  ).toBeChecked();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Update hierarchy draft" }),
+  );
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy name" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy membership" }),
+  ).toBeEnabled();
+});
+
+it("retains an intentional hierarchy rename through refresh and clears it only when current saved data matches", async () => {
+  const { input, renameRemotely } = await openRefreshingHierarchy();
+  fireEvent.change(input, { target: { value: "My reporting name" } });
+  input.focus();
+  input.setSelectionRange(3, 12);
+  await renameRemotely("Regional reporting");
+  expect(input).toHaveValue("My reporting name");
+  expect(input).toHaveFocus();
+  expect([input.selectionStart, input.selectionEnd]).toEqual([3, 12]);
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy name" }),
+  ).toBeDisabled();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Update hierarchy draft" }),
+  );
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy name" }),
+  ).toBeEnabled();
+  await renameRemotely("My reporting name", 48);
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+  await renameRemotely("Latest reporting name", 49);
+  expect(input).toHaveValue("Latest reporting name");
+  expect(unsavedWorkSnapshot()).toHaveLength(0);
+});
+
+it("keeps hierarchy properties open through a snapshot remount and isolates the preference by authority", async () => {
+  const { ViewMemoryProvider } = await import("./view-memory");
+  const props = hierarchyEditorProps(async () => {});
+  const element = (present: boolean, access = catalog, saved = trees[1]) => (
+    <ViewMemoryProvider identity="owner">
+      {present ? (
+        <MetadataHierarchyEditor
+          {...props}
+          catalog={access}
+          hierarchy={saved}
+        />
+      ) : (
+        <p>Reading current model</p>
+      )}
+    </ViewMemoryProvider>
+  );
+  const view = render(element(true));
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Hierarchy name")).toBeVisible(),
+  );
+  // Native details toggle events are asynchronous; wait for preference storage.
+  fireEvent(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }).parentElement!,
+    new Event("toggle"),
+  );
+  view.rerender(element(false));
+  expect(screen.queryByLabelText("Hierarchy name")).toBeNull();
+  view.rerender(
+    element(true, catalog, { ...trees[1], name: "Current reporting" }),
+  );
+  expect(screen.getByLabelText("Hierarchy name")).toBeVisible();
+  expect(screen.getByLabelText("Hierarchy name")).toHaveValue(
+    "Current reporting",
+  );
+  view.rerender(element(false));
+  view.rerender(
+    element(true, {
+      ...catalog,
+      revisions: { ...catalog.revisions, security: 2 },
+    }),
+  );
+  expect(screen.getByLabelText("Hierarchy name")).not.toBeVisible();
+});
+
+it("submits only unmatched membership intent at the adopted current revision", async () => {
+  const { calls } = mockReads();
+  const changed = vi.fn(async () => {});
+  const props = {
+    ...hierarchyEditorProps(changed),
+    hierarchy: trees[1],
+    hierarchies: trees,
+  };
+  const view = render(
+    <MetadataHierarchyEditor
+      {...props}
+      memberships={[{ memberId: "Root", status: "Active" }]}
+    />,
+  );
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  fireEvent.click(screen.getByLabelText("Include Root in Alternate"));
+  fireEvent.click(screen.getByLabelText("Include A in Alternate"));
+  view.rerender(
+    <MetadataHierarchyEditor
+      {...props}
+      metadataRevision={47}
+      memberships={[]}
+    />,
+  );
+  expect(screen.getByText(/1 pending changes/)).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Save hierarchy membership" }),
+  ).toBeDisabled();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Update hierarchy draft" }),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Save hierarchy membership" }),
+  );
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  expect(
+    calls
+      .filter(
+        (call) => call.program.function === "metadata.hierarchy.members.set",
+      )
+      .map((call) => call.program),
+  ).toEqual([
+    {
+      languageVersion: 2,
+      function: "metadata.hierarchy.members.set",
+      arguments: {
+        dimensionId: "Account",
+        hierarchyId: "H_ALT",
+        expectedMetadataRevision: 47,
+        members: [{ memberId: "A", status: "Active" }],
+      },
+    },
+  ]);
+});
+
+it("keeps the original unconfirmed membership packet when current state matches, including remount", async () => {
+  mockReads();
+  const changed = vi.fn(async () => {});
+  const props = {
+    ...hierarchyEditorProps(changed),
+    hierarchy: trees[1],
+    hierarchies: trees,
+  };
+  const fetchWithAdmission = globalThis.fetch;
+  const writes: Record<string, any>[] = [];
+  const receipts: Record<string, any>[] = [];
+  let admissions = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (path: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      if (path === "/api/operation-admission") admissions++;
+      if (path === "/api/metadata-action") {
+        writes.push(body);
+        throw new TypeError("Failed to fetch");
+      }
+      if (body.program.function === "application.operation.receipt.read") {
+        receipts.push(body);
+        return response({
+          operationId: writes[0].idempotencyKey,
+          actorId: "owner",
+          committedRevision: 49,
+          committedAt: "2026-11-20T14:25:00Z",
+          commandDigest: "d".repeat(64),
+          outcome: { changedCount: 1 },
+        });
+      }
+      return fetchWithAdmission(path, init);
+    }),
+  );
+  const view = render(<MetadataHierarchyEditor {...props} />);
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  fireEvent.click(screen.getByLabelText("Include A in Alternate"));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Save hierarchy membership" }),
+  );
+  await screen.findByRole("heading", {
+    name: "Hierarchy change awaiting confirmation",
+  });
+  const current = (
+    <MetadataHierarchyEditor
+      {...props}
+      metadataRevision={47}
+      memberships={[{ memberId: "A", status: "Active" }]}
+    />
+  );
+  view.rerender(current);
+  expect(screen.getByText(/1 pending changes/)).toBeVisible();
+  expect(changed).not.toHaveBeenCalled();
+  view.unmount();
+  render(current);
+  const check = await screen.findByRole("button", {
+    name: "Check original hierarchy receipt",
+  });
+  await waitFor(() => expect(check).toBeEnabled());
+  fireEvent.click(
+    screen.getByText("Hierarchy properties and membership", {
+      selector: "summary",
+    }),
+  );
+  expect(screen.getByText(/1 pending changes/)).toBeVisible();
+  expect(unsavedWorkSnapshot().some((item) => item.retainedOperation)).toBe(
+    true,
+  );
+  expect(changed).not.toHaveBeenCalled();
+  fireEvent.click(check);
+  await screen.findByText("The original hierarchy change was recorded.");
+  await waitFor(() => expect(unsavedWorkSnapshot()).toHaveLength(0));
+  expect(changed).toHaveBeenCalledOnce();
+  expect(admissions).toBe(1);
+  expect(writes).toHaveLength(1);
+  expect(writes[0].program.arguments.members).toEqual([
+    { memberId: "A", status: "Active" },
+  ]);
+  expect(receipts.map((call) => call.program.arguments)).toEqual([
+    { operationId: writes[0].idempotencyKey },
+  ]);
+});
+
+it("presents a broad set of isolated roots once with one tree keyboard entry", async () => {
+  const { fetcher } = mockReads([
+    { ...trees[0], membershipMode: "all_active" },
+  ]);
+  const original = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation(async (url, init) => {
+    if (
+      JSON.parse(String(init.body)).program.function ===
+      "metadata.relationship.list"
+    )
+      return response({
+        hierarchyId: "H_DEFAULT",
+        metadataRevision: 46,
+        rows: [],
+        nextCursor: null,
+      });
+    return original(url, init);
+  });
+  const roots = Array.from({ length: 512 }, (_, i) => ({
+    member_id: `Root${String(i).padStart(4, "0")}`,
+    name: `Root${String(i).padStart(4, "0")}`,
+    status: "Active",
+  }));
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={roots}
+      metadataRevision={46}
+      mode="tree"
+      onChanged={async () => {}}
+    />,
+  );
+  const tree = await screen.findByRole("tree", { name: "Hierarchy" });
+  const nodes = within(tree).getAllByRole("treeitem");
+  console.info(
+    "Root presentation",
+    JSON.stringify({
+      roots: nodes.length,
+      duplicateCards: document.querySelectorAll(".hierarchy-member-card")
+        .length,
+      treeTabEntries: tree.querySelectorAll('[tabindex="0"]').length,
+    }),
+  );
+  expect(nodes).toHaveLength(512);
+  expect(document.querySelectorAll(".hierarchy-member-card")).toHaveLength(0);
+  expect(tree.querySelectorAll('[tabindex="0"]')).toHaveLength(1);
+  nodes[0].focus();
+  fireEvent.keyDown(document.activeElement!, { key: "End" });
+  expect(nodes.at(-1)).toHaveFocus();
+  fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+  expect(
+    screen.getByLabelText("Selected metadata properties"),
+  ).toHaveTextContent("Root0511");
+});
+
+it("selects an explicit isolated root by keyboard and drags its tree node to the exact preview", async () => {
+  const { calls } = mockReads();
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      metadataRevision={46}
+      mode="tree"
+      onChanged={async () => {}}
+    />,
+  );
+  const source = await screen.findByRole("treeitem", {
+    name: "Select Isolated in hierarchy",
+  });
+  source.focus();
+  fireEvent.keyDown(source, { key: "Enter" });
+  expect(
+    screen.getByLabelText("Selected metadata properties"),
+  ).toHaveTextContent("Isolated");
+  const target = screen.getByRole("treeitem", {
+    name: "Select Root in hierarchy",
+  });
+  fireEvent.dragStart(source.querySelector(".hierarchy-tree-node")!);
+  fireEvent.dragOver(target.querySelector(".hierarchy-tree-node")!);
+  fireEvent.drop(target.querySelector(".hierarchy-tree-node")!);
+  await screen.findByRole("heading", { name: "Change preview" });
+  expect(
+    calls.filter(
+      (c) => c.program?.function === "metadata.hierarchy.relationships.preview",
+    ),
+  ).toHaveLength(1);
+  const preview = calls.find(
+    (c) => c.program?.function === "metadata.hierarchy.relationships.preview",
+  )!;
+  expect(preview.program.arguments).toMatchObject({
+    dimensionId: "Account",
+    hierarchyId: "H_DEFAULT",
+    expectedMetadataRevision: 46,
+    expectedHierarchyStateToken: trees[0].stateToken,
+    changes: [
+      { action: "Create", parentMemberId: "Root", childMemberId: "Isolated" },
+    ],
+  });
+  expect(
+    calls.some(
+      (c) => c.program?.function === "metadata.hierarchy.relationships.apply",
+    ),
+  ).toBe(false);
+});
+
+it("does not call a member a hierarchy root before current membership and placement reads succeed", async () => {
+  const { fetcher } = mockReads();
+  const original = fetcher.getMockImplementation()!;
+  let finish!: (value: Response) => void;
+  fetcher.mockImplementation(async (url, init) => {
+    if (
+      JSON.parse(String(init.body)).program.function ===
+      "metadata.relationship.list"
+    )
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    return original(url, init);
+  });
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      selectedMemberId="Isolated"
+      metadataRevision={46}
+      mode="tree"
+      onChanged={async () => {}}
+    />,
+  );
+  const pane = screen.getByLabelText("Selected metadata properties");
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  expect(pane).toHaveTextContent("Loading hierarchy placement…");
+  expect(pane).not.toHaveTextContent("Hierarchy root");
+  await act(async () =>
+    finish(
+      new Response(JSON.stringify({ code: "READ_UNAVAILABLE" }), {
+        status: 503,
+      }),
+    ),
+  );
+  await waitFor(() =>
+    expect(pane).toHaveTextContent("Hierarchy placement unavailable."),
+  );
+  expect(pane).not.toHaveTextContent("Hierarchy root");
+});
+
+it("identifies a selected member outside explicit membership without turning it into a root", async () => {
+  mockReads();
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      selectedMemberId="Outside"
+      metadataRevision={46}
+      mode="tree"
+      onChanged={async () => {}}
+    />,
+  );
+  const pane = screen.getByLabelText("Selected metadata properties");
+  await waitFor(() =>
+    expect(pane).toHaveTextContent("Not included in this hierarchy."),
+  );
+  expect(pane).toHaveTextContent("Outside");
+  expect(pane).not.toHaveTextContent("Hierarchy root");
+  expect(
+    screen.queryByRole("treeitem", { name: "Select Outside in hierarchy" }),
+  ).toBeNull();
+});
+
+it("keeps a committed build loading through parent and graph reads before enabling another hierarchy action", async () => {
+  const { calls, fetcher } = mockReads();
+  const original = fetcher.getMockImplementation()!;
+  let finishParent!: () => void;
+  let finishGraph!: () => void;
+  let holdGraph = false;
+  const changed = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finishParent = resolve;
+      }),
+  );
+  fetcher.mockImplementation(async (url, init) => {
+    const fn = JSON.parse(String(init.body)).program.function;
+    if (holdGraph && fn === "metadata.relationship.list")
+      return new Promise<Response>((resolve) => {
+        finishGraph = async () => resolve(await original(url, init));
+      });
+    return original(url, init);
+  });
+  render(
+    <MetadataRelationships
+      app={app}
+      catalog={catalog}
+      dimensionId="Account"
+      members={members}
+      metadataRevision={46}
+      mode="tree"
+      selectedMemberId="Isolated"
+      onChanged={changed}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled(),
+  );
+  holdGraph = true;
+  fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  expect(screen.getByText("Loading hierarchy members…")).toBeVisible();
+  expect(
+    screen.queryByText(/Hierarchy members unavailable/),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Build hierarchy" }),
+  ).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Add placement…" })).toBeDisabled();
+  expect(
+    screen.getByRole("group", { name: "Metadata Tree View" }),
+  ).toHaveAttribute("aria-busy", "true");
+  expect(
+    screen.queryByRole("tree", { name: "Hierarchy" }),
+  ).not.toBeInTheDocument();
+  await act(async () => finishParent());
+  await waitFor(() => expect(finishGraph).toBeTypeOf("function"));
+  expect(screen.getByText("Loading hierarchy members…")).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Build hierarchy" }),
+  ).toBeDisabled();
+  await act(async () => finishGraph());
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled(),
+  );
+  expect(screen.getByRole("tree", { name: "Hierarchy" })).toBeVisible();
+  expect(
+    screen.getByRole("group", { name: "Metadata Tree View" }),
+  ).toHaveAttribute("aria-busy", "false");
+  expect(
+    calls.filter((c) => c.program.function === "metadata.hierarchy.build"),
+  ).toHaveLength(1);
+});
+
+it.each(["parent", "graph"])(
+  "ends post-build loading on a failed %s read without replaying the build",
+  async (failedStage) => {
+    const { calls, fetcher } = mockReads();
+    const original = fetcher.getMockImplementation()!;
+    let fail = false;
+    const changed = vi.fn(async () => {
+      fail = true;
+      if (failedStage === "parent") throw new Error("Model unavailable");
+    });
+    fetcher.mockImplementation(async (url, init) => {
+      if (
+        fail &&
+        JSON.parse(String(init.body)).program.function ===
+          "metadata.relationship.list"
+      )
+        return Response.json(
+          {
+            code: "READ_UNAVAILABLE",
+            message: "Current hierarchy read failed",
+          },
+          { status: 503 },
+        );
+      return original(url, init);
+    });
+    render(
+      <MetadataRelationships
+        app={app}
+        catalog={catalog}
+        dimensionId="Account"
+        members={members}
+        metadataRevision={46}
+        mode="tree"
+        onChanged={changed}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Build hierarchy" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
+    await screen.findByRole("alert");
+    expect(screen.getByText(/Hierarchy members unavailable/)).toBeVisible();
+    expect(
+      screen.queryByText("Loading hierarchy members…"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("tree", { name: "Hierarchy" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: "Metadata Tree View" }),
+    ).toHaveAttribute("aria-busy", "false");
+    expect(
+      calls.filter((c) => c.program.function === "metadata.hierarchy.build"),
+    ).toHaveLength(1);
+    fail = false;
+    changed.mockImplementation(async () => {});
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry hierarchy read" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Build hierarchy" }),
+      ).toBeEnabled(),
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("tree", { name: "Hierarchy" })).toBeVisible();
+    expect(
+      calls.filter((c) => c.program.function === "metadata.hierarchy.build"),
+    ).toHaveLength(1);
+  },
+);
+
+it.each(["resolve", "reject"])(
+  "ignores a previous hierarchy's parent refresh when it later %ss",
+  async (outcome) => {
+    const { calls } = mockReads();
+    let finish!: () => void;
+    const changed = vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          finish = () =>
+            outcome === "resolve"
+              ? resolve()
+              : reject(new Error("Old hierarchy read failed"));
+        }),
+    );
+    const props = {
+      app,
+      catalog,
+      dimensionId: "Account",
+      members,
+      metadataRevision: 46,
+      mode: "tree" as const,
+      onChanged: changed,
+    };
+    const view = render(
+      <MetadataRelationships {...props} hierarchyId="H_DEFAULT" />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Build hierarchy" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
+    await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+    view.rerender(<MetadataRelationships {...props} hierarchyId="H_ALT" />);
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Build hierarchy" }),
+      ).toBeEnabled(),
+    );
+    const reads = calls.length;
+    await act(async () => finish());
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("group", { name: "Metadata Tree View" }),
+    ).toHaveAttribute("aria-busy", "false");
+    expect(calls).toHaveLength(reads);
+  },
+);
+
+it("does not let a read started before build confirmation republish its hierarchy snapshot", async () => {
+  const { calls, fetcher } = mockReads();
+  const original = fetcher.getMockImplementation()!;
+  let finishBuild!: () => void;
+  let finishOldRead!: () => void;
+  let finishParent!: () => void;
+  let holdReads = true;
+  let revision = 46;
+  const changed = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finishParent = resolve;
+      }),
+  );
+  fetcher.mockImplementation(async (url, init) => {
+    const body = JSON.parse(String(init.body));
+    const fn = body.program.function;
+    if (fn === "metadata.hierarchy.build")
+      return new Promise<Response>((resolve) => {
+        finishBuild = async () => resolve(await original(url, init));
+      });
+    const readRevision = revision;
+    const read = async () => {
+      const source = await original(url, init);
+      const value = await source.json();
+      if (readRevision === 47) value.result.metadataRevision = 47;
+      return Response.json(value);
+    };
+    if (holdReads && revision === 47 && fn === "metadata.relationship.list")
+      return new Promise<Response>((resolve) => {
+        finishOldRead = async () => resolve(await read());
+      });
+    return read();
+  });
+  const props = {
+    app,
+    catalog,
+    dimensionId: "Account",
+    members,
+    mode: "tree" as const,
+    onChanged: changed,
+  };
+  const view = render(
+    <MetadataRelationships {...props} metadataRevision={46} />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Build hierarchy" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Build hierarchy" }));
+  await waitFor(() => expect(finishBuild).toBeTypeOf("function"));
+  revision = 47;
+  view.rerender(<MetadataRelationships {...props} metadataRevision={47} />);
+  await waitFor(() => expect(finishOldRead).toBeTypeOf("function"));
+  await act(async () => finishBuild());
+  await waitFor(() => expect(changed).toHaveBeenCalledOnce());
+  await act(async () => finishOldRead());
+  expect(screen.getByText("Loading hierarchy members…")).toBeVisible();
+  expect(
+    screen.queryByRole("tree", { name: "Hierarchy" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Build hierarchy" }),
+  ).toBeDisabled();
+  holdReads = false;
+  await act(async () => finishParent());
+  await waitFor(() =>
+    expect(screen.getByRole("tree", { name: "Hierarchy" })).toBeVisible(),
+  );
+  expect(
+    screen.queryByText("Loading hierarchy members…"),
+  ).not.toBeInTheDocument();
+  expect(
+    calls.filter((c) => c.program.function === "metadata.hierarchy.build"),
+  ).toHaveLength(1);
 });

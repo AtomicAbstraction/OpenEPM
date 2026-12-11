@@ -1,4 +1,20 @@
+import {
+  readWorkflowWorklistPage,
+  type WorkflowWorkItem,
+} from "./workflow-worklist";
+import { recordedTimestampLabel } from "./workflow-display";
+import { ScheduleReturnBar } from "./ScheduleReturnBar";
+import { WorkflowReturnBar } from "./WorkflowReturnBar";
+import {
+  continuingWorkFocus,
+  pendingWorkOperation,
+  workReturn,
+} from "./work-navigation";
 import { Breadcrumbs } from "./Breadcrumbs";
+import { ViewMemoryProvider } from "./view-memory";
+import { RefreshFocusProvider, useRefreshFocus } from "./refresh-focus";
+import { ViewActions } from "./ViewActions";
+import brandMark from "./brand-mark.svg?inline";
 import type { BreadcrumbItem } from "./Breadcrumbs";
 import { ApplicationDecisions } from "./ApplicationDecisions";
 import {
@@ -29,9 +45,19 @@ import type {
   SessionIdentity,
 } from "./types";
 import { applicationRoleLabel } from "./types";
-import { mergeTaskListPage, taskListBody } from "./task-list";
+import {
+  mergeTaskListPage,
+  taskListBody,
+  taskFunctionLabel,
+  taskStatusLabel,
+} from "./task-list";
 import type { TaskListPage, TaskListRow } from "./task-list";
-import { GlobalSearch, HelpPanel, Notifications } from "./GlobalPanels";
+import {
+  ApplicationContextPanel,
+  GlobalSearch,
+  HelpPanel,
+  Notifications,
+} from "./GlobalPanels";
 import { outcomeAuthorityKey } from "./ReceiptInspector";
 import { Applications } from "./Applications";
 import type { CreatedApplication } from "./Applications";
@@ -41,7 +67,10 @@ import {
   setBrowserLifecycle,
   subscribeBrowserLifecycle,
 } from "./browser-lifecycle";
-import type { BrowserLifecycleSnapshot } from "./browser-lifecycle";
+import type {
+  BrowserLifecycleSnapshot,
+  BrowserRevalidationOptions,
+} from "./browser-lifecycle";
 import {
   canPreserveUnsavedWork,
   discardUnsavedWork,
@@ -50,7 +79,11 @@ import {
   unsavedWorkSnapshot,
 } from "./unsaved-work";
 import type { UnsavedWorkItem } from "./unsaved-work";
+import { describeDiscard, type DiscardDestination } from "./discard-prompt";
+import { WorkspaceInteractionContext } from "./workspace-interaction";
 import { resolveWorkflowDestination } from "./workflow-destination";
+import { workflowViewPresentation } from "./workflow-view";
+import { defaultSavedViewReadSemantics } from "./grid-read-contract";
 import {
   parseReferenceHandoff,
   referenceDestination,
@@ -62,19 +95,35 @@ import type {
   ResolvedReferenceContext,
   SavedViewContext,
 } from "./reference-handoff";
-import { MetadataNavigation } from "./MetadataNavigation";
+import {
+  canReadApplicationDecisions,
+  applicationDestinations,
+  applicationNavigationGroups,
+  applicationPages,
+  destinationFor,
+  nestedApplicationTargets,
+  pageTitle,
+  primary,
+  type Page,
+} from "./application-navigation";
 import {
   metadataSectionLabels,
   readMetadataDestination,
+  metadataRouteIdentifier,
   writeMetadataDestination,
 } from "./metadata-navigation";
 import {
   firstSecuritySection,
   ruleSectionsFor,
+  securitySectionsFor,
   resolveWorkspaceSection,
   workspaceSections,
 } from "./workspace-navigation";
 import type { WorkspaceArea } from "./workspace-navigation";
+import {
+  AdministrationWorkspaceLayout,
+  type AdministrationDestination,
+} from "./AdministrationWorkspaceLayout";
 import { UiIcon } from "./UiIcon";
 import "./focused-workspaces.css";
 import type {
@@ -113,28 +162,16 @@ const ServerAdministration = lazy(() =>
   })),
 );
 
-type Page =
-  | "home"
-  | "applications"
-  | "work"
-  | "server"
-  | "overview"
-  | "grid"
-  | "data"
-  | "metadata"
-  | "lists"
-  | "rules"
-  | "flows"
-  | "tasks"
-  | "monitor"
-  | "security"
-  | "administration";
-
 type WorkFocus = {
   referenceHandoff?: ReferenceHandoff;
   handoffError?: string;
   taskId?: string;
+  calculationRunId?: string;
   returnTaskId?: string;
+  pendingTaskId?: string;
+  listDimensionId?: string;
+  memberListId?: string;
+  memberListReturnView?: SavedViewContext;
   section?: string;
   workspaceId?: string;
   applicationId?: string;
@@ -144,10 +181,15 @@ type WorkFocus = {
   hierarchyId?: string;
   relationshipId?: string;
   assignmentId?: string;
+  accessPersonId?: string;
+  accessGrantId?: string;
+  accessAssignmentId?: string;
+  returnAccessPersonId?: string;
   occurrenceId?: string;
   activityId?: string;
   viewId?: string;
   viewDigest?: string;
+  ruleId?: string;
   artifactKind?:
     | "ApplicationRule"
     | "CalculatedMember"
@@ -178,11 +220,31 @@ export function presentationRouteHash(
     ["users", "groups", "membership"].includes(focus.section || "")
   )
     query.set("section", focus.section!);
+  if ((page === "work" || page === "tasks") && focus.section === "decisions")
+    query.set("section", "decisions");
+  if (page === "applications" && focus.section === "workspace")
+    query.set("section", "workspace");
   if (page === "applications" && focus.workspaceId)
     query.set("workspace", focus.workspaceId);
   if (focus.workspaceId && focus.applicationId) {
     query.set("workspace", focus.workspaceId);
     query.set("application", focus.applicationId);
+  }
+  if (page === "lists" && focus.listDimensionId)
+    query.set("listDimension", focus.listDimensionId);
+  if (page === "lists" && artifactRouteIdentifier(focus.memberListId))
+    query.set("memberList", focus.memberListId!);
+  if (page === "lists" && focus.memberListReturnView) {
+    const view = focus.memberListReturnView;
+    if (
+      artifactRouteIdentifier(view.viewId) &&
+      /^[0-9a-f]{64}$/.test(view.viewDigest) &&
+      ["own", "stored"].includes(view.analyticalRead.semantics)
+    ) {
+      query.set("returnView", view.viewId);
+      query.set("returnViewDigest", view.viewDigest);
+      query.set("returnRead", view.analyticalRead.semantics);
+    }
   }
   if (page === "metadata")
     writeMetadataDestination(query, {
@@ -196,13 +258,48 @@ export function presentationRouteHash(
     query.set("occurrence", focus.occurrenceId);
     if (focus.activityId) query.set("activity", focus.activityId);
   }
-  if (page === "monitor" && focus.taskId) query.set("task", focus.taskId);
-  if (page !== "monitor" && focus.returnTaskId)
-    query.set("returnTask", focus.returnTaskId);
+  if (page === "monitor") {
+    if (focus.section === "calculations" || focus.calculationRunId) {
+      query.set("section", "calculations");
+      if (
+        focus.calculationRunId &&
+        /^[a-f0-9]{32}$/.test(focus.calculationRunId)
+      )
+        query.set("run", focus.calculationRunId);
+    } else {
+      if (focus.section === "changes") query.set("section", "changes");
+      if (focus.taskId) query.set("task", focus.taskId);
+    }
+  }
+  if (page === "security") {
+    if (focus.section === "effective-access" && focus.accessPersonId)
+      query.set("accessPerson", focus.accessPersonId);
+    if (focus.section === "assignments") {
+      if (focus.accessAssignmentId)
+        query.set("accessAssignment", focus.accessAssignmentId);
+    }
+    if (focus.section === "security" || focus.section === "groups") {
+      if (focus.accessGrantId) query.set("accessGrant", focus.accessGrantId);
+    }
+    if (["assignments", "security", "groups"].includes(focus.section || "")) {
+      if (focus.returnAccessPersonId)
+        query.set("returnAccessPerson", focus.returnAccessPersonId);
+    }
+  }
+  if (focus.returnTaskId) query.set("returnTask", focus.returnTaskId);
+  if (focus.pendingTaskId) query.set("pendingTask", focus.pendingTaskId);
   if (page === "grid" && focus.viewId && focus.viewDigest) {
     query.set("view", focus.viewId);
     query.set("viewDigest", focus.viewDigest);
   }
+  if (
+    page === "rules" &&
+    resolveWorkspaceSection(page, focus.section, focus.artifactKind) ===
+      "rules" &&
+    !focus.artifactKind &&
+    artifactRouteIdentifier(focus.ruleId)
+  )
+    query.set("rule", focus.ruleId!);
   if (
     page === "rules" &&
     focus.artifactKind &&
@@ -230,34 +327,10 @@ export function presentationRouteHash(
   return `#/${page}/${applicationIndex}${query.size ? `?${query}` : ""}`;
 }
 
-const primary: { id: Page; label: string; icon: string }[] = [
-  { id: "home", label: "Home", icon: "⌂" },
-  { id: "applications", label: "Applications", icon: "◇" },
-  { id: "work", label: "My Work", icon: "✓" },
-  { id: "server", label: "Server Administration", icon: "⚙" },
-];
-const applicationPages: { id: Page; label: string }[] = [
-  { id: "overview", label: "Overview" },
-  { id: "grid", label: "Grid" },
-  { id: "data", label: "Data" },
-  { id: "metadata", label: "Metadata" },
-  { id: "lists", label: "Member Lists" },
-  { id: "rules", label: "Rules" },
-  { id: "flows", label: "Flows" },
-  { id: "tasks", label: "Tasks" },
-  { id: "monitor", label: "Monitor" },
-  { id: "security", label: "Users & Security" },
-  { id: "administration", label: "Administration" },
-];
+function lifecycleBlocksWorkspace(state: BrowserLifecycleSnapshot["state"]) {
+  return ["expired", "offline", "unavailable", "revalidating"].includes(state);
+}
 
-const navigationGroups = [
-  {
-    label: "Work with data",
-    pages: ["overview", "grid", "data", "flows", "monitor"],
-  },
-  { label: "Design the model", pages: ["metadata", "rules"] },
-  { label: "Manage access", pages: ["security", "administration"] },
-];
 function isWorkspaceArea(page: Page): page is WorkspaceArea {
   return Object.hasOwn(workspaceSections, page);
 }
@@ -268,9 +341,28 @@ function applicationScopedPage(page: Page) {
 export function applicationPageVisible(
   page: Page,
   catalog: ApplicationCatalog | null,
+  section?: string,
 ) {
+  if ((page === "work" || page === "tasks") && section === "decisions")
+    return canReadApplicationDecisions(catalog?.functions || {});
+  if (page === "work")
+    return Boolean(catalog?.functions["application.workflow.worklist"]);
+  if (page === "flows") {
+    const functions = catalog?.functions || {};
+    return Boolean(
+      functions["application.workflow.worklist"] ||
+        functions["application.workflow.occurrence.read"] ||
+        (functions["application.workflow.list"] &&
+          functions["application.workflow.read"] &&
+          functions["application.workflow.occurrence.start"]),
+    );
+  }
   if (page === "security")
     return Boolean(catalog && firstSecuritySection(catalog.functions));
+  if (page === "lists")
+    return Boolean(catalog?.functions["metadata.member_list.list"]);
+  if (page === "rules")
+    return Boolean(catalog && ruleSectionsFor(catalog.functions).length);
   if (catalog?.applicationAccess.authorizationModel === "group_assignments") {
     let prefixes: string[];
     if (isWorkspaceArea(page)) {
@@ -278,19 +370,28 @@ export function applicationPageVisible(
     } else if (page === "metadata") {
       prefixes = [
         "metadata.dimension.",
+        "metadata.classification.",
         "metadata.member.",
         "metadata.hierarchy.",
       ];
     } else if (page === "grid") {
-      prefixes = ["facts.cube.", "facts.generic.table.list", "facts.cell."];
-    } else if (page === "flows") {
-      prefixes = [
-        "application.workflow.",
-        "application.assignment.",
-        "application.decision.",
-      ];
+      if (
+        catalog.functions["grid.definition.list"] &&
+        catalog.functions["grid.definition.read"]
+      )
+        return true;
+      prefixes = ["facts.cube.", "facts.cell."];
     } else if (page === "monitor") {
-      return Boolean(catalog.ownedJobOperations?.includes("events"));
+      const calculations = Boolean(
+        catalog.functions["application.rule.run.list"] &&
+          catalog.functions["application.rule.run.read"],
+      );
+      const changes = Boolean(catalog.ownedJobOperations?.includes("list"));
+      return section === "calculations"
+        ? calculations
+        : section === "changes"
+          ? changes
+          : calculations || changes;
     } else if (page === "tasks") {
       return false;
     } else {
@@ -305,9 +406,23 @@ export function applicationPageVisible(
       catalog?.applicationAccess.role === "Administrator" ||
         catalog?.applicationAccess.workspaceAdministrator,
     );
-  if (["metadata", "lists", "rules"].includes(page))
+  if (page === "metadata")
     return Boolean(catalog && catalog.applicationAccess.role !== "Reader");
   return true;
+}
+
+export function applicationDestinationTarget(
+  pages: readonly Page[],
+  catalog: ApplicationCatalog | null,
+): { target: Page; section?: string } | undefined {
+  if (!catalog) return;
+  const target = pages.find((page) => applicationPageVisible(page, catalog));
+  if (target) return { target };
+  if (
+    pages.includes("work") &&
+    applicationPageVisible("work", catalog, "decisions")
+  )
+    return { target: "work", section: "decisions" };
 }
 
 export function shareableViewUrl(
@@ -343,6 +458,7 @@ export function editableShortcutTarget(target: EventTarget | null) {
 }
 
 const pageIds = new Set<Page>([
+  "tasks",
   ...primary.map((item) => item.id),
   ...applicationPages.map((item) => item.id),
 ]);
@@ -418,7 +534,18 @@ export function readPresentationRoute() {
                 query.get("section") || "",
               )
             ? query.get("section")!
-            : undefined,
+            : (candidate === "work" || candidate === "tasks") &&
+                query.get("section") === "decisions"
+              ? "decisions"
+              : candidate === "applications" &&
+                  query.get("section") === "workspace"
+                ? "workspace"
+                : candidate === "monitor" &&
+                    ["calculations", "changes"].includes(
+                      query.get("section") || "",
+                    )
+                  ? query.get("section")!
+                  : undefined,
       workspaceId: query.get("workspace") || undefined,
       applicationId: query.get("application") || undefined,
       ...(candidate === "metadata"
@@ -431,10 +558,86 @@ export function readPresentationRoute() {
           }
         : {}),
       assignmentId: query.get("assignment") || undefined,
-      taskId: query.get("task") || undefined,
+      ...(candidate === "security"
+        ? {
+            accessPersonId:
+              query.get("section") === "effective-access"
+                ? query.get("accessPerson") || undefined
+                : undefined,
+            accessAssignmentId:
+              query.get("section") === "assignments"
+                ? query.get("accessAssignment") || undefined
+                : undefined,
+            accessGrantId: ["security", "groups"].includes(
+              query.get("section") || "",
+            )
+              ? query.get("accessGrant") || undefined
+              : undefined,
+            returnAccessPersonId: [
+              "assignments",
+              "security",
+              "groups",
+            ].includes(query.get("section") || "")
+              ? query.get("returnAccessPerson") || undefined
+              : undefined,
+          }
+        : {}),
+      listDimensionId:
+        candidate === "lists"
+          ? metadataRouteIdentifier(query.get("listDimension"))
+          : undefined,
+      memberListId:
+        candidate === "lists" && query.getAll("memberList").length === 1
+          ? artifactRouteIdentifier(query.get("memberList"))
+          : undefined,
+      memberListReturnView:
+        candidate === "lists" &&
+        ["returnView", "returnViewDigest", "returnRead"].every(
+          (key) => query.getAll(key).length === 1,
+        ) &&
+        artifactRouteIdentifier(query.get("returnView")) &&
+        /^[0-9a-f]{64}$/.test(query.get("returnViewDigest") || "") &&
+        ["own", "stored"].includes(query.get("returnRead") || "")
+          ? {
+              viewId: query.get("returnView")!,
+              viewDigest: query.get("returnViewDigest")!,
+              analyticalRead: {
+                semantics: query.get("returnRead") as "own" | "stored",
+              },
+            }
+          : undefined,
+      taskId:
+        candidate === "monitor" && query.get("section") === "calculations"
+          ? undefined
+          : query.get("task") || undefined,
+      calculationRunId:
+        candidate === "monitor" &&
+        query.get("section") === "calculations" &&
+        /^[a-f0-9]{32}$/.test(query.get("run") || "")
+          ? query.get("run")!
+          : undefined,
       returnTaskId: query.get("returnTask") || undefined,
+      pendingTaskId:
+        query.get("pendingTask")?.trim() &&
+        /^[^\u0000-\u001f\u007f]{1,500}$/.test(query.get("pendingTask")!)
+          ? query.get("pendingTask")!
+          : undefined,
       viewId: query.get("view") || undefined,
       viewDigest,
+      ruleId:
+        candidate === "rules" &&
+        resolveWorkspaceSection("rules", query.get("section") || undefined) ===
+          "rules" &&
+        query.getAll("rule").length === 1 &&
+        ![
+          "artifactKind",
+          "artifactId",
+          "artifactStateToken",
+          "artifactDigest",
+          "artifactVersion",
+        ].some((key) => query.has(key))
+          ? artifactRouteIdentifier(query.get("rule"))
+          : undefined,
       artifactKind:
         artifactKind === "ApplicationRule" ||
         artifactKind === "CalculatedMember" ||
@@ -442,11 +645,7 @@ export function readPresentationRoute() {
         artifactKind === "ApplicationSchedule"
           ? artifactKind
           : undefined,
-      artifactId: /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(
-        query.get("artifactId") || "",
-      )
-        ? query.get("artifactId") || undefined
-        : undefined,
+      artifactId: artifactRouteIdentifier(query.get("artifactId")),
       artifactVersion:
         Number.isSafeInteger(rawArtifactVersion) && rawArtifactVersion > 0
           ? rawArtifactVersion
@@ -467,6 +666,12 @@ export function readPresentationRoute() {
 
 function initials(value?: string) {
   return (value || "?").slice(0, 1).toLocaleUpperCase();
+}
+
+function artifactRouteIdentifier(value: string | null | undefined) {
+  return value && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(value)
+    ? value
+    : undefined;
 }
 
 function sessionIdentityKey(identity: SessionIdentity | null) {
@@ -536,6 +741,9 @@ function validateApplicationCatalog(value: ApplicationCatalog) {
     (value.accessContext !== undefined &&
       (typeof value.accessContext !== "string" ||
         !/^[0-9a-f]{64}$/.test(value.accessContext))) ||
+    (value.metadataReadContext !== undefined &&
+      (typeof value.metadataReadContext !== "string" ||
+        !/^[0-9a-f]{64}$/.test(value.metadataReadContext))) ||
     !value.functions ||
     typeof value.functions !== "object" ||
     Array.isArray(value.functions) ||
@@ -558,11 +766,7 @@ function validateApplicationCatalog(value: ApplicationCatalog) {
 
 function AppIcon() {
   return (
-    <span className="brand-mark" aria-hidden="true">
-      <i />
-      <i />
-      <i />
-    </span>
+    <img className="brand-mark" src={brandMark} alt="" aria-hidden="true" />
   );
 }
 
@@ -588,6 +792,7 @@ export function App() {
   const [catalogCheck, setCatalogCheck] = useState<{
     scope: string;
     request: AbortController;
+    blocking: boolean;
   } | null>(null);
   const [platformAccess, setPlatformAccess] = useState<PlatformAccess | null>(
     null,
@@ -627,11 +832,30 @@ export function App() {
   const routeDestinationFocus = useRef(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
-  const workspaceModalOpen = searchOpen || helpOpen;
+  const [applicationDetailsRoute, setApplicationDetailsRoute] = useState<
+    string | null
+  >(null);
+  const applicationDetailsButton = useRef<HTMLButtonElement | null>(null);
+  const applicationDetailsReturn = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [browserLifecycle, setBrowserLifecycleState] =
     useState<BrowserLifecycleSnapshot>(browserLifecycleSnapshot);
+  const [directorySessionOutcome, setDirectorySessionOutcome] = useState<{
+    owner: string;
+    title: string;
+  } | null>(null);
+  const onSessionEndedAfterDirectoryChange = useCallback(
+    (title: string) => {
+      if (
+        identityRef.current &&
+        sessionIdentityKey(identityRef.current) === identityKey &&
+        browserLifecycleSnapshot().state === "expired"
+      )
+        setDirectorySessionOutcome({ owner: identityKey, title });
+    },
+    [identityKey],
+  );
   const [unsavedWork, setUnsavedWorkState] =
     useState<UnsavedWorkItem[]>(unsavedWorkSnapshot);
   const [discardPromptOpen, setDiscardPromptOpen] = useState(false);
@@ -655,6 +879,11 @@ export function App() {
   const runtimeBuild = useRef<string | null>(null);
   const pendingTransition = useRef<null | (() => void)>(null);
   const pendingAbandonRecovery = useRef(false);
+  const pendingDiscardDestination = useRef<DiscardDestination>("continue");
+  const discardPrompt = describeDiscard(
+    unsavedWork,
+    pendingDiscardDestination.current,
+  );
   const routeHistoryIndex = useRef(
     Number.isSafeInteger(window.history.state?.openEpmNavigationIndex)
       ? (window.history.state.openEpmNavigationIndex as number)
@@ -692,7 +921,8 @@ export function App() {
   const currentCatalog =
     catalogSnapshot?.scope === catalogScope ? catalogSnapshot.value : null;
   const workspaceUnavailable = Boolean(
-    currentCatalog && !applicationPageVisible(page, currentCatalog),
+    currentCatalog &&
+      !applicationPageVisible(page, currentCatalog, workFocus.section),
   );
   const referenceRoute = JSON.stringify([
     catalogScope,
@@ -746,6 +976,47 @@ export function App() {
     },
     [onReferenceContextChange],
   );
+  const onSavedView = useCallback(
+    (view: Pick<SavedViewContext, "viewId" | "analyticalRead">) => {
+      if (
+        activeReferenceScope.current !== referenceScope ||
+        page !== "grid" ||
+        !app ||
+        (workFocus.viewId && workFocus.viewId !== view.viewId)
+      )
+        return false;
+      // Canonicalize only the editor's confirmed, adopted save. Preserve the
+      // work return even when New/Save as left the original saved target.
+      const handoff: ReferenceHandoff = workFocus.referenceHandoff
+        ? {
+            ...workFocus.referenceHandoff,
+            target: { kind: "savedView", viewId: view.viewId },
+            observed: {},
+            analyticalRead: view.analyticalRead,
+          }
+        : {
+            format: "openepm.reference-handoff/v1",
+            scope: {
+              workspaceId: app.workspaceId,
+              applicationId: app.applicationId,
+            },
+            origin: workReturn(workFocus),
+            target: { kind: "savedView", viewId: view.viewId },
+            observed: {},
+            analyticalRead: view.analyticalRead,
+            returnTo: workReturn(workFocus),
+            pendingOperation: pendingWorkOperation(workFocus),
+          };
+      const destination = referenceDestination(handoff);
+      setWorkFocus({
+        ...handoff.scope,
+        ...destination.focus,
+        referenceHandoff: handoff,
+      });
+      return true;
+    },
+    [referenceScope, page, workFocus, app],
+  );
   const onTaskContextChange = useCallback(
     (taskId: string | null) => {
       onReferenceContextChange(
@@ -769,6 +1040,8 @@ export function App() {
     if (workspaceUnavailable)
       setResolvedReference({ scope: "", context: null });
   }, [workspaceUnavailable]);
+  const returnWork = workReturn(workFocus);
+  const referencedOperation = pendingWorkOperation(workFocus);
   const currentReference = useMemo(() => {
     if (!app || !currentReferenceContext) return null;
     const incoming = workFocus.referenceHandoff;
@@ -794,7 +1067,7 @@ export function App() {
         },
         origin: incoming?.origin || taskOrigin || workflowOrigin,
         returnTo: incoming?.returnTo || taskOrigin || workflowOrigin,
-        pendingOperation: incoming?.pendingOperation || null,
+        pendingOperation: pendingWorkOperation(workFocus),
         ...currentReferenceContext,
       });
     } catch {
@@ -811,12 +1084,9 @@ export function App() {
   const activeCatalogScope = useRef(catalogScope);
   activeCatalogScope.current = catalogScope;
   const shell = useRef<HTMLDivElement>(null);
-  const catalogCheckRoute = useRef(referenceRoute);
-  catalogCheckRoute.current = referenceRoute;
-  const catalogCheckFocus = useRef<{
-    element: HTMLElement;
-    route: string;
-  } | null>(null);
+  const recoveryDialog = useRef<HTMLDialogElement>(null);
+  const mainContent = useRef<HTMLElement>(null);
+  const refreshFocus = useRefreshFocus();
   const catalogVisit = useRef<{
     latest: {
       controller: AbortController;
@@ -831,14 +1101,18 @@ export function App() {
     setCatalogSnapshot(null);
     setCatalogError(null);
     setCatalogCheck(null);
-    catalogCheckFocus.current = null;
+    refreshFocus.cancel();
     return () => {
       catalogVisit.current = null;
       visit.latest?.controller.abort();
     };
   }, [catalogScope]);
   const refreshApplicationCatalog = useCallback(
-    async (signal?: AbortSignal) => {
+    async (
+      signal?: AbortSignal,
+      background = false,
+      onPublish?: (catalog: ApplicationCatalog) => void,
+    ) => {
       if (!app)
         throw new Error("Select an application before refreshing its context.");
       const requestedScope = catalogScope;
@@ -855,13 +1129,15 @@ export function App() {
       };
       assertVisit();
       const request = new AbortController();
-      const focused = document.activeElement;
-      if (focused instanceof HTMLElement && shell.current?.contains(focused))
-        catalogCheckFocus.current = {
-          element: focused,
-          route: catalogCheckRoute.current,
-        };
-      setCatalogCheck({ scope: requestedScope, request });
+      if (!background) refreshFocus.capture();
+      setCatalogCheck((current) => ({
+        scope: requestedScope,
+        request,
+        // A background check cannot reopen an explicit, still pending check.
+        blocking:
+          !background ||
+          Boolean(current?.scope === requestedScope && current.blocking),
+      }));
       const abort = () => request.abort();
       signal?.addEventListener("abort", abort, { once: true });
       setCatalogError((previous) =>
@@ -881,7 +1157,20 @@ export function App() {
             await readCatalog(scope, request.signal),
           );
           assertRequest();
-          setCatalogSnapshot({ scope: requestedScope, value });
+          refreshFocus.capture(true);
+          setCatalogSnapshot((previous) =>
+            // Authority was freshly checked above. Preserve the object only
+            // when the entire validated response is unchanged, so workspaces
+            // do not discard their loaded data during a healthy idle check.
+            previous?.scope === requestedScope &&
+            JSON.stringify(previous.value) === JSON.stringify(value)
+              ? previous
+              : { scope: requestedScope, value },
+          );
+          // Publish matching workspace data in the same synchronous update.
+          // Only this current request may invoke the callback; overtaken reads
+          // follow the latest result without publishing their staged records.
+          onPublish?.(value);
           setCatalogError(null);
           return value;
         } catch (reason: unknown) {
@@ -889,7 +1178,10 @@ export function App() {
           if (reason instanceof DOMException && reason.name === "AbortError")
             throw reason;
           const denied = isApplicationAccessDenied(reason);
-          if (denied) setCatalogSnapshot(null);
+          if (denied) {
+            refreshFocus.cancel();
+            setCatalogSnapshot(null);
+          }
           setCatalogError({
             scope: requestedScope,
             denied,
@@ -925,7 +1217,7 @@ export function App() {
         observed = visit.latest;
       }
     },
-    [app?.workspaceId, app?.applicationId, catalogScope],
+    [app?.workspaceId, app?.applicationId, catalogScope, refreshFocus],
   );
   const currentCatalogRefresh = useRef<typeof refreshApplicationCatalog | null>(
     null,
@@ -951,6 +1243,7 @@ export function App() {
   const checkingApplicationCatalog = Boolean(
     applicationScopedPage(page) &&
       currentCatalog &&
+      catalogCheck?.blocking &&
       catalogCheck?.scope === catalogScope,
   );
   const catalogRefreshFailed = Boolean(
@@ -963,9 +1256,41 @@ export function App() {
     Boolean(pendingIdentity) ||
     checkingApplicationCatalog ||
     catalogRefreshFailed ||
-    ["expired", "offline", "unavailable", "revalidating"].includes(
-      browserLifecycle.state,
-    );
+    lifecycleBlocksWorkspace(browserLifecycle.state);
+  const applicationDetailsOpen =
+    Boolean(app) && !blocked && applicationDetailsRoute === referenceRoute;
+  const workspaceModalOpen = searchOpen || helpOpen || applicationDetailsOpen;
+  refreshFocus.configure({
+    scope: catalogScope,
+    route: referenceRoute,
+    root: shell,
+    fallback: mainContent,
+    blockingRoot: recoveryDialog,
+    ready:
+      !blocked && !catalogCheck && !workspaceModalOpen && !discardPromptOpen,
+  });
+  useEffect(() => {
+    setApplicationDetailsRoute(null);
+  }, [blocked, referenceRoute]);
+  useLayoutEffect(() => {
+    if (applicationDetailsOpen || !applicationDetailsReturn.current) return;
+    const sameRoute = applicationDetailsReturn.current === referenceRoute;
+    applicationDetailsReturn.current = null;
+    if (!blocked && sameRoute) {
+      // CSS can hide the rail before its media-query change event reaches React.
+      const target =
+        collapsed && window.matchMedia?.("(max-width: 650px)").matches
+          ? sidebarToggleRef.current
+          : applicationDetailsButton.current;
+      target?.focus();
+    }
+  }, [
+    applicationDetailsOpen,
+    blocked,
+    referenceRoute,
+    mobileViewport,
+    collapsed,
+  ]);
   const currentCatalogError =
     catalogAccessDenied || awaitingApplicationCatalog || catalogRefreshFailed
       ? ""
@@ -1031,7 +1356,7 @@ export function App() {
       page !== "metadata" ||
       workFocus.dimensionId ||
       !workFocus.metadataSection ||
-      ["dimensions", "reference"].includes(workFocus.metadataSection)
+      ["dimensions", "access", "reference"].includes(workFocus.metadataSection)
     )
       return;
     const first =
@@ -1049,7 +1374,17 @@ export function App() {
     metadataDimensions,
   ]);
 
-  useEffect(() => subscribeBrowserLifecycle(setBrowserLifecycleState), []);
+  useEffect(
+    () =>
+      subscribeBrowserLifecycle((current) => {
+        // Remember focus before the shell becomes inert. Session verification
+        // awaits identity before a catalog check can capture this control.
+        if (lifecycleBlocksWorkspace(current.state)) refreshFocus.capture();
+        setBrowserLifecycleState(current);
+        if (current.state !== "expired") setDirectorySessionOutcome(null);
+      }),
+    [],
+  );
   useEffect(() => subscribeUnsavedWork(setUnsavedWorkState), []);
 
   useEffect(() => {
@@ -1096,7 +1431,14 @@ export function App() {
 
   useEffect(() => {
     let pending: AbortController | undefined;
-    const revalidate = async (broadcast = true) => {
+    const revalidate = async ({
+      background = false,
+      broadcast = true,
+    }: BrowserRevalidationOptions = {}) => {
+      // Timer and focus events must not restart an in-flight session check.
+      if (background && pending) return;
+      const startingState = browserLifecycleSnapshot().state;
+      if (background && startingState !== "authenticated") return;
       pending?.abort();
       const controller = new AbortController();
       pending = controller;
@@ -1107,6 +1449,8 @@ export function App() {
         const previous = identityRef.current;
         const sameIdentity =
           sessionIdentityKey(previous) === sessionIdentityKey(session);
+        if (!sameIdentity && previous)
+          setBrowserLifecycle("revalidating", "identity-changed");
         if (!sameIdentity && previous && unsavedWorkSnapshot().length > 0) {
           setPendingIdentity(session);
           return;
@@ -1116,7 +1460,7 @@ export function App() {
           const requestedScope = activeCatalogScope.current;
           const requestedVisit = catalogVisit.current;
           try {
-            await currentCatalogRefresh.current?.(signal);
+            await currentCatalogRefresh.current?.(signal, background);
           } catch (reason: unknown) {
             signal.throwIfAborted();
             const authorizationDenied = isApplicationAccessDenied(reason);
@@ -1126,7 +1470,11 @@ export function App() {
               (requestedScope !== activeCatalogScope.current ||
                 requestedVisit !== catalogVisit.current);
             if (!authorizationDenied && !changedApplication) {
-              if (browserLifecycleSnapshot().state === "revalidating")
+              if (
+                ["authenticated", "revalidating"].includes(
+                  browserLifecycleSnapshot().state,
+                )
+              )
                 setBrowserLifecycle(
                   "unavailable",
                   "CATALOG_REVALIDATION_FAILED",
@@ -1169,7 +1517,11 @@ export function App() {
         adoptBrowserIdentity(session);
         setIdentity(session);
         setPendingIdentity(null);
-        setBrowserLifecycle("authenticated", undefined, broadcast);
+        setBrowserLifecycle(
+          "authenticated",
+          undefined,
+          broadcast && (!sameIdentity || startingState === "expired"),
+        );
         setError("");
       } catch (reason: unknown) {
         if (
@@ -1177,7 +1529,11 @@ export function App() {
           !(reason instanceof DOMException && reason.name === "AbortError")
         ) {
           const lifecycle = browserLifecycleSnapshot().state;
-          if (lifecycle === "bootstrapping" || lifecycle === "revalidating")
+          if (
+            lifecycle === "bootstrapping" ||
+            lifecycle === "revalidating" ||
+            lifecycle === "authenticated"
+          )
             setBrowserLifecycle(
               "unavailable",
               "SESSION_CONTEXT_REVALIDATION_FAILED",
@@ -1193,7 +1549,7 @@ export function App() {
       }
     };
     const uninstall = installConnectivityLifecycle(
-      (broadcast) => void revalidate(broadcast),
+      (options) => void revalidate(options),
     );
     const cancelBlockedRefresh = subscribeBrowserLifecycle(({ state }) => {
       if (state === "offline" || state === "expired") pending?.abort();
@@ -1333,6 +1689,7 @@ export function App() {
     transition: () => void,
     preserveDrafts = false,
     abandonRecovery = false,
+    destination: DiscardDestination = "continue",
   ) {
     if (
       unsavedWorkSnapshot().length === 0 ||
@@ -1353,6 +1710,7 @@ export function App() {
         : null;
     pendingTransition.current = transition;
     pendingAbandonRecovery.current = abandonRecovery;
+    pendingDiscardDestination.current = destination;
     setDiscardPromptOpen(true);
   }
 
@@ -1403,8 +1761,21 @@ export function App() {
   function navigationDestination(target: Page, focus: WorkFocus = {}) {
     return applicationScopedPage(target) && app
       ? {
+          ...continuingWorkFocus(page, target, app, workFocus, focus),
+          ...(target === "lists" &&
+          page === "metadata" &&
+          workFocus.dimensionId &&
+          !Object.hasOwn(focus, "listDimensionId") &&
+          (!focus.workspaceId || focus.workspaceId === app.workspaceId) &&
+          (!focus.applicationId || focus.applicationId === app.applicationId)
+            ? { listDimensionId: workFocus.dimensionId }
+            : {}),
           ...(target === "grid" &&
           page === "monitor" &&
+          !returnWork &&
+          !workReturn(focus) &&
+          (!focus.workspaceId || focus.workspaceId === app.workspaceId) &&
+          (!focus.applicationId || focus.applicationId === app.applicationId) &&
           currentReferenceContext?.target.kind === "task"
             ? { returnTaskId: currentReferenceContext.target.taskId }
             : {}),
@@ -1415,8 +1786,10 @@ export function App() {
           ...(target === "rules" &&
           !focus.section &&
           !focus.artifactKind &&
-          currentCatalog?.applicationAccess.authorizationModel ===
-            "group_assignments"
+          currentCatalog &&
+          (currentCatalog.applicationAccess.authorizationModel ===
+            "group_assignments" ||
+            currentCatalog.applicationAccess.role === "Reader")
             ? { section: ruleSectionsFor(currentCatalog.functions)[0]?.id }
             : {}),
           workspaceId: focus.workspaceId || app.workspaceId,
@@ -1443,8 +1816,10 @@ export function App() {
       target === page &&
       presentationRouteHash(target, selected, destination) ===
         presentationRouteHash(page, selected, workFocus)
-    )
+    ) {
+      if (window.matchMedia?.("(max-width: 950px)").matches) collapseSidebar();
       return;
+    }
     const transition = () => {
       if (focusDestination) routeDestinationFocus.current = true;
       setAccountOpen(false);
@@ -1459,6 +1834,60 @@ export function App() {
       if (window.matchMedia?.("(max-width: 950px)").matches) collapseSidebar();
     };
     requestTransition(transition, true);
+  }
+
+  function workspaceSectionFocus(section: string): WorkFocus {
+    const origin = workReturn(workFocus);
+    return {
+      ...workFocus,
+      section,
+      // Deliberate section navigation leaves the exact incoming target while
+      // retaining its explicit task/activity return destination.
+      referenceHandoff: undefined,
+      returnTaskId: origin?.kind === "task" ? origin.taskId : undefined,
+      occurrenceId:
+        origin?.kind === "workflowActivity" ? origin.occurrenceId : undefined,
+      activityId:
+        origin?.kind === "workflowActivity" ? origin.activityId : undefined,
+      pendingTaskId: pendingWorkOperation(workFocus)?.taskId,
+      artifactKind: undefined,
+      artifactId: undefined,
+      artifactVersion: undefined,
+      artifactStateToken: undefined,
+      artifactDigest: undefined,
+      ruleId: undefined,
+      memberListId: undefined,
+      memberListReturnView:
+        section === "lists" ? workFocus.memberListReturnView : undefined,
+      accessPersonId: undefined,
+      accessGrantId: undefined,
+      accessAssignmentId: undefined,
+      returnAccessPersonId: undefined,
+    };
+  }
+
+  function navigateWorkspaceSection(section: string) {
+    navigate(page, workspaceSectionFocus(section), true);
+  }
+
+  function navigateRuleLocation(ruleId?: string, replace = false) {
+    const destination = navigationDestination("rules", {
+      ...workspaceSectionFocus("rules"),
+      ruleId,
+    });
+    // Restoring a tab-local selection only canonicalizes the current entry.
+    // Deliberate selection/return uses the existing guarded browser history.
+    if (replace) setWorkFocus(destination);
+    else navigate("rules", destination);
+  }
+
+  function navigateMemberListLocation(memberListId?: string, replace = false) {
+    const destination = navigationDestination("lists", {
+      ...workspaceSectionFocus("lists"),
+      memberListId,
+    });
+    if (replace) setWorkFocus(destination);
+    else navigate("lists", destination);
   }
 
   function navigateMetadata(
@@ -1490,11 +1919,12 @@ export function App() {
       },
       false,
       true,
+      "sign-out",
     );
   }
 
   function reloadRelease() {
-    requestTransition(() => window.location.reload());
+    requestTransition(() => window.location.reload(), false, false, "reload");
   }
 
   useEffect(() => {
@@ -1510,6 +1940,10 @@ export function App() {
     };
     compact?.addEventListener?.("change", adaptCompact);
     mobile?.addEventListener?.("change", adaptMobile);
+    // Zoom or resize can change the viewport after the initial render snapshot
+    // but before these listeners attach. Reconcile after subscribing.
+    if (compact?.matches) collapseSidebar();
+    setMobileViewport(Boolean(mobile?.matches));
     return () => {
       compact?.removeEventListener?.("change", adaptCompact);
       mobile?.removeEventListener?.("change", adaptMobile);
@@ -1532,6 +1966,191 @@ export function App() {
         : [],
     [currentCatalog],
   );
+  const activeDestination = destinationFor(page, workFocus.section);
+  const visibleDestinations = applicationDestinations.flatMap((destination) => {
+    const entry = applicationDestinationTarget(
+      destination.pages,
+      currentCatalog,
+    );
+    return entry ? [{ ...destination, ...entry }] : [];
+  });
+  const navigationGroups = applicationNavigationGroups
+    .map((group) => ({
+      label: group.label,
+      items: group.ids.flatMap((id) =>
+        visibleDestinations.filter((item) => item.id === id),
+      ),
+    }))
+    .filter((group) => group.items.length > 0);
+  const localDestinations: {
+    label: string;
+    target: Page;
+    section?: string;
+    active: boolean;
+  }[] =
+    activeDestination === "work"
+      ? [
+          {
+            label: "My Work",
+            target: "work",
+            active:
+              (page === "work" || page === "tasks") &&
+              workFocus.section !== "decisions",
+          },
+          { label: "Workflows", target: "flows", active: page === "flows" },
+          ...(applicationPageVisible("work", currentCatalog, "decisions")
+            ? [
+                {
+                  label: "Decisions",
+                  target: "work" as Page,
+                  section: "decisions",
+                  active: workFocus.section === "decisions",
+                },
+              ]
+            : []),
+        ]
+      : activeDestination === "metadata"
+        ? [
+            {
+              label: "Dimensions",
+              target: "metadata",
+              active: page === "metadata",
+            },
+            {
+              label: "Member lists",
+              target: "lists",
+              active: page === "lists",
+            },
+          ]
+        : activeDestination === "administration"
+          ? [
+              {
+                label: "Access & policies",
+                target: "security",
+                active: page === "security",
+              },
+              {
+                label: "Application state",
+                target: "administration",
+                active: page === "administration",
+              },
+            ]
+          : activeDestination === "grid"
+            ? [
+                {
+                  label: "Data views",
+                  target: "grid",
+                  active: page === "grid",
+                },
+                ...(Object.keys(currentCatalog?.functions || {}).some((name) =>
+                  name.startsWith("facts.line-detail."),
+                )
+                  ? [
+                      {
+                        label: "Supporting detail",
+                        target: "data" as Page,
+                        section: "detail",
+                        active: page === "data",
+                      },
+                    ]
+                  : []),
+              ]
+            : activeDestination === "monitor"
+              ? [
+                  ...(currentCatalog?.applicationAccess.authorizationModel ===
+                  "group_assignments"
+                    ? [
+                        {
+                          label: "Calculation runs",
+                          target: "monitor" as Page,
+                          section: "calculations",
+                          active:
+                            page === "monitor" &&
+                            (workFocus.section === "calculations" ||
+                              (!workFocus.section &&
+                                !workFocus.taskId &&
+                                Boolean(
+                                  currentCatalog.functions[
+                                    "application.rule.run.list"
+                                  ],
+                                ))),
+                        },
+                        {
+                          label: "Data changes",
+                          target: "monitor" as Page,
+                          section: "changes",
+                          active:
+                            page === "monitor" &&
+                            (workFocus.section === "changes" ||
+                              (!workFocus.section &&
+                                (Boolean(workFocus.taskId) ||
+                                  !currentCatalog.functions[
+                                    "application.rule.run.list"
+                                  ]))),
+                        },
+                      ]
+                    : [
+                        {
+                          label: "Operations",
+                          target: "monitor" as Page,
+                          active: page === "monitor",
+                        },
+                      ]),
+                  {
+                    label: "Transfers",
+                    target: "data",
+                    section: "activity",
+                    active: page === "data",
+                  },
+                ]
+              : [];
+  const permittedLocalDestinations = localDestinations.filter((item) =>
+    applicationPageVisible(item.target, currentCatalog, item.section),
+  );
+  const currentWorkspaceSection = isWorkspaceArea(page)
+    ? resolveWorkspaceSection(page, workFocus.section, workFocus.artifactKind)
+    : undefined;
+  const administrationDestinations: AdministrationDestination[] | undefined =
+    activeDestination === "administration"
+      ? [
+          ...(applicationPageVisible("security", currentCatalog)
+            ? securitySectionsFor(currentCatalog?.functions || {})
+                .filter((item) => item.id !== "reference")
+                .map((item) => ({
+                  label: item.label,
+                  href: navigationHref(
+                    "security",
+                    page === "security"
+                      ? workspaceSectionFocus(item.id)
+                      : { section: item.id },
+                  ),
+                  active:
+                    page === "security" && currentWorkspaceSection === item.id,
+                  group: "access" as const,
+                  onNavigate: () =>
+                    page === "security"
+                      ? navigateWorkspaceSection(item.id)
+                      : navigate("security", { section: item.id }, true),
+                }))
+            : []),
+          ...(applicationPageVisible("administration", currentCatalog)
+            ? [
+                {
+                  label: "Application state",
+                  href: navigationHref("administration", {
+                    section: "lifecycle",
+                  }),
+                  active:
+                    page === "administration" &&
+                    currentWorkspaceSection === "lifecycle",
+                  group: "application" as const,
+                  onNavigate: () =>
+                    navigate("administration", { section: "lifecycle" }, true),
+                },
+              ]
+            : []),
+        ]
+      : undefined;
   const notificationScope =
     app && currentCatalog
       ? JSON.stringify([
@@ -1589,12 +2208,15 @@ export function App() {
     index: number,
     destination: Page = "overview",
     focusDestination = false,
+    destinationSection?: string,
   ) {
     const target = applications[index];
     if (!target) return;
     if (
       index === selected &&
       page === destination &&
+      (destination !== "applications" ||
+        workFocus.section === destinationSection) &&
       app?.workspaceId === target.workspaceId &&
       app?.applicationId === target.applicationId
     )
@@ -1602,6 +2224,9 @@ export function App() {
     const destinationScope = {
       workspaceId: target.workspaceId,
       applicationId: target.applicationId,
+      ...(destination === "applications" && destinationSection === "workspace"
+        ? { section: "workspace" }
+        : {}),
     };
     const transition = () => {
       if (focusDestination) routeDestinationFocus.current = true;
@@ -1712,18 +2337,67 @@ export function App() {
       );
       setCopyStatus(
         references
-          ? "References copied. Open them with your own authorized client."
+          ? "Client references copied."
           : page === "grid" && !currentReference
             ? "Page link copied. Unsaved or unresolved grid context is not included."
             : "Link copied",
       );
     } catch {
-      setCopyStatus("Unable to copy link");
+      setCopyStatus(
+        references ? "Unable to copy client references" : "Unable to copy link",
+      );
     }
     copyStatusTimer.current = setTimeout(() => {
       setCopyStatus("");
       copyStatusTimer.current = null;
     }, 2500);
+  }
+
+  function returnToOrigin() {
+    if (!returnWork || !app || !currentCatalog) return;
+    if (workFocus.referenceHandoff) {
+      openReference(
+        retargetReferenceHandoff(workFocus.referenceHandoff, returnWork),
+      );
+    } else {
+      navigate(
+        returnWork.kind === "task" ? "monitor" : "flows",
+        {
+          workspaceId: app.workspaceId,
+          applicationId: app.applicationId,
+          returnTaskId: undefined,
+          pendingTaskId: undefined,
+          ...(returnWork.kind === "task"
+            ? {
+                taskId: returnWork.taskId,
+                occurrenceId: undefined,
+                activityId: undefined,
+              }
+            : {
+                occurrenceId: returnWork.occurrenceId,
+                activityId: returnWork.activityId,
+              }),
+        },
+        true,
+      );
+    }
+  }
+
+  function openRunView(
+    view: Omit<SavedViewContext, "viewDigest"> & { viewDigest?: string },
+  ) {
+    if (!app || !currentCatalog) return;
+    openReference({
+      format: "openepm.reference-handoff/v1",
+      scope: { workspaceId: app.workspaceId, applicationId: app.applicationId },
+      origin:
+        currentReference?.target || workFocus.referenceHandoff?.origin || null,
+      target: { kind: "savedView", viewId: view.viewId },
+      observed: view.viewDigest ? { viewDigest: view.viewDigest } : {},
+      analyticalRead: view.analyticalRead,
+      returnTo: workReturn(workFocus),
+      pendingOperation: pendingWorkOperation(workFocus),
+    });
   }
 
   function openReference(handoff: ReferenceHandoff) {
@@ -1742,7 +2416,6 @@ export function App() {
     [],
   );
 
-  const mainContent = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (
       !routeDestinationFocus.current ||
@@ -1761,21 +2434,6 @@ export function App() {
     selected,
     workFocus,
   ]);
-  useLayoutEffect(() => {
-    if (catalogCheck || blocked) return;
-    const focused = catalogCheckFocus.current;
-    catalogCheckFocus.current = null;
-    if (
-      focused?.route === referenceRoute &&
-      document.activeElement === document.body
-    ) {
-      const element = focused.element;
-      if (element.isConnected && !element.closest("[inert]"))
-        element.focus({ preventScroll: true });
-      if (document.activeElement === document.body)
-        mainContent.current?.focus({ preventScroll: true });
-    }
-  }, [blocked, catalogCheck, referenceRoute]);
   const monitorFocus = useRef<{
     element: HTMLElement;
     route: string;
@@ -1805,6 +2463,10 @@ export function App() {
       retry();
     },
   };
+  const confirmedDirectoryTitle =
+    directorySessionOutcome?.owner === identityKey
+      ? directorySessionOutcome.title
+      : undefined;
   const blockedPresentation = pendingIdentity
     ? {
         kind: "identity" as const,
@@ -1822,14 +2484,17 @@ export function App() {
       ? {
           kind: "expired" as const,
           title:
-            browserLifecycle.reason === "IDENTITY_INACTIVE" ||
+            confirmedDirectoryTitle ||
+            (browserLifecycle.reason === "IDENTITY_INACTIVE" ||
             browserLifecycle.reason === "IDENTITY_SESSION_REVOKED"
               ? "Your sign-in is no longer valid"
-              : "Your session has timed out",
+              : "Your session has timed out"),
           description:
             unsavedWork.length > 0
               ? "Your drafts and local recovery records are still held in this tab. Signing in again will discard them. Unconfirmed requests may already have completed; clearing local recovery does not cancel them."
-              : "For your security, this page is no longer active. Sign in again to continue.",
+              : confirmedDirectoryTitle
+                ? "The change was saved. This session has ended; sign in again to continue."
+                : "Sign in again to continue.",
           action:
             unsavedWork.length > 0
               ? "Discard drafts and sign in"
@@ -1844,7 +2509,7 @@ export function App() {
             kind: "offline" as const,
             title: "You are offline",
             description:
-              "Open EPM has stopped sending requests. Drafts remain in this tab. Unconfirmed operations may have completed; reconnect and reconcile their original status before submitting more work.",
+              "Keep this tab open to retain your drafts. Reconnect to continue. If a change or run was interrupted, check its status before trying again.",
             action: "Retry connection",
             perform: retry,
           }
@@ -1862,7 +2527,7 @@ export function App() {
                 description:
                   browserLifecycle.reason === "BROWSER_IDENTITY_CHANGED"
                     ? "The signed-in account changed while this tab was open. Drafts remain with their original account while Open EPM checks the current session."
-                    : "The service did not confirm your session. Drafts remain in this tab while Open EPM blocks stale interaction.",
+                    : "Open EPM could not complete a request. Keep this tab open to retain your drafts, then retry the connection. If a change or run was interrupted, check its status before trying again.",
                 action: "Retry connection",
                 perform: retry,
               }
@@ -1891,7 +2556,7 @@ export function App() {
   ): BreadcrumbItem => ({
     label,
     href: navigationHref(target, focus),
-    onNavigate: () => navigate(target, focus),
+    onNavigate: () => navigate(target, focus, true),
   });
   const breadcrumbItems: BreadcrumbItem[] = [
     applicationScopedPage(page)
@@ -1901,7 +2566,7 @@ export function App() {
       : breadcrumbLink("Open EPM", "home"),
   ];
   if (page === "metadata") {
-    breadcrumbItems.push(breadcrumbLink("Metadata", "metadata"));
+    breadcrumbItems.push(breadcrumbLink("Model", "metadata"));
     if (
       workFocus.dimensionId &&
       !["dimensions", "reference"].includes(
@@ -1925,1008 +2590,105 @@ export function App() {
     breadcrumbItems.push({
       label: metadataSectionLabels[workFocus.metadataSection || "dimensions"],
     });
-  } else if (
-    activeWorkspaceSection &&
-    activeWorkspaceSection.label.toLocaleLowerCase() !==
-      pageTitle(page).toLocaleLowerCase()
-  ) {
-    breadcrumbItems.push(breadcrumbLink(pageTitle(page), page), {
-      label: activeWorkspaceSection.label,
-    });
   } else {
-    breadcrumbItems.push({ label: pageTitle(page) });
+    const destination = applicationDestinations.find(
+      (item) => item.id === activeDestination,
+    );
+    const currentLabel =
+      (page === "work" || page === "tasks") && workFocus.section === "decisions"
+        ? "Application decisions"
+        : page === "applications" && workFocus.section === "workspace"
+          ? "Workspace administration"
+          : activeWorkspaceSection?.label || pageTitle(page);
+    if (page === "applications" && workFocus.section === "workspace")
+      breadcrumbItems.push(
+        breadcrumbLink("Applications", "applications", {
+          workspaceId: managedWorkspaceOnly
+            ? workFocus.workspaceId
+            : app?.workspaceId,
+          applicationId: managedWorkspaceOnly ? undefined : app?.applicationId,
+        }),
+      );
+    if (destination && destination.label !== currentLabel) {
+      const entry = applicationDestinationTarget(
+        destination.pages,
+        currentCatalog,
+      );
+      breadcrumbItems.push(
+        entry
+          ? breadcrumbLink(destination.label, entry.target, {
+              section: entry.section,
+            })
+          : { label: destination.label },
+      );
+    }
+    if (
+      activeWorkspaceSection &&
+      pageTitle(page) !== currentLabel &&
+      pageTitle(page) !== destination?.label &&
+      !(
+        page === "data" &&
+        ["detail", "activity"].includes(workFocus.section || "")
+      )
+    )
+      breadcrumbItems.push(breadcrumbLink(pageTitle(page), page));
+    breadcrumbItems.push({ label: currentLabel });
   }
 
   return (
-    <>
-      {blockedPresentation && (
-        <BrowserStateScreen
-          {...blockedPresentation}
-          pending={pendingIdentity ? [] : unsavedWork}
-        />
-      )}
-      <div
-        ref={shell}
-        className={collapsed ? "shell collapsed" : "shell"}
-        inert={blocked || undefined}
-        aria-hidden={blocked || undefined}
-      >
-        <a
-          className="skip-link"
-          href="#main-content"
-          inert={mobileNavigationOpen || workspaceModalOpen || undefined}
-        >
-          Skip to main content
-        </a>
-        {mobileNavigationOpen && (
-          <div className="sidebar-scrim" aria-hidden="true" />
-        )}
-        <aside
-          className="sidebar"
-          id="primary-navigation"
-          role={
-            mobileNavigationOpen && !discardPromptOpen ? "dialog" : undefined
-          }
-          aria-modal={
-            mobileNavigationOpen && !discardPromptOpen ? true : undefined
-          }
-          aria-label={
-            mobileNavigationOpen && !discardPromptOpen
-              ? "Application navigation"
-              : undefined
-          }
-          inert={
-            workspaceModalOpen ||
-            (mobileNavigationOpen && discardPromptOpen) ||
-            undefined
-          }
-          onKeyDown={(event) => {
-            if (!mobileNavigationOpen || discardPromptOpen) return;
-            if (event.key === "Escape") {
-              event.preventDefault();
-              event.stopPropagation();
-              collapseSidebar();
-              return;
-            }
-            if (event.key !== "Tab") return;
-            const controls = Array.from(
-              event.currentTarget.querySelectorAll<HTMLElement>(
-                "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
-              ),
-            ).filter(
-              (control) =>
-                !control.closest("[hidden], [inert]") &&
-                getComputedStyle(control).display !== "none" &&
-                getComputedStyle(control).visibility !== "hidden",
-            );
-            const first = controls[0],
-              last = controls.at(-1);
-            if (
-              first &&
-              last &&
-              ((event.shiftKey && document.activeElement === first) ||
-                (!event.shiftKey && document.activeElement === last))
-            ) {
-              event.preventDefault();
-              event.stopPropagation();
-              (event.shiftKey ? last : first).focus();
-            }
-          }}
-        >
-          {!collapsed && (
-            <button
-              className="sidebar-close"
-              ref={sidebarCloseRef}
-              type="button"
-              aria-label="Close sidebar"
-              onClick={collapseSidebar}
-            >
-              Close <span aria-hidden="true">×</span>
-            </button>
-          )}
-          <div className="brand">
-            <AppIcon />
-            <strong>Open EPM</strong>
-          </div>
-          <nav aria-label="Global navigation">
-            {visiblePrimary.map((item) => (
-              <button
-                key={item.id}
-                className={page === item.id ? "active" : ""}
-                aria-label={item.label}
-                aria-current={page === item.id ? "page" : undefined}
-                onClick={() => navigate(item.id)}
-              >
-                <UiIcon name={item.id} />
-                <b>{item.label}</b>
-              </button>
-            ))}
-          </nav>
-          <div className="nav-divider" />
-          <div className="nav-caption">Application</div>
-          <button
-            className="application-switcher"
-            aria-label={
-              app
-                ? `Choose application; current ${app.name}`
-                : "Choose application"
-            }
-            onClick={() => navigate("applications")}
-            disabled={!app}
-          >
-            <span className="app-glyph">{app?.name?.slice(0, 1) || "—"}</span>
-            <span>
-              <b>{app?.name || "No application"}</b>
-              <small>
-                {app
-                  ? `${app.workspaceId} / ${app.applicationId}`
-                  : "Select an application"}
-              </small>
-            </span>
-            <em>⌄</em>
-            <span
-              className="application-switcher-compact-label"
-              aria-hidden="true"
-            >
-              Choose application
-            </span>
-          </button>
-          {visibleApplicationPages.length > 0 && (
-            <nav
-              aria-label="Application navigation"
-              className="application-nav"
-            >
-              {navigationGroups.map((group) => {
-                const destinations = visibleApplicationPages.filter((item) =>
-                  group.pages.includes(item.id),
-                );
-                if (!destinations.length) return null;
-                return (
-                  <section
-                    className="navigation-group"
-                    key={group.label}
-                    aria-label={group.label}
-                  >
-                    <div className="nav-group-label">{group.label}</div>
-                    {destinations.map((item) =>
-                      item.id === "metadata" ? (
-                        <MetadataNavigation
-                          key={`${identityKey}:${applicationKey}:metadata`}
-                          active={page === "metadata"}
-                          listsActive={page === "lists"}
-                          section={workFocus.metadataSection || "dimensions"}
-                          dimensionId={workFocus.dimensionId}
-                          dimensions={metadataDimensions}
-                          collapsed={collapsed}
-                          disabled={!app}
-                          onNavigate={navigateMetadata}
-                          onMemberLists={() => navigate("lists")}
-                        />
-                      ) : (
-                        <button
-                          key={item.id}
-                          className={page === item.id ? "active" : ""}
-                          aria-label={item.label}
-                          aria-current={page === item.id ? "page" : undefined}
-                          disabled={!app}
-                          onClick={() => navigate(item.id)}
-                        >
-                          <UiIcon name={item.id} />
-                          <b>{item.label}</b>
-                        </button>
-                      ),
-                    )}
-                  </section>
-                );
-              })}
-            </nav>
-          )}
-          <div className="sidebar-foot">
-            <span className="agent-dot" />{" "}
-            <span>
-              <b>Open EPM</b>
-              <small>Programmable multidimensional platform</small>
-            </span>
-          </div>
-        </aside>
-
-        <header
-          className="topbar"
-          inert={mobileNavigationOpen || workspaceModalOpen || undefined}
-        >
-          <button
-            className="menu-button"
-            ref={sidebarToggleRef}
-            aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-            aria-controls="primary-navigation"
-            aria-expanded={!collapsed}
-            onClick={() => {
-              if (!collapsed) {
-                collapseSidebar();
-                return;
-              }
-              if (mobileViewport) {
-                setSearchOpen(false);
-                setNotificationsOpen(false);
-                setAccountOpen(false);
-                setHelpOpen(false);
-                sidebarOpeningFocus.current = true;
-              }
-              setCollapsed(false);
-            }}
-          >
-            <span aria-hidden="true">☰</span>
-            <span className="sidebar-toggle-label" aria-hidden="true">
-              Menu
-            </span>
-          </button>
-          <Breadcrumbs items={breadcrumbItems} />
-          <div className="top-actions">
-            <button
-              className="print-action"
-              aria-label="Print current view"
-              title="Print current view"
-              onClick={() => window.print()}
-            >
-              <UiIcon name="print" />
-            </button>
-            <button
-              aria-label="Copy link to this view"
-              onClick={() => void copyViewLink()}
-            >
-              <UiIcon name="link" />
-            </button>
-            <button
-              ref={searchButtonRef}
-              aria-label="Search"
-              aria-keyshortcuts="Control+K Meta+K"
-              title="Search (Ctrl/⌘ K)"
-              aria-controls="global-search-panel"
-              aria-expanded={searchOpen}
-              onClick={() => {
-                setSearchOpen(true);
-                setNotificationsOpen(false);
-                setAccountOpen(false);
-                setHelpOpen(false);
-              }}
-            >
-              <UiIcon name="search" />
-            </button>
-            {notificationScope && (
-              <button
-                aria-label="Notifications"
-                aria-controls="notification-panel"
-                aria-expanded={notificationsOpen}
-                onClick={() => {
-                  setNotificationsOpen((value) => !value);
-                  setSearchOpen(false);
-                  setAccountOpen(false);
-                  setHelpOpen(false);
-                }}
-              >
-                <UiIcon name="notifications" />
-              </button>
-            )}
-            <button
-              aria-label="Keyboard help"
-              aria-keyshortcuts="Shift+/"
-              title="Keyboard help (?)"
-              aria-controls="keyboard-help-panel"
-              aria-expanded={helpOpen}
-              onClick={() => {
-                setHelpOpen((value) => !value);
-                setSearchOpen(false);
-                setNotificationsOpen(false);
-                setAccountOpen(false);
-              }}
-            >
-              <UiIcon name="help" />
-            </button>
-            <button
-              ref={accountButtonRef}
-              className="account-button"
-              aria-label="Account"
-              aria-controls="account-card"
-              aria-expanded={accountOpen}
-              onClick={() => {
-                setAccountOpen((value) => !value);
-                setSearchOpen(false);
-                setNotificationsOpen(false);
-                setHelpOpen(false);
-              }}
-            >
-              {initials(identity?.displayIdentity || identity?.subject)}
-            </button>
-          </div>
-          <span className="copy-status" role="status" aria-live="polite">
-            {copyStatus}
-          </span>
-          {accountOpen && (
-            <AccountCard
-              cardRef={accountCardRef}
-              identity={identity}
-              catalog={currentCatalog}
-              applicationCount={applications.length}
-              signOut={signOut}
+    <ViewMemoryProvider identity={identityKey}>
+      <RefreshFocusProvider value={refreshFocus}>
+        <WorkspaceInteractionContext.Provider value={blocked}>
+          {blockedPresentation && (
+            <BrowserStateScreen
+              dialog={recoveryDialog}
+              {...blockedPresentation}
+              pending={pendingIdentity ? [] : unsavedWork}
             />
           )}
-          {notificationScope && (
-            <Notifications
-              key={notificationScope}
-              open={notificationsOpen}
-              close={() => setNotificationsOpen(false)}
-              app={app}
-              goMonitor={() => navigate("monitor")}
-            />
-          )}
-        </header>
-
-        <GlobalSearch
-          key={`search:${identityKey}`}
-          open={searchOpen}
-          close={() => setSearchOpen(false)}
-          applications={applications}
-          selectedApplication={app}
-          targets={[...visiblePrimary, ...visibleApplicationPages]}
-          catalog={currentCatalog}
-          go={go}
-          chooseApplication={(index) =>
-            chooseApplication(index, "overview", true)
-          }
-        />
-        <HelpPanel open={helpOpen} close={() => setHelpOpen(false)} />
-
-        <main
-          data-page={page}
-          inert={mobileNavigationOpen || workspaceModalOpen || undefined}
-          id="main-content"
-          tabIndex={-1}
-          key={identityKey}
-          ref={mainContent}
-          onFocusCapture={(event) => {
-            const element = event.target;
-            monitorFocus.current =
-              page === "monitor" &&
-              element instanceof HTMLElement &&
-              element.closest(".monitor-page, .workflow-return")
-                ? { element, route: referenceRoute, scope: referenceScope }
-                : null;
-          }}
-        >
-          {releaseAvailable && (
-            <section
-              className="release-update"
-              role="status"
-              aria-live="polite"
+          <div
+            ref={shell}
+            className={collapsed ? "shell collapsed" : "shell"}
+            inert={blocked || undefined}
+            aria-hidden={blocked || undefined}
+          >
+            <a
+              className="skip-link"
+              href="#main-content"
+              inert={mobileNavigationOpen || workspaceModalOpen || undefined}
             >
-              <div>
-                <strong>A newer Open EPM release is ready</strong>
-                <span>
-                  Reload when convenient. Unpublished browser work will be
-                  protected before the page changes.
-                </span>
-              </div>
-              <button type="button" onClick={reloadRelease}>
-                Review and reload
-              </button>
-            </section>
-          )}
-          {currentReference && (
-            <section className="workflow-return" aria-label="Client handoff">
-              <span>
-                Share saved references. The receiving client checks its own
-                access and current state.
-              </span>
-              <button type="button" onClick={() => void copyViewLink(true)}>
-                Copy client references
-              </button>
-              {page === "monitor" &&
-                currentReference.target.kind === "task" && (
-                  <button
-                    type="button"
-                    onClick={() => navigate("grid", {}, true)}
-                  >
-                    Open Grid from this task
-                  </button>
-                )}
-            </section>
-          )}
-          {app && currentReferenceContext && !currentReference && (
-            <p role="alert">
-              This route contains an unsupported reference. Open a fresh view
-              before sharing client references.
-            </p>
-          )}
-          {page !== "monitor" &&
-            workFocus.returnTaskId &&
-            !workFocus.referenceHandoff && (
-              <section
-                className="workflow-return"
-                aria-label="Return to originating work"
-              >
-                <span>
-                  Return rereads the originating task without accepting or
-                  completing it.
-                </span>
-                <button
-                  type="button"
-                  disabled={loading || !app || !currentCatalog}
-                  onClick={() =>
-                    navigate(
-                      "monitor",
-                      {
-                        workspaceId: workFocus.workspaceId || app?.workspaceId,
-                        applicationId:
-                          workFocus.applicationId || app?.applicationId,
-                        taskId: workFocus.returnTaskId,
-                      },
-                      true,
-                    )
-                  }
-                >
-                  Return to task
-                </button>
-              </section>
+              Skip to main content
+            </a>
+            {mobileNavigationOpen && (
+              <div className="sidebar-scrim" aria-hidden="true" />
             )}
-          {workFocus.referenceHandoff?.returnTo && (
-            <section
-              className="workflow-return"
-              aria-label="Return to originating work"
-            >
-              <span>
-                Return rereads the originating work. It does not accept or
-                complete it.
-              </span>
-              <button
-                type="button"
-                disabled={loading || !app || !currentCatalog}
-                onClick={() =>
-                  openReference(
-                    retargetReferenceHandoff(
-                      workFocus.referenceHandoff!,
-                      workFocus.referenceHandoff!.returnTo!,
-                    ),
-                  )
-                }
-              >
-                {workFocus.referenceHandoff.returnTo.kind === "task"
-                  ? "Return to task"
-                  : "Return to workflow"}
-              </button>
-            </section>
-          )}
-          {workFocus.referenceHandoff?.pendingOperation && (
-            <section
-              className="workflow-return"
-              aria-label="Referenced operation"
-            >
-              <span>
-                A referenced operation must be inspected before considering
-                another submission.
-              </span>
-              <button
-                type="button"
-                disabled={loading || !app || !currentCatalog}
-                onClick={() =>
-                  openReference(
-                    retargetReferenceHandoff(
-                      workFocus.referenceHandoff!,
-                      workFocus.referenceHandoff!.pendingOperation!,
-                    ),
-                  )
-                }
-              >
-                Inspect referenced operation
-              </button>
-            </section>
-          )}
-          {page !== "flows" &&
-            workFocus.occurrenceId &&
-            !workFocus.referenceHandoff && (
-              <section className="workflow-return" role="status">
-                <span>Working from an assigned workflow activity</span>
-                <button
-                  type="button"
-                  disabled={loading || !app || !currentCatalog}
-                  onClick={() =>
-                    navigate(
-                      "flows",
-                      {
-                        workspaceId: workFocus.workspaceId || app?.workspaceId,
-                        applicationId:
-                          workFocus.applicationId || app?.applicationId,
-                        occurrenceId: workFocus.occurrenceId,
-                        activityId: workFocus.activityId,
-                      },
-                      true,
-                    )
-                  }
-                >
-                  Return to workflow
-                </button>
-              </section>
-            )}
-          <div className="print-context" aria-hidden="true">
-            <strong>{app?.name || "Open EPM"}</strong>
-            <span>{pageTitle(page)}</span>
-          </div>
-          {(error || currentCatalogError) && (
-            <div className="alert" role="alert" aria-live="assertive">
-              {error || currentCatalogError}
-            </div>
-          )}
-          {loading ? (
-            <Loading />
-          ) : identity ? (
-            <Suspense
-              fallback={<div className="empty-state">Loading workspace…</div>}
-            >
-              {workFocus.handoffError ? (
-                <section className="page" role="alert">
-                  <h1>Reference unavailable</h1>
-                  <p>{workFocus.handoffError}</p>
-                  <button
-                    type="button"
-                    onClick={() => navigate("applications")}
-                  >
-                    Choose application
-                  </button>
-                </section>
-              ) : catalogAccessDenied ||
-                (usesApplicationContext && explicitApplication && !app) ? (
-                <section className="page" role="alert">
-                  <h1>Application unavailable</h1>
-                  <p>
-                    {catalogAccessDenied
-                      ? activeCatalogError?.message
-                      : "The linked application is unavailable under your current access."}
-                  </p>
-                  <div className="actions">
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => {
-                        if (app) {
-                          mainContent.current?.focus({ preventScroll: true });
-                          void refreshApplicationCatalog().catch(
-                            () => undefined,
-                          );
-                        } else {
-                          routeDestinationFocus.current = true;
-                          retry();
-                        }
-                      }}
-                    >
-                      Recheck application access
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => navigate("applications")}
-                    >
-                      Choose application
-                    </button>
-                  </div>
-                </section>
-              ) : awaitingApplicationCatalog ? (
-                activeCatalogError ? (
-                  <section className="page" role="alert">
-                    <h1>Application context unavailable</h1>
-                    <p>
-                      Open EPM could not confirm this application's current
-                      context.
-                    </p>
-                    <p>{activeCatalogError.message}</p>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => {
-                        setCatalogError(null);
-                        void refreshApplicationCatalog().catch(() => undefined);
-                      }}
-                    >
-                      Retry context check
-                    </button>
-                  </section>
-                ) : (
-                  <Loading message="Checking the application context…" />
-                )
-              ) : workspaceUnavailable ? (
-                <section className="page" role="status">
-                  <h1>{pageTitle(page)} unavailable</h1>
-                  <p>
-                    This workspace is unavailable in the current application
-                    context.
-                  </p>
-                  <button type="button" onClick={() => navigate("overview")}>
-                    Open application overview
-                  </button>
-                </section>
-              ) : page === "home" ? (
-                <Home
-                  app={app}
-                  identity={identity}
-                  availablePages={visibleApplicationPages}
-                  serverAvailable={Boolean(platformCatalog)}
-                  go={navigate}
-                />
-              ) : page === "applications" ? (
-                <Applications
-                  key={`${identityKey}:${managedWorkspaceOnly ? workFocus.workspaceId : app?.workspaceId || "none"}`}
-                  applications={applications}
-                  selected={selectedApplicationIndex}
-                  catalog={currentCatalog}
-                  issuer={identity?.issuer || ""}
-                  subject={identity?.subject || ""}
-                  choose={(index) => chooseApplication(index, "overview", true)}
-                  managedWorkspaceId={
-                    managedWorkspaceOnly ? workFocus.workspaceId : undefined
-                  }
-                  selectManagedWorkspace={(workspaceId) =>
-                    navigate("applications", { workspaceId })
-                  }
-                  selectWorkspace={(index) =>
-                    chooseApplication(index, "applications")
-                  }
-                  onRequestTransition={requestTransition}
-                  created={applicationCreated}
-                  deleted={applicationDeleted}
-                />
-              ) : page === "work" ? (
-                <MyWork
-                  key={applicationKey}
-                  app={app}
-                  catalog={currentCatalog}
-                  catalogueUnavailable={Boolean(activeCatalogError)}
-                  open={(target, focus) => navigate(target, focus, true)}
-                />
-              ) : page === "server" ? (
-                platformCatalog ? (
-                  <ServerAdministration
-                    key={`${identityKey}:${workFocus.section || "users"}`}
-                    functions={platformCatalog.functions}
-                    section={workFocus.section}
-                    onNavigateSection={(section) =>
-                      navigate("server", { section })
-                    }
-                    onRequestTransition={requestTransition}
-                  />
-                ) : (
-                  <section className="page" role="alert">
-                    <h1>Server administration unavailable</h1>
-                    <p>
-                      {platformAccess?.state === "denied"
-                        ? "Your current account does not have server administration access."
-                        : "Open EPM could not confirm server administration access."}
-                    </p>
-                    {platformAccess?.state !== "denied" && (
-                      <button type="button" className="primary" onClick={retry}>
-                        Retry access check
-                      </button>
-                    )}
-                    <button type="button" onClick={() => navigate("home")}>
-                      Go to Home
-                    </button>
-                  </section>
-                )
-              ) : page === "overview" ? (
-                <Overview
-                  app={app}
-                  catalog={currentCatalog}
-                  catalogueUnavailable={Boolean(activeCatalogError)}
-                  go={navigate}
-                  onRequestTransition={requestTransition}
-                />
-              ) : page === "grid" ? (
-                <Analyze
-                  key={`${identityKey}:${applicationKey}`}
-                  interactionBlocked={blocked}
-                  app={app}
-                  catalog={currentCatalog}
-                  index={selected}
-                  subject={identity?.subject || ""}
-                  onRequestTransition={requestTransition}
-                  targetViewId={workFocus.viewId}
-                  targetViewDigest={workFocus.viewDigest}
-                  targetAnalyticalRead={
-                    workFocus.referenceHandoff?.analyticalRead
-                  }
-                  onViewContextChange={onViewContextChange}
-                  onRefreshCatalog={refreshApplicationCatalog}
-                />
-              ) : page === "flows" ? (
-                <GenericWorkflow
-                  key={`${identityKey}:${applicationKey}`}
-                  app={app}
-                  catalog={currentCatalog}
-                  catalogueUnavailable={Boolean(activeCatalogError)}
-                  onRefreshCatalog={refreshApplicationCatalog}
-                  onRequestTransition={requestTransition}
-                  targetOccurrenceId={workFocus.occurrenceId}
-                  targetActivityId={workFocus.activityId}
-                  openMyWork={() => go("work")}
-                  openOccurrence={(occurrenceId) =>
-                    navigate("flows", { occurrenceId }, true)
-                  }
-                  openDestination={(destination, activityContext) => {
-                    const common = {
-                      workspaceId: app?.workspaceId,
-                      applicationId: app?.applicationId,
-                      occurrenceId:
-                        activityContext?.occurrenceId || workFocus.occurrenceId,
-                      activityId:
-                        activityContext?.activityId || workFocus.activityId,
-                    };
-                    const resolution = resolveWorkflowDestination(
-                      destination,
-                      currentCatalog,
-                    );
-                    if (!resolution.supported) return resolution.message;
-                    if (workFocus.referenceHandoff) {
-                      const incoming = workFocus.referenceHandoff;
-                      const origin = common.occurrenceId
-                        ? {
-                            kind: "workflowActivity" as const,
-                            occurrenceId: common.occurrenceId,
-                            ...(common.activityId
-                              ? { activityId: common.activityId }
-                              : {}),
-                          }
-                        : incoming.target;
-                      const targetContext =
-                        resolution.page === "grid"
-                          ? {
-                              target: {
-                                kind: "savedView",
-                                viewId: resolution.focus.viewId,
-                              },
-                              observed: {
-                                viewDigest: resolution.focus.viewDigest,
-                              },
-                              analyticalRead: { semantics: "stored" },
-                            }
-                          : {
-                              target: {
-                                kind: "definition",
-                                artifactKind: resolution.focus.artifactKind,
-                                artifactId: resolution.focus.artifactId,
-                              },
-                              observed: {
-                                stateToken: resolution.focus.artifactStateToken,
-                                definitionDigest:
-                                  resolution.focus.artifactDigest,
-                              },
-                            };
-                      openReference(
-                        parseReferenceHandoff({
-                          format: incoming.format,
-                          scope: incoming.scope,
-                          origin,
-                          returnTo:
-                            incoming.returnTo ||
-                            (origin.kind === "workflowActivity"
-                              ? origin
-                              : null),
-                          pendingOperation: incoming.pendingOperation,
-                          ...targetContext,
-                        }),
-                      );
-                      return null;
-                    }
-                    navigate(
-                      resolution.page,
-                      { ...common, ...resolution.focus },
-                      true,
-                    );
-                    return null;
-                  }}
-                />
-              ) : page === "tasks" ? (
-                <MyWork
-                  key={applicationKey}
-                  app={app}
-                  catalog={currentCatalog}
-                  catalogueUnavailable={Boolean(activeCatalogError)}
-                  open={(target, focus) => navigate(target, focus, true)}
-                />
-              ) : page === "metadata" ? (
-                explicitApplication && !app ? (
-                  <section className="page metadata-unavailable" role="alert">
-                    <h1>Application unavailable</h1>
-                    <p>
-                      This metadata link refers to an application that is not in
-                      your authorized application list. Choose an application to
-                      continue.
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => navigate("applications")}
-                    >
-                      Choose application
-                    </button>
-                  </section>
-                ) : (
-                  <MetadataWorkspace
-                    key={`${identityKey}:${applicationKey}`}
-                    app={app}
-                    catalog={currentCatalog}
-                    section={workFocus.metadataSection || "dimensions"}
-                    dimensionId={workFocus.dimensionId}
-                    memberId={workFocus.memberId}
-                    hierarchyId={workFocus.hierarchyId}
-                    relationshipId={workFocus.relationshipId}
-                    onNavigate={(destination) =>
-                      navigateMetadata(
-                        destination,
-                        destination.section !==
-                          (workFocus.metadataSection || "dimensions"),
-                      )
-                    }
-                    hrefForDestination={(destination) =>
-                      navigationHref("metadata", {
-                        metadataSection: destination.section,
-                        dimensionId: destination.dimensionId,
-                        memberId: destination.memberId,
-                        relationshipId: destination.relationshipId,
-                        hierarchyId: Object.hasOwn(destination, "hierarchyId")
-                          ? destination.hierarchyId || undefined
-                          : destination.dimensionId === workFocus.dimensionId
-                            ? workFocus.hierarchyId
-                            : undefined,
-                      })
-                    }
-                    onDimensionsChange={onMetadataDimensionsChange}
-                    onRequestTransition={requestTransition}
-                    onRefreshCatalog={refreshApplicationCatalog}
-                  />
-                )
-              ) : page === "data" ||
-                page === "lists" ||
-                page === "rules" ||
-                page === "security" ||
-                page === "administration" ? (
-                <CapabilityArea
-                  key={`${identityKey}:${app?.workspaceId || "none"}:${app?.applicationId || "none"}:${page}:${isWorkspaceArea(page) ? resolveWorkspaceSection(page, workFocus.section, workFocus.artifactKind) : ""}`}
-                  area={page}
-                  canReadDirectoryGroups={Boolean(
-                    platformCatalog?.functions["identity.group.list"],
-                  )}
-                  section={
-                    isWorkspaceArea(page)
-                      ? resolveWorkspaceSection(
-                          page,
-                          workFocus.section,
-                          workFocus.artifactKind,
-                        )
-                      : undefined
-                  }
-                  onNavigateSection={(section) =>
-                    navigate(
-                      page,
-                      {
-                        ...workFocus,
-                        section,
-                        // Deliberate section navigation leaves the exact incoming
-                        // target. Keeping its envelope would serialize the old
-                        // URL and make this transition a no-op. Preserve only its
-                        // explicit return destination in the ordinary route.
-                        referenceHandoff: undefined,
-                        returnTaskId:
-                          workFocus.referenceHandoff?.returnTo?.kind === "task"
-                            ? workFocus.referenceHandoff.returnTo.taskId
-                            : workFocus.returnTaskId,
-                        occurrenceId:
-                          workFocus.referenceHandoff?.returnTo?.kind ===
-                          "workflowActivity"
-                            ? workFocus.referenceHandoff.returnTo.occurrenceId
-                            : workFocus.occurrenceId,
-                        activityId:
-                          workFocus.referenceHandoff?.returnTo?.kind ===
-                          "workflowActivity"
-                            ? workFocus.referenceHandoff.returnTo.activityId
-                            : workFocus.activityId,
-                        artifactKind: undefined,
-                        artifactId: undefined,
-                        artifactVersion: undefined,
-                        artifactStateToken: undefined,
-                        artifactDigest: undefined,
-                      },
-                      true,
-                    )
-                  }
-                  onRequestTransition={requestTransition}
-                  app={app}
-                  catalog={currentCatalog}
-                  onRefreshCatalog={refreshApplicationCatalog}
-                  index={selected}
-                  targetApplicationRule={
-                    workFocus.artifactKind === "ApplicationRule" &&
-                    workFocus.artifactId &&
-                    workFocus.artifactStateToken &&
-                    workFocus.artifactDigest
-                      ? {
-                          ruleId: workFocus.artifactId,
-                          stateToken: workFocus.artifactStateToken,
-                          digest: workFocus.artifactDigest,
-                        }
-                      : undefined
-                  }
-                  targetCalculatedMember={
-                    workFocus.artifactKind === "CalculatedMember" &&
-                    workFocus.artifactId &&
-                    workFocus.artifactStateToken &&
-                    workFocus.artifactDigest
-                      ? {
-                          definitionId: workFocus.artifactId,
-                          stateToken: workFocus.artifactStateToken,
-                          digest: workFocus.artifactDigest,
-                        }
-                      : undefined
-                  }
-                  targetApplicationSequence={
-                    workFocus.artifactKind === "ApplicationSequence" &&
-                    workFocus.artifactId &&
-                    workFocus.artifactStateToken &&
-                    workFocus.artifactDigest
-                      ? {
-                          ruleId: workFocus.artifactId,
-                          stateToken: workFocus.artifactStateToken,
-                          digest: workFocus.artifactDigest,
-                        }
-                      : undefined
-                  }
-                  targetApplicationSchedule={
-                    workFocus.artifactKind === "ApplicationSchedule" &&
-                    workFocus.artifactId &&
-                    workFocus.artifactStateToken &&
-                    workFocus.artifactDigest
-                      ? {
-                          scheduleId: workFocus.artifactId,
-                          stateToken: workFocus.artifactStateToken,
-                          digest: workFocus.artifactDigest,
-                        }
-                      : undefined
-                  }
-                />
-              ) : page === "monitor" ? (
-                <Monitor
-                  key={referenceScope}
-                  app={app}
-                  catalog={currentCatalog}
-                  onRefreshCatalog={refreshApplicationCatalog}
-                  onRequestTransition={requestTransition}
-                  targetTaskId={workFocus.taskId}
-                  onTaskContextChange={onTaskContextChange}
-                  onCloseTask={
-                    workFocus.referenceHandoff?.returnTo
-                      ? () =>
-                          openReference(
-                            retargetReferenceHandoff(
-                              workFocus.referenceHandoff!,
-                              workFocus.referenceHandoff!.returnTo!,
-                            ),
-                          )
-                      : undefined
-                  }
-                />
-              ) : null}
-            </Suspense>
-          ) : null}
-        </main>
-        {discardPromptOpen && (
-          <div className="modal-backdrop" role="presentation">
-            <section
-              ref={discardDialogRef}
-              className="unsaved-work-dialog"
-              role="alertdialog"
-              aria-modal="true"
-              aria-labelledby="unsaved-work-title"
-              aria-describedby="unsaved-work-description"
+            <aside
+              className="sidebar"
+              id="primary-navigation"
+              role={
+                mobileNavigationOpen && !discardPromptOpen
+                  ? "dialog"
+                  : undefined
+              }
+              aria-modal={
+                mobileNavigationOpen && !discardPromptOpen ? true : undefined
+              }
+              aria-label={
+                mobileNavigationOpen && !discardPromptOpen
+                  ? "Application navigation"
+                  : undefined
+              }
+              inert={
+                workspaceModalOpen ||
+                (mobileNavigationOpen && discardPromptOpen) ||
+                undefined
+              }
               onKeyDown={(event) => {
+                if (!mobileNavigationOpen || discardPromptOpen) return;
                 if (event.key === "Escape") {
                   event.preventDefault();
                   event.stopPropagation();
-                  pendingTransition.current = null;
-                  setDiscardPromptOpen(false);
+                  collapseSidebar();
                   return;
                 }
                 if (event.key !== "Tab") return;
@@ -2934,9 +2696,14 @@ export function App() {
                   event.currentTarget.querySelectorAll<HTMLElement>(
                     "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
                   ),
+                ).filter(
+                  (control) =>
+                    !control.closest("[hidden], [inert]") &&
+                    getComputedStyle(control).display !== "none" &&
+                    getComputedStyle(control).visibility !== "hidden",
                 );
-                const first = controls[0];
-                const last = controls.at(-1);
+                const first = controls[0],
+                  last = controls.at(-1);
                 if (
                   first &&
                   last &&
@@ -2949,54 +2716,1418 @@ export function App() {
                 }
               }}
             >
-              <h2 id="unsaved-work-title">Discard unsaved changes?</h2>
-              <p id="unsaved-work-description">
-                Unsaved edits will be discarded. Unconfirmed requests may
-                already have completed; discarding local work does not cancel
-                them. Recovery records remain available during navigation in
-                this tab, but signing out or reloading clears them.
-              </p>
-              <ul>
-                {unsavedWork.map((item) => (
-                  <li key={item.id}>{item.label}</li>
-                ))}
-              </ul>
-              <div className="button-row">
+              {!collapsed && (
                 <button
+                  className="sidebar-close"
+                  ref={sidebarCloseRef}
                   type="button"
-                  className="secondary"
-                  autoFocus
-                  onClick={() => {
-                    pendingTransition.current = null;
-                    setDiscardPromptOpen(false);
-                  }}
+                  aria-label="Close sidebar"
+                  onClick={collapseSidebar}
                 >
-                  Keep editing
+                  Close <span aria-hidden="true">×</span>
+                </button>
+              )}
+              <div className="brand">
+                <AppIcon />
+                <strong>Open EPM</strong>
+              </div>
+              <nav aria-label="Global navigation" className="global-nav">
+                {visiblePrimary.map((item) => (
+                  <button
+                    key={item.id}
+                    className={page === item.id ? "active" : ""}
+                    aria-label={item.label}
+                    aria-current={page === item.id ? "page" : undefined}
+                    onClick={() => navigate(item.id)}
+                  >
+                    <UiIcon name={item.id} />
+                    <b>{item.label}</b>
+                  </button>
+                ))}
+              </nav>
+              {app && (
+                <div
+                  className="application-context-region"
+                  key={applicationKey}
+                >
+                  <div className="application-context-card">
+                    <button
+                      className="application-switcher"
+                      aria-label={`Choose application; current Application ${app.name} ${app.workspaceName || app.workspaceId} ${app.workspaceId} / ${app.applicationId}`}
+                      title={`${app.name} — ${app.workspaceName || app.workspaceId} (${app.workspaceId} / ${app.applicationId})`}
+                      onClick={() => navigate("applications")}
+                    >
+                      <span className="app-glyph" aria-hidden="true">
+                        {app.name.slice(0, 1)}
+                      </span>
+                      <span id="application-navigation-context">
+                        <span className="application-context-label">
+                          Application
+                        </span>{" "}
+                        <b>{app.name}</b>{" "}
+                        <small className="application-workspace-name">
+                          {app.workspaceName || app.workspaceId}
+                        </small>{" "}
+                        <small className="application-context-id">
+                          <span className="sr-only">{app.workspaceId} / </span>
+                          <span>{app.applicationId}</span>
+                        </small>
+                      </span>
+                      <em aria-hidden="true">⌄</em>
+                      <span
+                        className="application-switcher-compact-label"
+                        aria-hidden="true"
+                      >
+                        Choose application
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="application-context-details"
+                      ref={applicationDetailsButton}
+                      aria-label="Application details"
+                      aria-haspopup="dialog"
+                      aria-expanded={applicationDetailsOpen}
+                      aria-controls={
+                        applicationDetailsOpen
+                          ? "application-context-panel"
+                          : undefined
+                      }
+                      title="Application details"
+                      onClick={() => {
+                        setSearchOpen(false);
+                        setHelpOpen(false);
+                        setNotificationsOpen(false);
+                        setAccountOpen(false);
+                        setApplicationDetailsRoute(referenceRoute);
+                      }}
+                    >
+                      <svg
+                        viewBox="0 0 20 20"
+                        aria-hidden="true"
+                        width="18"
+                        height="18"
+                      >
+                        <circle
+                          cx="10"
+                          cy="10"
+                          r="7.5"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                        />
+                        <path
+                          d="M10 9v5M10 6v.5"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                  {visibleApplicationPages.length > 0 && (
+                    <nav
+                      aria-label="Application navigation"
+                      aria-describedby="application-navigation-context"
+                      className="application-nav"
+                    >
+                      {navigationGroups.map((group) => (
+                        <div className="navigation-group" key={group.label}>
+                          <span className="nav-group-label">{group.label}</span>
+                          {group.items.map((item) => (
+                            <button
+                              key={item.id}
+                              className={
+                                activeDestination === item.id ? "active" : ""
+                              }
+                              aria-label={item.label}
+                              aria-current={
+                                activeDestination === item.id
+                                  ? "page"
+                                  : undefined
+                              }
+                              disabled={!app}
+                              onClick={() =>
+                                navigate(item.target, { section: item.section })
+                              }
+                            >
+                              <UiIcon name={item.id} />
+                              <b>{item.label}</b>
+                            </button>
+                          ))}
+                        </div>
+                      ))}
+                    </nav>
+                  )}
+                </div>
+              )}
+            </aside>
+
+            <header
+              className="topbar"
+              inert={mobileNavigationOpen || workspaceModalOpen || undefined}
+            >
+              <button
+                className="menu-button"
+                ref={sidebarToggleRef}
+                aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+                aria-controls="primary-navigation"
+                aria-expanded={!collapsed}
+                onClick={() => {
+                  if (!collapsed) {
+                    collapseSidebar();
+                    return;
+                  }
+                  if (mobileViewport) {
+                    setSearchOpen(false);
+                    setNotificationsOpen(false);
+                    setAccountOpen(false);
+                    setHelpOpen(false);
+                    sidebarOpeningFocus.current = true;
+                  }
+                  setCollapsed(false);
+                }}
+              >
+                <span aria-hidden="true">☰</span>
+                <span className="sidebar-toggle-label" aria-hidden="true">
+                  Menu
+                </span>
+              </button>
+              <Breadcrumbs items={breadcrumbItems} />
+              <div className="top-actions">
+                <ViewActions
+                  contextKey={JSON.stringify([
+                    referenceScope,
+                    currentReference,
+                  ])}
+                  blocked={
+                    mobileNavigationOpen ||
+                    workspaceModalOpen ||
+                    notificationsOpen ||
+                    accountOpen ||
+                    discardPromptOpen
+                  }
+                  onPrint={() => window.print()}
+                  onCopyReferences={
+                    currentReference ? () => void copyViewLink(true) : undefined
+                  }
+                  onBrowseDataViews={
+                    page === "monitor" &&
+                    currentReference?.target.kind === "task"
+                      ? () => navigate("grid", {}, true)
+                      : undefined
+                  }
+                />
+                <button
+                  aria-label="Copy link to this view"
+                  data-copy-feedback={copyStatus || undefined}
+                  onClick={() => void copyViewLink()}
+                >
+                  <UiIcon name="link" />
                 </button>
                 <button
-                  type="button"
+                  ref={searchButtonRef}
+                  aria-label="Search"
+                  aria-keyshortcuts="Control+K Meta+K"
+                  title="Search (Ctrl/⌘ K)"
+                  aria-controls="global-search-panel"
+                  aria-expanded={searchOpen}
                   onClick={() => {
-                    const transition = pendingTransition.current;
-                    pendingTransition.current = null;
-                    setDiscardPromptOpen(false);
-                    discardUnsavedWork({
-                      abandonRecovery: pendingAbandonRecovery.current,
-                    });
-                    transition?.();
+                    setSearchOpen(true);
+                    setNotificationsOpen(false);
+                    setAccountOpen(false);
+                    setHelpOpen(false);
                   }}
                 >
-                  Discard and continue
+                  <UiIcon name="search" />
+                </button>
+                {notificationScope && (
+                  <button
+                    aria-label="Notifications"
+                    aria-controls="notification-panel"
+                    aria-expanded={notificationsOpen}
+                    onClick={() => {
+                      setNotificationsOpen((value) => !value);
+                      setSearchOpen(false);
+                      setAccountOpen(false);
+                      setHelpOpen(false);
+                    }}
+                  >
+                    <UiIcon name="notifications" />
+                  </button>
+                )}
+                <button
+                  aria-label="Keyboard help"
+                  aria-keyshortcuts="Shift+/"
+                  title="Keyboard help (?)"
+                  aria-controls="keyboard-help-panel"
+                  aria-expanded={helpOpen}
+                  onClick={() => {
+                    setHelpOpen((value) => !value);
+                    setSearchOpen(false);
+                    setNotificationsOpen(false);
+                    setAccountOpen(false);
+                  }}
+                >
+                  <UiIcon name="help" />
+                </button>
+                <button
+                  ref={accountButtonRef}
+                  className="account-button"
+                  aria-label="Account"
+                  aria-controls="account-card"
+                  aria-expanded={accountOpen}
+                  onClick={() => {
+                    setAccountOpen((value) => !value);
+                    setSearchOpen(false);
+                    setNotificationsOpen(false);
+                    setHelpOpen(false);
+                  }}
+                >
+                  <span aria-hidden="true">
+                    {initials(identity?.displayIdentity || identity?.subject)}
+                  </span>
                 </button>
               </div>
-            </section>
+              <span className="sr-only" role="status" aria-live="polite">
+                {copyStatus}
+              </span>
+              {accountOpen && (
+                <AccountCard
+                  cardRef={accountCardRef}
+                  identity={identity}
+                  catalog={currentCatalog}
+                  applicationCount={applications.length}
+                  signOut={signOut}
+                />
+              )}
+              {notificationScope && (
+                <Notifications
+                  key={notificationScope}
+                  open={notificationsOpen}
+                  close={() => setNotificationsOpen(false)}
+                  app={app}
+                  goMonitor={(taskId) => navigate("monitor", { taskId }, true)}
+                />
+              )}
+            </header>
+
+            <GlobalSearch
+              key={`search:${identityKey}`}
+              open={searchOpen}
+              close={() => setSearchOpen(false)}
+              applications={applications}
+              selectedApplication={app}
+              targets={[
+                ...visiblePrimary,
+                ...(app &&
+                currentCatalog?.applicationAccess.workspaceAdministrator
+                  ? [
+                      {
+                        id: "applications",
+                        label: `Workspace administration · ${app.workspaceName || app.workspaceId}`,
+                        keywords: [
+                          "workspace",
+                          "people",
+                          "administrators",
+                          "application entry",
+                        ],
+                        focus: {
+                          section: "workspace",
+                          workspaceId: app.workspaceId,
+                          applicationId: app.applicationId,
+                        },
+                      },
+                    ]
+                  : []),
+                ...visibleApplicationPages,
+                ...nestedApplicationTargets(
+                  currentCatalog,
+                  visibleApplicationPages.map((item) => item.id),
+                  {
+                    dimensionId: workFocus.dimensionId,
+                    hierarchyId: workFocus.hierarchyId,
+                  },
+                ),
+              ]}
+              catalog={currentCatalog}
+              go={(id, focus) =>
+                focus ? navigate(id as Page, focus, true) : go(id)
+              }
+              chooseApplication={(index) =>
+                chooseApplication(index, "overview", true)
+              }
+            />
+            <HelpPanel open={helpOpen} close={() => setHelpOpen(false)} />
+            <ApplicationContextPanel
+              open={applicationDetailsOpen}
+              application={app}
+              close={() => {
+                applicationDetailsReturn.current = referenceRoute;
+                setApplicationDetailsRoute(null);
+              }}
+            />
+
+            <main
+              data-page={page}
+              inert={mobileNavigationOpen || workspaceModalOpen || undefined}
+              id="main-content"
+              tabIndex={-1}
+              key={identityKey}
+              ref={mainContent}
+              onFocusCapture={(event) => {
+                const element = event.target;
+                monitorFocus.current =
+                  page === "monitor" &&
+                  element instanceof HTMLElement &&
+                  element.closest(".monitor-page, .workflow-return")
+                    ? { element, route: referenceRoute, scope: referenceScope }
+                    : null;
+              }}
+            >
+              {releaseAvailable && (
+                <section
+                  className="release-update"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div>
+                    <strong>A newer Open EPM release is ready</strong>
+                    <span>
+                      Reload when convenient. Unpublished browser work will be
+                      protected before the page changes.
+                    </span>
+                  </div>
+                  <button type="button" onClick={reloadRelease}>
+                    Review and reload
+                  </button>
+                </section>
+              )}
+              {app && currentReferenceContext && !currentReference && (
+                <p role="alert">
+                  This route contains an unsupported reference. Open a fresh
+                  view before sharing client references.
+                </p>
+              )}
+              {page === "monitor" &&
+                app &&
+                currentCatalog &&
+                workFocus.referenceHandoff?.target.kind === "task" &&
+                workFocus.referenceHandoff.target.taskId === workFocus.taskId &&
+                workFocus.referenceHandoff.origin?.kind === "definition" &&
+                workFocus.referenceHandoff.origin.artifactKind ===
+                  "ApplicationSchedule" && (
+                  <ScheduleReturnBar
+                    key={JSON.stringify([
+                      outcomeAuthorityKey(app, currentCatalog),
+                      workFocus.referenceHandoff,
+                    ])}
+                    scope={app}
+                    catalog={currentCatalog}
+                    scheduleId={workFocus.referenceHandoff.origin.artifactId}
+                    taskId={workFocus.taskId!}
+                    onReturn={openReference}
+                    onRefreshCatalog={refreshApplicationCatalog}
+                  />
+                )}
+              {returnWork?.kind === "task" &&
+                !(
+                  page === "monitor" && workFocus.taskId === returnWork.taskId
+                ) && (
+                  <section
+                    className="workflow-return"
+                    aria-label="Return to originating work"
+                  >
+                    <span>Opened from an operation.</span>
+                    <button
+                      type="button"
+                      disabled={loading || !app || !currentCatalog}
+                      onClick={() => returnToOrigin()}
+                    >
+                      Return to task
+                    </button>
+                  </section>
+                )}
+              {returnWork?.kind === "workflowActivity" &&
+                (page !== "flows" || workFocus.referenceHandoff?.returnTo) && (
+                  <WorkflowReturnBar
+                    scope={app}
+                    catalog={currentCatalog}
+                    target={returnWork}
+                    disabled={loading || !app || !currentCatalog}
+                    onReturn={returnToOrigin}
+                  />
+                )}
+              {referencedOperation && (
+                <section
+                  className="workflow-return"
+                  aria-label="Referenced operation"
+                >
+                  <span>
+                    A referenced operation must be inspected before considering
+                    another submission.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={loading || !app || !currentCatalog}
+                    onClick={() =>
+                      workFocus.referenceHandoff
+                        ? openReference(
+                            retargetReferenceHandoff(
+                              workFocus.referenceHandoff,
+                              referencedOperation,
+                            ),
+                          )
+                        : navigate(
+                            "monitor",
+                            {
+                              taskId: referencedOperation.taskId,
+                              pendingTaskId: undefined,
+                            },
+                            true,
+                          )
+                    }
+                  >
+                    Inspect referenced operation
+                  </button>
+                </section>
+              )}
+              <div className="print-context" aria-hidden="true">
+                <strong>{app?.name || "Open EPM"}</strong>
+                <span>{pageTitle(page)}</span>
+              </div>
+              {(error || currentCatalogError) && (
+                <div className="alert" role="alert" aria-live="assertive">
+                  {error || currentCatalogError}
+                </div>
+              )}
+              {app &&
+                currentCatalog &&
+                !loading &&
+                activeDestination !== "administration" &&
+                permittedLocalDestinations.length > 1 && (
+                  <nav
+                    className="destination-section-nav"
+                    aria-label={`${applicationDestinations.find((item) => item.id === activeDestination)?.label} sections`}
+                  >
+                    {permittedLocalDestinations.map((item) => (
+                      <button
+                        key={`${item.target}:${item.section || ""}`}
+                        type="button"
+                        aria-current={item.active ? "page" : undefined}
+                        onClick={() =>
+                          navigate(item.target, { section: item.section })
+                        }
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </nav>
+                )}
+              {loading ? (
+                <Loading />
+              ) : identity ? (
+                <Suspense
+                  fallback={
+                    <div className="empty-state">Loading workspace…</div>
+                  }
+                >
+                  {workFocus.handoffError ? (
+                    <section className="page" role="alert">
+                      <h1>Reference unavailable</h1>
+                      <p>{workFocus.handoffError}</p>
+                      <button
+                        type="button"
+                        onClick={() => navigate("applications")}
+                      >
+                        Choose application
+                      </button>
+                    </section>
+                  ) : catalogAccessDenied ||
+                    (usesApplicationContext && explicitApplication && !app) ? (
+                    <section className="page" role="alert">
+                      <h1>Application unavailable</h1>
+                      <p>
+                        {catalogAccessDenied
+                          ? activeCatalogError?.message
+                          : "The linked application is unavailable under your current access."}
+                      </p>
+                      <div className="actions">
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => {
+                            if (app) {
+                              mainContent.current?.focus({
+                                preventScroll: true,
+                              });
+                              void refreshApplicationCatalog().catch(
+                                () => undefined,
+                              );
+                            } else {
+                              routeDestinationFocus.current = true;
+                              retry();
+                            }
+                          }}
+                        >
+                          Recheck application access
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => navigate("applications")}
+                        >
+                          Choose application
+                        </button>
+                      </div>
+                    </section>
+                  ) : awaitingApplicationCatalog ? (
+                    activeCatalogError ? (
+                      <section className="page" role="alert">
+                        <h1>Application context unavailable</h1>
+                        <p>
+                          Open EPM could not confirm this application's current
+                          context.
+                        </p>
+                        <p>{activeCatalogError.message}</p>
+                        <button
+                          type="button"
+                          className="primary"
+                          onClick={() => {
+                            setCatalogError(null);
+                            void refreshApplicationCatalog().catch(
+                              () => undefined,
+                            );
+                          }}
+                        >
+                          Retry context check
+                        </button>
+                      </section>
+                    ) : (
+                      <Loading message="Checking the application context…" />
+                    )
+                  ) : workspaceUnavailable ? (
+                    <section className="page" role="status">
+                      <h1>{pageTitle(page)} unavailable</h1>
+                      <p>
+                        This workspace is unavailable in the current application
+                        context.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => navigate("overview")}
+                      >
+                        Open application overview
+                      </button>
+                    </section>
+                  ) : page === "home" && !app ? (
+                    <Home
+                      identity={identity}
+                      serverAvailable={Boolean(platformCatalog)}
+                      go={navigate}
+                    />
+                  ) : page === "applications" ? (
+                    <Applications
+                      key={`${identityKey}:${managedWorkspaceOnly ? workFocus.workspaceId : app?.workspaceId || "none"}`}
+                      applications={applications}
+                      selected={selectedApplicationIndex}
+                      catalog={currentCatalog}
+                      issuer={identity?.issuer || ""}
+                      subject={identity?.subject || ""}
+                      identityBinding={identity?.identityBinding || ""}
+                      section={
+                        workFocus.section === "workspace"
+                          ? "workspace"
+                          : "applications"
+                      }
+                      onNavigateSection={(section) =>
+                        navigate(
+                          "applications",
+                          {
+                            workspaceId: managedWorkspaceOnly
+                              ? workFocus.workspaceId
+                              : app?.workspaceId,
+                            applicationId: managedWorkspaceOnly
+                              ? undefined
+                              : app?.applicationId,
+                            section:
+                              section === "workspace" ? "workspace" : undefined,
+                          },
+                          true,
+                        )
+                      }
+                      choose={(index) =>
+                        chooseApplication(index, "overview", true)
+                      }
+                      managedWorkspaceId={
+                        managedWorkspaceOnly ? workFocus.workspaceId : undefined
+                      }
+                      selectManagedWorkspace={(workspaceId) =>
+                        navigate(
+                          "applications",
+                          { workspaceId, section: workFocus.section },
+                          true,
+                        )
+                      }
+                      selectWorkspace={(index) =>
+                        chooseApplication(
+                          index,
+                          "applications",
+                          true,
+                          workFocus.section,
+                        )
+                      }
+                      onRequestTransition={requestTransition}
+                      created={applicationCreated}
+                      deleted={applicationDeleted}
+                    />
+                  ) : (page === "work" || page === "tasks") &&
+                    workFocus.section === "decisions" ? (
+                    <section className="page decisions-page">
+                      <h1>Application decisions</h1>
+                      {app && currentCatalog && (
+                        <ApplicationDecisions
+                          key={applicationKey}
+                          scope={app}
+                          catalog={currentCatalog}
+                          onRequestTransition={requestTransition}
+                          showHeading={false}
+                        />
+                      )}
+                    </section>
+                  ) : page === "work" ? (
+                    <MyWork
+                      key={applicationKey}
+                      app={app}
+                      catalog={currentCatalog}
+                      catalogueUnavailable={Boolean(activeCatalogError)}
+                      open={(target, focus) => navigate(target, focus, true)}
+                    />
+                  ) : page === "server" ? (
+                    platformCatalog ? (
+                      <ServerAdministration
+                        key={`${identityKey}:${workFocus.section || "users"}`}
+                        functions={platformCatalog.functions}
+                        section={workFocus.section}
+                        onNavigateSection={(section) =>
+                          navigate("server", { section })
+                        }
+                        onRequestTransition={requestTransition}
+                        onSessionEndedAfterChange={
+                          onSessionEndedAfterDirectoryChange
+                        }
+                      />
+                    ) : (
+                      <section className="page" role="alert">
+                        <h1>Server administration unavailable</h1>
+                        <p>
+                          {platformAccess?.state === "denied"
+                            ? "Your current account does not have server administration access."
+                            : "Open EPM could not confirm server administration access."}
+                        </p>
+                        {platformAccess?.state !== "denied" && (
+                          <button
+                            type="button"
+                            className="primary"
+                            onClick={retry}
+                          >
+                            Retry access check
+                          </button>
+                        )}
+                        <button type="button" onClick={() => navigate("home")}>
+                          Go to Home
+                        </button>
+                      </section>
+                    )
+                  ) : page === "overview" || page === "home" ? (
+                    <Overview
+                      home={page === "home"}
+                      app={app}
+                      catalog={currentCatalog}
+                      catalogueUnavailable={Boolean(activeCatalogError)}
+                      go={navigate}
+                      openTask={(taskId) => navigate("monitor", { taskId })}
+                      openWork={(occurrenceId, activityId) =>
+                        navigate("flows", { occurrenceId, activityId }, true)
+                      }
+                      onRequestTransition={requestTransition}
+                    />
+                  ) : page === "grid" ? (
+                    <Analyze
+                      key={`${identityKey}:${applicationKey}`}
+                      interactionBlocked={blocked}
+                      app={app}
+                      catalog={currentCatalog}
+                      index={selected}
+                      subject={identity?.subject || ""}
+                      onRequestTransition={requestTransition}
+                      targetViewId={workFocus.viewId}
+                      targetViewDigest={workFocus.viewDigest}
+                      targetAnalyticalRead={
+                        workFocus.referenceHandoff?.analyticalRead
+                      }
+                      onViewContextChange={onViewContextChange}
+                      onSavedView={onSavedView}
+                      onOpenSavedView={
+                        currentCatalog?.functions["grid.definition.read"]
+                          ? openRunView
+                          : undefined
+                      }
+                      onLeaveSavedView={() =>
+                        // New and Save as retain their existing local draft
+                        // guards. A local draft has no saved-object address.
+                        setWorkFocus(
+                          navigationDestination("grid", {
+                            ...workspaceSectionFocus("grid"),
+                            viewId: undefined,
+                            viewDigest: undefined,
+                          }),
+                        )
+                      }
+                      onRefreshCatalog={refreshApplicationCatalog}
+                      onOpenMemberLists={
+                        currentCatalog &&
+                        applicationPageVisible("lists", currentCatalog)
+                          ? (reference, returnView) =>
+                              navigate(
+                                "lists",
+                                {
+                                  ...workspaceSectionFocus("lists"),
+                                  listDimensionId: reference?.dimensionId,
+                                  memberListId: reference?.listId,
+                                  memberListReturnView: returnView,
+                                },
+                                true,
+                              )
+                          : undefined
+                      }
+                    />
+                  ) : page === "flows" ? (
+                    <GenericWorkflow
+                      key={`${identityKey}:${applicationKey}`}
+                      app={app}
+                      catalog={currentCatalog}
+                      catalogueUnavailable={Boolean(activeCatalogError)}
+                      onRefreshCatalog={refreshApplicationCatalog}
+                      onRequestTransition={requestTransition}
+                      targetOccurrenceId={workFocus.occurrenceId}
+                      targetActivityId={workFocus.activityId}
+                      destinationUnavailable={(destination) => {
+                        const resolution = resolveWorkflowDestination(
+                          destination,
+                          currentCatalog,
+                        );
+                        return resolution.supported ? null : resolution.message;
+                      }}
+                      openMyWork={() => go("work")}
+                      openOccurrence={(occurrenceId) =>
+                        navigate("flows", { occurrenceId }, true)
+                      }
+                      openDestination={async (
+                        destination,
+                        activityContext,
+                        opening,
+                      ) => {
+                        const common = {
+                          workspaceId: app?.workspaceId,
+                          applicationId: app?.applicationId,
+                          occurrenceId:
+                            activityContext?.occurrenceId ||
+                            workFocus.occurrenceId,
+                          activityId:
+                            activityContext?.activityId || workFocus.activityId,
+                        };
+                        const resolution = resolveWorkflowDestination(
+                          destination,
+                          currentCatalog,
+                        );
+                        if (!resolution.supported) return resolution.message;
+                        if (workFocus.referenceHandoff) {
+                          const incoming = workFocus.referenceHandoff;
+                          let analyticalRead:
+                            | { semantics: "own" | "stored" }
+                            | undefined;
+                          if (resolution.page === "grid") {
+                            const { viewId, viewDigest } = resolution.focus;
+                            let view = opening?.view;
+                            if (
+                              !view?.source ||
+                              view.gridId !== viewId ||
+                              view.canonicalDigest !== viewDigest
+                            ) {
+                              const value = await readProgram<unknown>(
+                                incoming.scope,
+                                "grid.definition.read",
+                                { gridId: viewId },
+                                opening?.signal,
+                              );
+                              view = workflowViewPresentation(
+                                value,
+                                viewId,
+                                viewDigest,
+                              );
+                            }
+                            opening?.signal.throwIfAborted();
+                            if (activeReferenceScope.current !== referenceScope)
+                              throw new DOMException(
+                                "Destination changed",
+                                "AbortError",
+                              );
+                            if (!view?.source)
+                              return "This saved view is unavailable or has changed. Refresh the workflow to check the work link.";
+                            analyticalRead = {
+                              semantics: defaultSavedViewReadSemantics(
+                                view.source,
+                                Boolean(
+                                  currentCatalog?.functions[
+                                    "facts.cube.resolved.read"
+                                  ],
+                                ),
+                                currentCatalog?.applicationAccess
+                                  .authorizationModel === "group_assignments",
+                              ),
+                            };
+                          }
+                          const origin = common.occurrenceId
+                            ? {
+                                kind: "workflowActivity" as const,
+                                occurrenceId: common.occurrenceId,
+                                ...(common.activityId
+                                  ? { activityId: common.activityId }
+                                  : {}),
+                              }
+                            : incoming.target;
+                          const targetContext =
+                            resolution.page === "grid"
+                              ? {
+                                  target: {
+                                    kind: "savedView",
+                                    viewId: resolution.focus.viewId,
+                                  },
+                                  observed: {
+                                    viewDigest: resolution.focus.viewDigest,
+                                  },
+                                  analyticalRead,
+                                }
+                              : {
+                                  target: {
+                                    kind: "definition",
+                                    artifactKind: resolution.focus.artifactKind,
+                                    artifactId: resolution.focus.artifactId,
+                                  },
+                                  observed: {
+                                    stateToken:
+                                      resolution.focus.artifactStateToken,
+                                    definitionDigest:
+                                      resolution.focus.artifactDigest,
+                                  },
+                                };
+                          openReference(
+                            parseReferenceHandoff({
+                              format: incoming.format,
+                              scope: incoming.scope,
+                              origin,
+                              returnTo:
+                                incoming.returnTo ||
+                                (origin.kind === "workflowActivity"
+                                  ? origin
+                                  : null),
+                              pendingOperation: incoming.pendingOperation,
+                              ...targetContext,
+                            }),
+                          );
+                          return null;
+                        }
+                        navigate(
+                          resolution.page,
+                          { ...common, ...resolution.focus },
+                          true,
+                        );
+                        return null;
+                      }}
+                    />
+                  ) : page === "tasks" ? (
+                    <MyWork
+                      key={applicationKey}
+                      app={app}
+                      catalog={currentCatalog}
+                      catalogueUnavailable={Boolean(activeCatalogError)}
+                      open={(target, focus) => navigate(target, focus, true)}
+                    />
+                  ) : page === "metadata" ? (
+                    explicitApplication && !app ? (
+                      <section
+                        className="page metadata-unavailable"
+                        role="alert"
+                      >
+                        <h1>Application unavailable</h1>
+                        <p>
+                          This metadata link refers to an application that is
+                          not in your authorized application list. Choose an
+                          application to continue.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => navigate("applications")}
+                        >
+                          Choose application
+                        </button>
+                      </section>
+                    ) : (
+                      <MetadataWorkspace
+                        showBreadcrumb={false}
+                        key={`${identityKey}:${applicationKey}`}
+                        app={app}
+                        catalog={currentCatalog}
+                        section={workFocus.metadataSection || "dimensions"}
+                        dimensionId={workFocus.dimensionId}
+                        memberId={workFocus.memberId}
+                        hierarchyId={workFocus.hierarchyId}
+                        relationshipId={workFocus.relationshipId}
+                        onNavigate={(destination) =>
+                          navigateMetadata(
+                            destination,
+                            destination.section !==
+                              (workFocus.metadataSection || "dimensions"),
+                          )
+                        }
+                        hrefForDestination={(destination) =>
+                          navigationHref("metadata", {
+                            metadataSection: destination.section,
+                            dimensionId: destination.dimensionId,
+                            memberId: destination.memberId,
+                            relationshipId: destination.relationshipId,
+                            hierarchyId: Object.hasOwn(
+                              destination,
+                              "hierarchyId",
+                            )
+                              ? destination.hierarchyId || undefined
+                              : destination.dimensionId ===
+                                  workFocus.dimensionId
+                                ? workFocus.hierarchyId
+                                : undefined,
+                          })
+                        }
+                        onDimensionsChange={onMetadataDimensionsChange}
+                        onRequestTransition={requestTransition}
+                        onRefreshCatalog={refreshApplicationCatalog}
+                      />
+                    )
+                  ) : page === "data" ||
+                    page === "lists" ||
+                    page === "rules" ||
+                    page === "security" ||
+                    page === "administration" ? (
+                    <AdministrationWorkspaceLayout
+                      destinations={administrationDestinations}
+                      selectedLabel={
+                        administrationDestinations?.find((item) => item.active)
+                          ?.label ||
+                        (currentWorkspaceSection === "reference"
+                          ? "Function reference"
+                          : "Choose workspace")
+                      }
+                    >
+                      <CapabilityArea
+                        contextHeading={activeDestination === "administration"}
+                        key={`${identityKey}:${app?.workspaceId || "none"}:${app?.applicationId || "none"}:${page}:${isWorkspaceArea(page) ? resolveWorkspaceSection(page, workFocus.section, workFocus.artifactKind) : ""}`}
+                        area={page}
+                        canReadDirectoryGroups={Boolean(
+                          platformCatalog?.functions["identity.group.list"],
+                        )}
+                        section={
+                          isWorkspaceArea(page)
+                            ? resolveWorkspaceSection(
+                                page,
+                                workFocus.section,
+                                workFocus.artifactKind,
+                              )
+                            : undefined
+                        }
+                        onNavigateSection={navigateWorkspaceSection}
+                        subject={identity?.subject || ""}
+                        runWorkReturn={
+                          returnWork && !loading && app && currentCatalog
+                            ? {
+                                label:
+                                  returnWork.kind === "task"
+                                    ? "Return to task"
+                                    : returnWork.activityId
+                                      ? "Return to activity"
+                                      : "Return to workflow",
+                                onReturn: returnToOrigin,
+                              }
+                            : undefined
+                        }
+                        onOpenRunView={
+                          currentCatalog &&
+                          applicationPageVisible("grid", currentCatalog)
+                            ? openRunView
+                            : undefined
+                        }
+                        onOpenActivity={
+                          currentCatalog &&
+                          applicationPageVisible("monitor", currentCatalog)
+                            ? () => navigate("monitor", {}, true)
+                            : undefined
+                        }
+                        memberListDimensionId={workFocus.listDimensionId}
+                        currentMemberListId={workFocus.memberListId}
+                        memberListReturnView={workFocus.memberListReturnView}
+                        onMemberListLocationChange={navigateMemberListLocation}
+                        onMemberListDimensionChange={(dimensionId) =>
+                          navigate(
+                            "lists",
+                            {
+                              ...workspaceSectionFocus("lists"),
+                              listDimensionId: dimensionId || undefined,
+                            },
+                            true,
+                          )
+                        }
+                        targetAccessPersonId={
+                          page === "security"
+                            ? workFocus.accessPersonId
+                            : undefined
+                        }
+                        targetAccessGrantId={
+                          page === "security"
+                            ? workFocus.accessGrantId
+                            : undefined
+                        }
+                        onAccessGrantLocationChange={
+                          page === "security"
+                            ? (principalId) => {
+                                setWorkFocus(
+                                  navigationDestination("security", {
+                                    ...workFocus,
+                                    accessGrantId: principalId,
+                                  }),
+                                );
+                              }
+                            : undefined
+                        }
+                        onNavigateAccessGrant={
+                          page === "security"
+                            ? (kind, principalId, personId) =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus(
+                                      kind === "user" ? "security" : "groups",
+                                    ),
+                                    accessGrantId: principalId,
+                                    returnAccessPersonId: personId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        onCloseAccessGrant={
+                          page === "security" && workFocus.accessGrantId
+                            ? () =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus(
+                                      workFocus.section === "groups"
+                                        ? "groups"
+                                        : "security",
+                                    ),
+                                    returnAccessPersonId:
+                                      workFocus.returnAccessPersonId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        targetAuthorizationAssignmentId={
+                          page === "security"
+                            ? workFocus.accessAssignmentId
+                            : undefined
+                        }
+                        onNavigateAccessPerson={
+                          page === "security"
+                            ? (personId) =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus(
+                                      "effective-access",
+                                    ),
+                                    accessPersonId: personId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        onNavigateAuthorizationAssignment={
+                          page === "security"
+                            ? (assignmentId, personId) =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus("assignments"),
+                                    accessAssignmentId: assignmentId,
+                                    returnAccessPersonId: personId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        onCloseAuthorizationAssignment={
+                          page === "security" && workFocus.accessAssignmentId
+                            ? () =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus("assignments"),
+                                    returnAccessPersonId:
+                                      workFocus.returnAccessPersonId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        onReturnToAccessPerson={
+                          page === "security" && workFocus.returnAccessPersonId
+                            ? () =>
+                                navigate(
+                                  "security",
+                                  {
+                                    ...workspaceSectionFocus(
+                                      "effective-access",
+                                    ),
+                                    accessPersonId:
+                                      workFocus.returnAccessPersonId,
+                                  },
+                                  true,
+                                )
+                            : undefined
+                        }
+                        onRequestTransition={requestTransition}
+                        app={app}
+                        catalog={currentCatalog}
+                        onRefreshCatalog={refreshApplicationCatalog}
+                        index={selected}
+                        targetApplicationRule={
+                          workFocus.artifactKind === "ApplicationRule" &&
+                          workFocus.artifactId &&
+                          workFocus.artifactStateToken &&
+                          workFocus.artifactDigest
+                            ? {
+                                ruleId: workFocus.artifactId,
+                                stateToken: workFocus.artifactStateToken,
+                                digest: workFocus.artifactDigest,
+                              }
+                            : undefined
+                        }
+                        currentRuleId={workFocus.ruleId}
+                        onRuleLocationChange={navigateRuleLocation}
+                        targetCalculatedMember={
+                          workFocus.artifactKind === "CalculatedMember" &&
+                          workFocus.artifactId &&
+                          workFocus.artifactStateToken &&
+                          workFocus.artifactDigest
+                            ? {
+                                definitionId: workFocus.artifactId,
+                                stateToken: workFocus.artifactStateToken,
+                                digest: workFocus.artifactDigest,
+                              }
+                            : undefined
+                        }
+                        targetApplicationSequence={
+                          workFocus.artifactKind === "ApplicationSequence" &&
+                          workFocus.artifactId &&
+                          workFocus.artifactStateToken &&
+                          workFocus.artifactDigest
+                            ? {
+                                ruleId: workFocus.artifactId,
+                                stateToken: workFocus.artifactStateToken,
+                                digest: workFocus.artifactDigest,
+                              }
+                            : undefined
+                        }
+                        targetApplicationSchedule={
+                          workFocus.artifactKind === "ApplicationSchedule" &&
+                          workFocus.artifactId &&
+                          workFocus.artifactStateToken &&
+                          workFocus.artifactDigest
+                            ? {
+                                scheduleId: workFocus.artifactId,
+                                stateToken: workFocus.artifactStateToken,
+                                digest: workFocus.artifactDigest,
+                                ...(workFocus.referenceHandoff?.origin?.kind ===
+                                "task"
+                                  ? { view: "runs" as const }
+                                  : {}),
+                              }
+                            : undefined
+                        }
+                      />
+                    </AdministrationWorkspaceLayout>
+                  ) : page === "monitor" ? (
+                    <Monitor
+                      key={
+                        currentCatalog
+                          ? JSON.stringify([
+                              catalogScope,
+                              outcomeAuthorityKey(app, currentCatalog),
+                              currentCatalog.revisions.policy,
+                              currentCatalog.revisions.schemaEpoch,
+                              workFocus.referenceHandoff,
+                            ])
+                          : referenceScope
+                      }
+                      app={app}
+                      catalog={currentCatalog}
+                      onRefreshCatalog={refreshApplicationCatalog}
+                      onRequestTransition={requestTransition}
+                      targetTaskId={workFocus.taskId}
+                      activitySection={workFocus.section}
+                      targetCalculationRunId={workFocus.calculationRunId}
+                      onCalculationRunChange={(workflowId) => {
+                        onReferenceContextChange(null);
+                        navigate("monitor", {
+                          section: "calculations",
+                          calculationRunId: workflowId || undefined,
+                        });
+                      }}
+                      onTaskContextChange={onTaskContextChange}
+                      onTaskSelectionChange={
+                        workFocus.referenceHandoff
+                          ? undefined
+                          : (taskId) => {
+                              navigate("monitor", {
+                                taskId: taskId || undefined,
+                              });
+                            }
+                      }
+                      onOwnedJobChange={(jobId) => {
+                        navigate("monitor", {
+                          section: "changes",
+                          taskId: jobId || undefined,
+                        });
+                      }}
+                      onOpenReference={openReference}
+                      onCloseTask={
+                        workFocus.referenceHandoff?.returnTo
+                          ? () =>
+                              openReference(
+                                retargetReferenceHandoff(
+                                  workFocus.referenceHandoff!,
+                                  workFocus.referenceHandoff!.returnTo!,
+                                ),
+                              )
+                          : undefined
+                      }
+                    />
+                  ) : null}
+                </Suspense>
+              ) : null}
+            </main>
+            {discardPromptOpen && (
+              <div className="modal-backdrop" role="presentation">
+                <section
+                  ref={discardDialogRef}
+                  className="unsaved-work-dialog"
+                  role="alertdialog"
+                  aria-modal="true"
+                  aria-labelledby="unsaved-work-title"
+                  aria-describedby="unsaved-work-description"
+                  onKeyDown={(event) => {
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      pendingTransition.current = null;
+                      setDiscardPromptOpen(false);
+                      return;
+                    }
+                    if (event.key !== "Tab") return;
+                    const controls = Array.from(
+                      event.currentTarget.querySelectorAll<HTMLElement>(
+                        "button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+                      ),
+                    );
+                    const first = controls[0];
+                    const last = controls.at(-1);
+                    if (
+                      first &&
+                      last &&
+                      ((event.shiftKey && document.activeElement === first) ||
+                        (!event.shiftKey && document.activeElement === last))
+                    ) {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      (event.shiftKey ? last : first).focus();
+                    }
+                  }}
+                >
+                  <h2 id="unsaved-work-title">{discardPrompt.title}</h2>
+                  <p id="unsaved-work-description">
+                    {discardPrompt.description}
+                  </p>
+                  {discardPrompt.edits.length > 0 && (
+                    <ul aria-label="Edits to discard">
+                      {discardPrompt.edits.map((item) => (
+                        <li key={item.id}>{item.label}</li>
+                      ))}
+                    </ul>
+                  )}
+                  {discardPrompt.requests.length > 0 && (
+                    <section aria-label={discardPrompt.requestsHeading}>
+                      {discardPrompt.edits.length > 0 && (
+                        <strong>{discardPrompt.requestsHeading}</strong>
+                      )}
+                      <ul>
+                        {discardPrompt.requests.map((item) => (
+                          <li key={item.id}>{item.label}</li>
+                        ))}
+                      </ul>
+                      {(discardPrompt.edits.length > 0 ||
+                        pendingDiscardDestination.current === "continue") && (
+                        <p>{discardPrompt.requestNotice}</p>
+                      )}
+                    </section>
+                  )}
+                  <div className="button-row">
+                    <button
+                      type="button"
+                      className="secondary"
+                      autoFocus
+                      onClick={() => {
+                        pendingTransition.current = null;
+                        setDiscardPromptOpen(false);
+                      }}
+                    >
+                      {discardPrompt.cancel}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const transition = pendingTransition.current;
+                        pendingTransition.current = null;
+                        setDiscardPromptOpen(false);
+                        discardUnsavedWork({
+                          abandonRecovery: pendingAbandonRecovery.current,
+                        });
+                        transition?.();
+                      }}
+                    >
+                      {discardPrompt.action}
+                    </button>
+                  </div>
+                </section>
+              </div>
+            )}
           </div>
-        )}
-      </div>
-    </>
+        </WorkspaceInteractionContext.Provider>
+      </RefreshFocusProvider>
+    </ViewMemoryProvider>
   );
 }
 
 function BrowserStateScreen({
+  dialog,
   kind,
   title,
   description,
@@ -3004,6 +4135,7 @@ function BrowserStateScreen({
   perform,
   pending,
 }: {
+  dialog: React.RefObject<HTMLDialogElement | null>;
   kind: "expired" | "offline" | "unavailable" | "revalidating" | "identity";
   title: string;
   description: string;
@@ -3011,58 +4143,75 @@ function BrowserStateScreen({
   perform?: () => void;
   pending: UnsavedWorkItem[];
 }) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  function focusRecovery() {
+    const element = dialog.current;
+    if (
+      element &&
+      (document.activeElement === element ||
+        document.activeElement === heading.current ||
+        !element.contains(document.activeElement))
+    )
+      (
+        element.querySelector<HTMLButtonElement>("button") ?? heading.current
+      )?.focus();
+  }
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    focusRecovery();
+    return () => {
+      if (element?.open) element.close();
+    };
+  }, []);
+  // Wait for the owning dialog ref before focusing a newly available action.
+  // React's child autoFocus can run before that recovery boundary is attached.
+  useLayoutEffect(focusRecovery, [action]);
   return (
-    <main className={`browser-state browser-state-${kind}`}>
-      <section
-        role="alert"
-        aria-live="assertive"
-        aria-labelledby="browser-state-title"
-      >
-        <span className="brand-mark" aria-hidden="true">
-          <i />
-          <i />
-          <i />
-        </span>
-        <p>Open EPM</p>
-        <h1 id="browser-state-title">{title}</h1>
-        <div>{description}</div>
-        {pending.length > 0 && (
-          <ul aria-label="Unpublished browser work">
-            {pending.map((item) => (
-              <li key={item.id}>{item.label}</li>
-            ))}
-          </ul>
-        )}
-        {action && perform && (
-          <button type="button" onClick={perform} autoFocus>
-            {action}
-          </button>
-        )}
-      </section>
-    </main>
+    <dialog
+      ref={dialog}
+      className="browser-state-layer"
+      aria-labelledby="browser-state-title"
+      onCancel={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        if (event.key !== "Tab") return;
+        // This required-context screen has one action, or only its title while
+        // checking. Keep both Tab directions in that active recovery surface.
+        event.preventDefault();
+        (
+          event.currentTarget.querySelector<HTMLButtonElement>("button") ??
+          heading.current
+        )?.focus();
+      }}
+    >
+      <main className={`browser-state browser-state-${kind}`}>
+        <section
+          role="alert"
+          aria-live="assertive"
+          aria-labelledby="browser-state-title"
+        >
+          <AppIcon />
+          <p>Open EPM</p>
+          <h1 id="browser-state-title" ref={heading} tabIndex={-1}>
+            {title}
+          </h1>
+          <div>{description}</div>
+          {pending.length > 0 && (
+            <ul aria-label="Unpublished browser work">
+              {pending.map((item) => (
+                <li key={item.id}>{item.label}</li>
+              ))}
+            </ul>
+          )}
+          {action && perform && (
+            <button type="button" onClick={perform}>
+              {action}
+            </button>
+          )}
+        </section>
+      </main>
+    </dialog>
   );
-}
-
-function pageTitle(page: Page) {
-  return (
-    {
-      home: "Home",
-      applications: "Applications",
-      work: "My Work",
-      server: "Server Administration",
-      overview: "Overview",
-      grid: "Grid",
-      data: "Data",
-      metadata: "Metadata",
-      lists: "Member Lists",
-      rules: "Rules",
-      flows: "Flows",
-      tasks: "Tasks",
-      monitor: "Monitor",
-      security: "Users & Security",
-      administration: "Administration",
-    } as Record<Page, string>
-  )[page];
 }
 
 function Loading({
@@ -3103,7 +4252,6 @@ function AccountCard({
         <span>{initials(name)}</span>
         <div>
           <strong>{name}</strong>
-          <small>Verified identity</small>
         </div>
       </div>
       <dl>
@@ -3120,10 +4268,6 @@ function AccountCard({
       </dl>
       <label>Your personal MCP endpoint</label>
       <code>{identity?.applicationMcpEndpoint || "Not configured"}</code>
-      <p>
-        OAuth identity and current grants remain required for every agent
-        request.
-      </p>
       <button type="button" className="account-signout" onClick={signOut}>
         Sign out
       </button>
@@ -3139,14 +4283,14 @@ function PageHeading({
 }: React.PropsWithChildren<{
   eyebrow: string;
   title: string;
-  description: string;
+  description?: string;
 }>) {
   return (
     <div className="page-heading">
       <div>
         <span>{eyebrow}</span>
-        <h1>{title}</h1>
-        <p>{description}</p>
+        <h1 title={title}>{title}</h1>
+        {description && <p>{description}</p>}
       </div>
       {children}
     </div>
@@ -3154,147 +4298,153 @@ function PageHeading({
 }
 
 function Home({
-  app,
   identity,
-  availablePages,
   serverAvailable,
   go,
 }: {
-  app?: ApplicationSummary;
   identity: SessionIdentity | null;
-  availablePages: readonly { id: Page }[];
   serverAvailable: boolean;
-  go: (page: Page) => void;
+  go: (page: Page, focus?: { section: string }) => void;
 }) {
   const first = (identity?.displayIdentity || "there").split(/[@. ]/)[0];
-  const destinations: { page: Page; title: string; text: string }[] = [
-    {
-      page: "grid",
-      title: "Explore data",
-      text: "Open Grid to browse saved views and inspect values.",
-    },
-    {
-      page: "data",
-      title: "Data tools",
-      text: "Find import, export and supporting detail tools available to you.",
-    },
-    {
-      page: "metadata",
-      title: "Shape your model",
-      text: "Maintain dimensions, members and relationships.",
-    },
-    {
-      page: "rules",
-      title: "Build calculations",
-      text: "Create reusable rules with ordered steps, and schedule them.",
-    },
-    {
-      page: "flows",
-      title: "Follow a workflow",
-      text: "Open Flows to see activities, assignments and evidence.",
-    },
-    {
-      page: "monitor",
-      title: "Inspect activity",
-      text: "Track running work, results and anything needing attention.",
-    },
-  ];
-  const visibleDestinations = destinations.filter((destination) =>
-    availablePages.some((item) => destination.page === item.id),
-  );
   return (
     <div className="page home-page">
-      <PageHeading
-        eyebrow="YOUR WORKSPACE"
-        title={`Welcome back, ${first}`}
-        description="A clear place to work with your models, data and decisions."
-      />
-      <section className="hero-card">
+      <PageHeading eyebrow="" title={`Welcome back, ${first}`} />
+      <section className="home-current-application">
         <div>
-          {app && <span className="pill">CURRENT APPLICATION</span>}
-          <h2>{app?.name || "No applications available"}</h2>
-          <p>
-            {app
-              ? `${app.workspaceName || app.workspaceId} · ${app.applicationId}`
-              : "Applications appear here when your account has access."}
-          </p>
+          <h2>No applications available</h2>
+          <p>Applications appear here when your account has access.</p>
         </div>
         <button
           className="primary"
-          onClick={() =>
-            go(app ? "overview" : serverAvailable ? "server" : "applications")
-          }
+          onClick={() => go(serverAvailable ? "server" : "applications")}
         >
-          {app
-            ? "Open application"
-            : serverAvailable
-              ? "Open Server Administration"
-              : "View applications"}
+          {serverAvailable ? "Open Server Administration" : "View applications"}
           <UiIcon name="arrow" />
         </button>
       </section>
-      {visibleDestinations.length > 0 && (
-        <>
-          <div className="section-title">
-            <div>
-              <h2>What would you like to work on?</h2>
-              <p>Choose a task to open its workspace.</p>
-            </div>
-            <button className="secondary" onClick={() => go("work")}>
-              My work <UiIcon name="arrow" />
-            </button>
-          </div>
-          <div className="action-grid">
-            {visibleDestinations.map((item) => (
-              <Action
-                key={item.page}
-                title={item.title}
-                text={item.text}
-                icon={item.page}
-                onClick={() => go(item.page)}
-              />
-            ))}
-          </div>
-          <div className="home-orientation">
-            <UiIcon name="metadata" />
-            <div>
-              <strong>One model. Connected workspaces.</strong>
-              <p>
-                Metadata defines your structure. The grid and data tools work
-                with its values. Rules and workflows bring that work together.
-              </p>
-            </div>
-          </div>
-        </>
-      )}
     </div>
   );
 }
 
-function Action({
-  title,
-  text,
-  icon,
-  onClick,
+function ApplicationAreaLinks({
+  catalog,
+  go,
 }: {
-  title: string;
-  text: string;
-  icon: string;
-  onClick: () => void;
+  catalog: ApplicationCatalog | null;
+  go: (page: Page, focus?: { section: string }) => void;
 }) {
+  const descriptions: Partial<Record<Page, string>> = {
+    grid: "Saved views and multidimensional values.",
+    work: "Assigned activities and review steps.",
+    flows: "Workflow definitions, runs and activities.",
+    data: "Import and export application data.",
+    monitor: "Running operations, results and recovery.",
+    metadata: "Dimensions, members and hierarchies.",
+    lists: "Reusable member selections and their results.",
+    rules: "Calculation rules, programs and schedules.",
+    security: "People, permissions and resource access.",
+    administration: "Application lifecycle and state.",
+  };
+  const groups = applicationNavigationGroups
+    .map((group) => ({
+      label: group.label,
+      items: group.ids.flatMap((id) => {
+        if (id === "overview") return [];
+        const destination = applicationDestinations.find(
+          (item) => item.id === id,
+        )!;
+        const entry = applicationDestinationTarget(destination.pages, catalog);
+        if (!entry) return [];
+        const related: { label: string; target: Page; section?: string }[] = [];
+        if (id === "work") {
+          if (
+            entry.target !== "flows" &&
+            applicationPageVisible("flows", catalog)
+          )
+            related.push({ label: "Workflows", target: "flows" });
+          if (
+            entry.section !== "decisions" &&
+            applicationPageVisible("work", catalog, "decisions")
+          )
+            related.push({
+              label: "Application decisions",
+              target: "work",
+              section: "decisions",
+            });
+        }
+        if (
+          id === "metadata" &&
+          entry.target !== "lists" &&
+          applicationPageVisible("lists", catalog)
+        )
+          related.push({ label: "Member lists", target: "lists" });
+        return [{ ...destination, ...entry, related }];
+      }),
+    }))
+    .filter((group) => group.items.length > 0);
+  if (!groups.length) return null;
   return (
-    <button className="action-card" onClick={onClick}>
-      <span>
-        <UiIcon name={icon} />
-      </span>
-      <div>
-        <strong>{title}</strong>
-        <p>{text}</p>
-      </div>
-      <em>
-        <UiIcon name="arrow" />
-      </em>
-    </button>
+    <section className="application-areas" aria-label="Application areas">
+      {groups.map((group) => (
+        <section
+          className="application-area-group"
+          key={group.label}
+          aria-label={group.label}
+        >
+          <h2>{group.label}</h2>
+          <ul>
+            {group.items.map((item) => (
+              <li key={item.id}>
+                <button
+                  className="application-area-link"
+                  onClick={() =>
+                    go(
+                      item.target,
+                      item.section ? { section: item.section } : undefined,
+                    )
+                  }
+                >
+                  <span className="application-area-icon" aria-hidden="true">
+                    <UiIcon name={item.id} />
+                  </span>
+                  <span className="application-area-description">
+                    <strong>{item.label}</strong>{" "}
+                    <span>
+                      {item.section === "decisions"
+                        ? "Application decisions and their rationale."
+                        : descriptions[item.target]}
+                    </span>
+                  </span>
+                  <span className="application-area-arrow" aria-hidden="true">
+                    →
+                  </span>
+                </button>
+                {item.related.length > 0 && (
+                  <div className="application-area-related">
+                    {item.related.map((link) => (
+                      <button
+                        key={link.label}
+                        onClick={() =>
+                          go(
+                            link.target,
+                            link.section
+                              ? { section: link.section }
+                              : undefined,
+                          )
+                        }
+                      >
+                        {link.label} →
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
+    </section>
   );
 }
 
@@ -3303,7 +4453,7 @@ type OverviewActivity = {
   inspectedTasks: number;
   running: number;
   attention: number;
-  recentTasks: Array<TaskListRow & { initiatorKind?: string }>;
+  recentTasks: Array<TaskListRow & { sourceId?: string }>;
 };
 
 type OverviewScope = {
@@ -3316,16 +4466,22 @@ type OverviewRead<T> =
   | { scope: OverviewScope; value?: undefined; error: string };
 
 export function Overview({
+  home = false,
   app,
   catalog,
   catalogueUnavailable = false,
   go,
+  openTask,
+  openWork,
   onRequestTransition = (action) => action(),
 }: {
+  home?: boolean;
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   catalogueUnavailable?: boolean;
-  go: (page: Page) => void;
+  go: (page: Page, focus?: { section: string }) => void;
+  openTask?: (taskId: string) => void;
+  openWork?: (occurrenceId: string, activityId: string) => void;
   onRequestTransition?: (action: () => void) => void;
 }) {
   const workspaceId = app?.workspaceId;
@@ -3338,7 +4494,7 @@ export function Overview({
     [workspaceId, applicationId, catalog],
   );
   const [workRead, setWorkRead] = useState<OverviewRead<{
-    count: number;
+    items: WorkflowWorkItem[];
     hasMore: boolean;
   }> | null>(null);
   const [activityRead, setActivityRead] =
@@ -3351,9 +4507,16 @@ export function Overview({
     catalog?.functions["application.workflow.worklist"],
   );
   const canInspectActivity =
+    Boolean(catalog) &&
     catalog?.applicationAccess.authorizationModel !== "group_assignments" &&
     applicationPageVisible("monitor", catalog);
-  const canOpenGrid = applicationPageVisible("grid", catalog);
+  const canOpenGrid =
+    Boolean(catalog) && applicationPageVisible("grid", catalog);
+  const canOpenModel = Boolean(catalog?.functions["metadata.dimension.create"]);
+  const showWork = canReadWork || !catalog;
+  const hasActivity = Boolean(
+    activity && (activity.inspectedTasks > 0 || activity.tasksHaveMore),
+  );
 
   useEffect(() => {
     if (!context) return;
@@ -3364,20 +4527,13 @@ export function Overview({
       applicationId: context.applicationId,
     };
     if (canReadWork)
-      void readProgram<{ items: unknown[]; nextCursor?: unknown }>(
-        scope,
-        "application.workflow.worklist",
-        { limit: 100 },
-        signal,
-      )
+      void readWorkflowWorklistPage(scope, { includeBlocked: false }, signal)
         .then((flow) => {
-          if (!Array.isArray(flow.items))
-            throw new Error("Workflow worklist rows are invalid.");
           if (!signal.aborted)
             setWorkRead({
               scope: context,
               value: {
-                count: flow.items.length,
+                items: flow.items,
                 hasMore: Boolean(flow.nextCursor),
               },
             });
@@ -3434,163 +4590,241 @@ export function Overview({
   return (
     <div className="page overview-page">
       <PageHeading
-        eyebrow="Application overview"
+        eyebrow={home ? "Current application" : "Application overview"}
         title={app.name}
-        description="Your work, recent activity and model context in one place."
+        description={
+          home
+            ? `${app.workspaceName || app.workspaceId} · ${app.applicationId}`
+            : undefined
+        }
       >
-        {canOpenGrid && (
-          <button className="primary" onClick={() => go("grid")}>
-            Open Grid →
-          </button>
-        )}
-        {!canOpenGrid && applicationPageVisible("security", catalog) && (
-          <button className="primary" onClick={() => go("security")}>
-            Review application access
-          </button>
-        )}
+        <div className="overview-entry-actions">
+          {home && (
+            <button onClick={() => go("applications")}>
+              Choose another application
+            </button>
+          )}
+          {canOpenModel && (
+            <button className="primary" onClick={() => go("metadata")}>
+              Open model →
+            </button>
+          )}
+          {canOpenGrid && (
+            <button
+              className={canOpenModel ? undefined : "primary"}
+              onClick={() => go("grid")}
+            >
+              Open data views →
+            </button>
+          )}
+          {!canOpenGrid && applicationPageVisible("security", catalog) && (
+            <button
+              className={canOpenModel ? undefined : "primary"}
+              onClick={() => go("security")}
+            >
+              Manage application access
+            </button>
+          )}
+        </div>
       </PageHeading>
-      <div className="metric-grid">
-        <Metric
-          value={work ? `${work.count}${work.hasMore ? "+" : ""}` : "—"}
-          label="Ready for you"
-        />
-        {canInspectActivity && (
-          <Metric
-            value={activity ? String(activity.running) : "—"}
-            label="In progress"
-          />
-        )}
-        {canInspectActivity && (
-          <Metric
-            value={activity ? String(activity.attention) : "—"}
-            label="Needs attention"
-          />
-        )}
-      </div>
-      {!work ? (
-        <p className="data-scope-note" role="status">
-          {!catalog
-            ? catalogueUnavailable
-              ? "Access to assigned work could not be confirmed."
-              : "Checking access to assigned work…"
-            : !canReadWork
-              ? "The current application catalogue does not include assigned work."
-              : currentWork?.error !== undefined
-                ? "Assigned work could not be loaded."
-                : "Loading assigned work…"}
-        </p>
-      ) : (
-        work.hasMore && (
-          <p className="data-scope-note">
-            Ready for you shows + because more assigned work is available.
-          </p>
-        )
-      )}
-      {activity && (
-        <p className="data-scope-note">
-          {`In progress and Needs attention count matches in ${activity.inspectedTasks} inspected tasks.`}
-          {activity.tasksHaveMore
-            ? " More tasks are available. Their progress and attention counts are unknown."
-            : " No further tasks were reported by this read."}
-        </p>
-      )}
-      {(currentWork?.error || currentActivity?.error) && (
-        <div className="alert" role="alert">
-          {currentWork?.error && <p>{currentWork.error}</p>}
-          {currentActivity?.error && <p>{currentActivity.error}</p>}
+      {(showWork || canInspectActivity) && (
+        <div
+          className={`overview-grid${showWork && canInspectActivity ? "" : " overview-single-column"}`}
+        >
+          {showWork && (
+            <section
+              className={`panel overview-work${work?.items.length ? "" : " overview-compact"}`}
+              aria-labelledby="overview-work-title"
+            >
+              <div className="section-title">
+                <div className="overview-work-heading">
+                  <h2 id="overview-work-title">Ready for you</h2>
+                  <output
+                    className="overview-work-count"
+                    aria-label="Ready activity count"
+                  >
+                    {work
+                      ? `${work.items.length}${work.hasMore ? "+" : ""}`
+                      : "—"}
+                  </output>
+                </div>
+                {canReadWork && (
+                  <button onClick={() => go("work")}>Open My Work →</button>
+                )}
+              </div>
+              {work ? (
+                work.items.length ? (
+                  <>
+                    <ul className="overview-work-list">
+                      {work.items.slice(0, 4).map((item, index) => (
+                        <li
+                          key={`${item.occurrenceId}\u0000${item.activityId}`}
+                        >
+                          <button
+                            className="overview-work-link"
+                            aria-describedby={`overview-work-context-${index}`}
+                            onClick={() =>
+                              openWork
+                                ? openWork(item.occurrenceId, item.activityId)
+                                : go("work")
+                            }
+                          >
+                            <span>{item.name || item.activityId}</span>
+                            <UiIcon name="arrow" />
+                          </button>
+                          <div
+                            className="overview-work-context"
+                            id={`overview-work-context-${index}`}
+                          >
+                            <p>
+                              {item.flowName ||
+                                item.flowId ||
+                                item.occurrenceId}
+                            </p>
+                            <small>
+                              {recordedTimestampLabel(item.occurrenceStartedAt)
+                                ? `Started ${recordedTimestampLabel(item.occurrenceStartedAt)}`
+                                : `Run ${item.occurrenceId}`}
+                            </small>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                    {(work.items.length > 4 || work.hasMore) && (
+                      <p className="data-scope-note">
+                        Showing {Math.min(4, work.items.length)} of{" "}
+                        {work.items.length}
+                        {work.hasMore ? "+" : ""} ready activities.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p className="overview-work-state">
+                    {work.hasMore
+                      ? "No ready activities on this page. Open My Work to see the remaining activities."
+                      : "No activities are ready for you."}
+                  </p>
+                )
+              ) : (
+                <div
+                  className="overview-work-state"
+                  role={
+                    currentWork?.error || catalogueUnavailable
+                      ? "alert"
+                      : "status"
+                  }
+                >
+                  {!catalog ? (
+                    catalogueUnavailable ? (
+                      "Assigned work is unavailable. Reopen the application to retry."
+                    ) : (
+                      "Loading assigned work…"
+                    )
+                  ) : currentWork?.error !== undefined ? (
+                    <>
+                      <p>
+                        Assigned work could not be loaded. Open My Work to
+                        retry.
+                      </p>
+                      <p>{currentWork.error}</p>
+                    </>
+                  ) : (
+                    "Loading assigned work…"
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+          {canInspectActivity && (
+            <section
+              className={`panel overview-activity${hasActivity ? "" : " overview-compact"}`}
+              aria-labelledby="overview-activity-title"
+            >
+              <div className="section-title">
+                <h2 id="overview-activity-title">Recent activity</h2>
+                <button onClick={() => go("monitor")}>Open Activity →</button>
+              </div>
+              {hasActivity && (
+                <div className="metric-grid">
+                  <Metric
+                    value={activity ? String(activity.running) : "—"}
+                    label="In progress"
+                    action={() => go("monitor")}
+                    actionLabel="Open Activity"
+                  />
+                  <Metric
+                    value={activity ? String(activity.attention) : "—"}
+                    label="Needs attention"
+                    action={() => go("monitor")}
+                    actionLabel="Open Activity"
+                  />
+                </div>
+              )}
+              {hasActivity && activity && (
+                <p className="data-scope-note">{`Within ${activity.inspectedTasks} loaded operations${activity.tasksHaveMore ? "; more available" : ""}.`}</p>
+              )}
+              {currentActivity?.error && (
+                <div className="alert" role="alert">
+                  <p>Activity could not be loaded. Open Activity to retry.</p>
+                  <p>{currentActivity.error}</p>
+                </div>
+              )}
+              {activity?.recentTasks.length ? (
+                <div className="overview-task-list">
+                  {activity.recentTasks.map((task) => (
+                    <article key={task.taskId}>
+                      <span className="status-pill">
+                        {taskStatusLabel(task.status)}
+                      </span>
+                      <div>
+                        <button
+                          className="overview-task-link"
+                          onClick={() =>
+                            openTask ? openTask(task.taskId) : go("monitor")
+                          }
+                        >
+                          {taskFunctionLabel(task.function)}
+                        </button>
+                        <small>{task.sourceId || task.taskId}</small>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              ) : (
+                !currentActivity?.error && (
+                  <p className="overview-work-state" role="status">
+                    {activity
+                      ? "No recent activity is visible."
+                      : "Loading recent activity…"}
+                  </p>
+                )
+              )}
+            </section>
+          )}
         </div>
       )}
-      <div className="overview-grid">
-        <section className="panel">
-          <div className="section-title">
-            <div>
-              <h2>Continue working</h2>
-              <p>Open the area that matches your current task.</p>
-            </div>
+      <ApplicationAreaLinks catalog={catalog} go={go} />
+      <details className="model-details">
+        <summary>Application details</summary>
+        <dl>
+          <div>
+            <dt>Application</dt>
+            <dd>{app.name}</dd>
           </div>
-          <div className="journey-list">
-            {canOpenGrid && (
-              <Action
-                title="Open cube grid"
-                text="Open a saved view or explore the data available to you."
-                icon="grid"
-                onClick={() => go("grid")}
-              />
-            )}
-            {applicationPageVisible("rules", catalog) && (
-              <Action
-                title="Build generic rules"
-                text="Build calculations as rules with ordered steps. Set a schedule for recurring work."
-                icon="rules"
-                onClick={() => go("rules")}
-              />
-            )}
-            {applicationPageVisible("flows", catalog) && (
-              <Action
-                title="Review flows"
-                text="Assignments, review steps and governed evidence."
-                icon="flows"
-                onClick={() => go("flows")}
-              />
-            )}
+          <div>
+            <dt>Your role</dt>
+            <dd>{catalog ? applicationRoleLabel(catalog) : "—"}</dd>
           </div>
-        </section>
-        <section className="panel overview-activity">
-          {canInspectActivity && (
-            <div className="section-title">
-              <div>
-                <h2>Recent governed activity</h2>
-                <p>Human and agent work from the durable task record.</p>
-              </div>
-              <button onClick={() => go("monitor")}>Open Monitor</button>
-            </div>
-          )}
-          {canInspectActivity &&
-            (activity?.recentTasks.length ? (
-              <div className="overview-task-list">
-                {activity.recentTasks.map((task) => (
-                  <article key={task.taskId}>
-                    <span className="status-pill">{task.status}</span>
-                    <strong>{task.function}</strong>
-                    <small>{task.initiatorKind || "Verified user"}</small>
-                  </article>
-                ))}
-              </div>
-            ) : (
-              <div className="empty-state">
-                {currentActivity?.error !== undefined ||
-                (!catalog && catalogueUnavailable)
-                  ? "Activity could not be loaded. Open Monitor to retry."
-                  : activity
-                    ? "No recent activity is visible."
-                    : catalog
-                      ? "Loading recent activity…"
-                      : "Checking access to recent activity…"}
-              </div>
-            ))}
-          <details className="model-details">
-            <summary>Application details</summary>
-            <dl>
-              <div>
-                <dt>Application</dt>
-                <dd>{app.name}</dd>
-              </div>
-              <div>
-                <dt>Your role</dt>
-                <dd>{catalog ? applicationRoleLabel(catalog) : "—"}</dd>
-              </div>
-              <div>
-                <dt>Lifecycle state</dt>
-                <dd>{app.status}</dd>
-              </div>
-              <div>
-                <dt>Model type</dt>
-                <dd>{app.kind || "Multidimensional EPM"}</dd>
-              </div>
-            </dl>
-          </details>
-        </section>
-      </div>
+          <div>
+            <dt>Lifecycle state</dt>
+            <dd>{app.status}</dd>
+          </div>
+          <div>
+            <dt>Model type</dt>
+            <dd>{app.kind || "Multidimensional EPM"}</dd>
+          </div>
+        </dl>
+      </details>
       {catalog && (
         <ApplicationDecisions
           key={`${app.workspaceId}:${app.applicationId}`}
@@ -3606,11 +4840,29 @@ export function Overview({
   );
 }
 
-function Metric({ value, label }: { value: string; label: string }) {
-  return (
-    <div className="metric">
+function Metric({
+  value,
+  label,
+  action,
+  actionLabel,
+}: {
+  value: string;
+  label: string;
+  action?: () => void;
+  actionLabel?: string;
+}) {
+  const content = (
+    <>
       <strong>{value}</strong>
       <span>{label}</span>
-    </div>
+      {action && <small>{actionLabel} →</small>}
+    </>
+  );
+  return action ? (
+    <button type="button" className="metric" onClick={action}>
+      {content}
+    </button>
+  ) : (
+    <div className="metric">{content}</div>
   );
 }

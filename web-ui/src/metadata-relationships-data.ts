@@ -26,6 +26,7 @@ export function collectMetadataRelationships(
   expectedMetadataRevision: number | null,
   readPage: (arguments_: Record<string, unknown>) => Promise<RelationshipPage>,
   hierarchyId?: string,
+  pageSize = 100,
 ) {
   return collectAllContinuations<RelationshipPage, MetadataRelationship>({
     label: "Relationship catalogue",
@@ -35,7 +36,7 @@ export function collectMetadataRelationships(
           ? { cursor }
           : {
               dimension: dimensionId,
-              limit: 100,
+              limit: pageSize,
               ...(hierarchyId ? { hierarchyId } : {}),
             },
       ),

@@ -16,8 +16,16 @@ from .postgres_processing_limits import configure_statement_timeout,lock_busy_bo
 from .postgres_fact_reconstruction_job import _heartbeat
 
 FUNCTION='facts.projections.cleanup'
-COMPILER='projection-generations-cleanup-v1'
+LEGACY_COMPILER='projection-generations-cleanup-v1'
+COMPILER='projection-generations-cleanup-v2'
 EXECUTION_SECONDS=20
+LEGACY_PLAN_DIGEST=_canonical_digest({'function':FUNCTION,'compiler':LEGACY_COMPILER,
+    'source':'native-recovery-manifest','effect':'bounded-inactive-generation-deletion',
+    'publication':'technical-receipt-no-active-pointer-change','checkpoint':'durable-ready-yield',
+    'retryAccounting':'successful-quantum-does-not-consume-failure-attempt',
+    'preserve':['active-generation','canonical-events','source-history','change-ids',
+                'data-revision','metadata-revision','policy-revision','schema-epoch'],
+    'executionSeconds':EXECUTION_SECONDS})
 PLAN_DIGEST=_canonical_digest({'function':FUNCTION,'compiler':COMPILER,
     'source':'native-recovery-manifest','effect':'bounded-inactive-generation-deletion',
     'publication':'technical-receipt-no-active-pointer-change','checkpoint':'durable-ready-yield',
@@ -54,8 +62,10 @@ def intent(raw):
     return {'rebuildJobId':args['rebuildJobId'],'generationKind':args['generationKind'],'reason':reason.strip()}
 
 
-def compile_program(raw,target):
+def compile_program(raw,target,*,version=2):
     args=intent(raw)
+    if type(version) is not int or version not in (1,2):
+        raise ValueError('CLEANUP_NORMALIZED_INVALID')
     if (not isinstance(target,dict)
             or type(target.get('targetGeneration')) is not int or target['targetGeneration']<0
             or type(target.get('schemaEpoch')) is not int or target['schemaEpoch']<0
@@ -63,20 +73,24 @@ def compile_program(raw,target):
             or len(target['recoveryProgramDigest'])!=64
             or any(c not in '0123456789abcdef' for c in target['recoveryProgramDigest'])):
         raise ValueError('CLEANUP_TARGET_INVALID')
-    return {'version':1,'function':FUNCTION,**args,**{key:target[key] for key in _PINS}}
+    return {'version':version,'function':FUNCTION,**args,**{key:target[key] for key in _PINS}}
 
 
 def decode_program(value):
     try:
         if (not isinstance(value,dict) or set(value)!={'version','function','reason','rebuildJobId',
-                'generationKind',*_PINS} or type(value['version']) is not int or value['version']!=1):
+                'generationKind',*_PINS} or type(value['version']) is not int or value['version'] not in (1,2)):
             raise ValueError('shape')
         checked=compile_program({'languageVersion':2,'function':value['function'],'arguments':{
-            key:value[key] for key in ('rebuildJobId','generationKind','reason')}},value)
+            key:value[key] for key in ('rebuildJobId','generationKind','reason')}},value,version=value['version'])
         if checked!=value:raise ValueError('noncanonical')
         return checked
     except (KeyError,TypeError,ValueError) as error:
         raise ValueError('CLEANUP_NORMALIZED_INVALID') from error
+
+
+def compiler_for(normalized):
+    return (LEGACY_COMPILER,LEGACY_PLAN_DIGEST) if normalized['version']==1 else (COMPILER,PLAN_DIGEST)
 
 
 def resolve_target(db,scope,args):
@@ -129,6 +143,7 @@ def submit(language,scope,raw,token,key,dependencies):
                 (scope.workspace_id,scope.application_id,language.identity.issuer,language.identity.subject_id,key)).fetchone()
             if prior:
                 normalized=decode_program(prior['normalized_program'])
+                accepted_compiler,accepted_plan=compiler_for(normalized)
                 signed=language._unpack_preview(scope,FUNCTION,token,allow_expired=True)
                 revisions={k:prior['expected_'+k] for k in ('metadata_revision','data_revision','policy_revision')}
                 if (set(signed)!=keys or signed['programDigest']!=_canonical_digest(normalized)
@@ -139,14 +154,14 @@ def submit(language,scope,raw,token,key,dependencies):
                 descriptor=_job_request_descriptor(scope,language.identity,
                     function_name=FUNCTION,
                     program_digest=_canonical_digest(normalized),
-                    compiler_version=COMPILER,plan_digest=PLAN_DIGEST,
+                    compiler_version=accepted_compiler,plan_digest=accepted_plan,
                     revisions=(prior['expected_metadata_revision'],
                         prior['expected_data_revision'],prior['expected_policy_revision']),
                     resource_class='long',dependencies=dependencies,
                     authorization_scope_digest=auth_scope,
                     verified_groups=access.groups)
                 if (any(normalized[k]!=args[k] for k in args) or prior['function_name']!=FUNCTION
-                        or prior['compiler_version']!=COMPILER or prior['plan_digest']!=PLAN_DIGEST
+                        or prior['compiler_version']!=accepted_compiler or prior['plan_digest']!=accepted_plan
                         or prior['program_digest']!=descriptor['programDigest'] or prior['resource_class']!='long'
                         or prior['request_digest']!=_canonical_digest(descriptor)):
                     raise ValueError('CLEANUP_IDEMPOTENCY_CONFLICT')
@@ -201,6 +216,8 @@ class PostgresProjectionCleanupPublisher:
                             or job['issuer']!=self.identity.issuer or job['subject_id']!=self.identity.subject_id):
                         raise ValueError('STALE_WORKER_FENCE')
                     normalized=decode_program(job['normalized_program'])
+                    if normalized['version']!=2:
+                        raise ValueError('CLEANUP_RETIRED_COMPILER')
                     if (job['function_name']!=FUNCTION or job['compiler_version']!=COMPILER
                             or job['plan_digest']!=PLAN_DIGEST or job['program_digest']!=_canonical_digest(normalized)
                             or job['resource_class']!='long'):raise ValueError('CLEANUP_JOB_INVALID')
@@ -217,7 +234,7 @@ class PostgresProjectionCleanupPublisher:
                     valid=isinstance(result,dict) and result.get('targetGeneration')==normalized['targetGeneration']
                     if valid and result.get('checkpoint') is True:
                         valid=(result.get('status')=='ready' and result.get('phase') in (
-                            'numeric','text','detail','generic','members','projection','publish')
+                            'numeric','text','detail','members','projection','publish')
                             and type(result.get('deletedRows')) is int and 0<=result['deletedRows']<=128
                             and type(result.get('serializedBytes')) is int and result['serializedBytes']>=0
                             and (result['serializedBytes']<=1048576 or result['deletedRows']==1)
@@ -244,20 +261,21 @@ def catalog():
                 'reason':{'type':'string','minLength':1,
                     'description':'The fixed owner trims whitespace, then requires 1–500 characters; NUL is forbidden. Raw length is not the trimmed length.'}}}}}
     return {FUNCTION:{'mode':'durable_write','permission':'admin','previewRequired':True,'idempotencyRequired':True,
-        'workClass':'long','arguments':{'rebuildJobId':'Existing V2 recovery job ID',
+        'workClass':'long','arguments':{'rebuildJobId':'Existing current recovery job ID',
             'generationKind':'abandoned target of a failed/cancelled build or retired source of a published build',
             'reason':'1–500 nonblank characters'},'result':'jobId then bounded hidden-row deletion checkpoints and receipt',
         'programContract':{'programSchema':schema,
             'resultSchema':outputs['submission']['schema'],'resultSchemaScope':'envelope',
             'outputSchemas':outputs,
+            'historicalOutputSchemas':historical_output_schemas(),
             'examples':[{'name':'Reclaim a retired source generation',
                 'program':{'languageVersion':2,'function':FUNCTION,'arguments':{
                     'rebuildJobId':'a'*32,'generationKind':'retired','reason':'Reclaim an obsolete derived generation'}},
-                'prerequisites':'Replace the synthetic rebuildJobId with an existing published V2 rebuild in this authorized disposable application. Its native recovery manifest must identify an original generation that is no longer active. Current Administrator permission and unchanged schema are required; a published receipt alone does not authorize an active target.'},
+                'prerequisites':'Replace the synthetic rebuildJobId with an existing published current rebuild in this authorized disposable application. Its native recovery manifest must identify an original generation that is no longer active. Current Administrator permission and unchanged schema are required; a published receipt alone does not authorize an active target.'},
                 {'name':'Reclaim an abandoned incomplete generation',
                 'program':{'languageVersion':2,'function':FUNCTION,'arguments':{
                     'rebuildJobId':'b'*32,'generationKind':'abandoned','reason':'Reclaim an abandoned incomplete derived generation'}},
-                'prerequisites':'Replace the synthetic rebuildJobId with an existing failed or cancelled V2 rebuild that created a native recovery manifest but never published. Its incomplete target must remain inactive; a never-started job without a target is insufficient. Current Administrator permission and unchanged schema are required. Use existing failed/cancelled work, not direct SQL or an intentional corruption of business history.'}],
+                'prerequisites':'Replace the synthetic rebuildJobId with an existing failed or cancelled current rebuild that created a native recovery manifest but never published. Its incomplete target must remain inactive; a never-started job without a target is insufficient. Current Administrator permission and unchanged schema are required. Use existing failed/cancelled work, not direct SQL or an intentional corruption of business history.'}],
             'exampleWorkflow':'Discover the original owned rebuild job and bind its exact ID. Preview lets the native owner resolve the inactive generation and pins; submit the unchanged program with original preview and operation admission, then inspect that owned cleanup job until publication or failure. Do not send a target generation or private manifest.',
             'semanticRules':['Administrator permission is required at preview, admission, replay and each worker quantum.',
                 'Native recovery metadata selects the target; arbitrary generation numbers or rows are forbidden.',
@@ -272,7 +290,7 @@ def catalog():
 
 
 def output_schemas():
-    """Describe preview and native migration 0082's bounded cleanup results."""
+    """Describe current preview and bounded cleanup results."""
     from .postgres_jobs import job_submission_schema
     from .postgres_numeric_catalog import obj
     dialect = 'https://json-schema.org/draft/2020-12/schema'
@@ -286,7 +304,7 @@ def output_schemas():
             'metadata_revision', 'data_revision', 'policy_revision')}),
         'workClass': {'const': 'long'}, 'targetGeneration': count,
         'recoveryProgramDigest': digest, 'schemaEpoch': count})}
-    phases = ('numeric', 'text', 'detail', 'generic', 'members', 'projection')
+    phases = ('numeric', 'text', 'detail', 'members', 'projection')
     checkpoint = {'$schema': dialect, **obj({
         'status': {'const': 'ready'}, 'checkpoint': {'type': 'boolean', 'const': True},
         'phase': {'enum': [*phases, 'publish']},
@@ -311,3 +329,16 @@ def output_schemas():
             'surface': 'read_v2_job / POST /api/job result field when checkpoint is true. Last durable deletion checkpoint; inspect outer job status separately. A single oversized row may exceed the 1048576-byte quantum bound.'},
         'publishedResult': {'schema': published, 'scope': 'result',
             'surface': 'read_v2_job / POST /api/job result field when cleanup is published; also its operation receipt result. Not the whole job or worker wrapper.'}}
+
+
+def historical_output_schemas():
+    """Passive schemas for retained receipts; no historical cleanup executor."""
+    import copy
+    outputs=copy.deepcopy(output_schemas())
+    outputs['checkpointResult']['schema']['properties']['phase']['enum'].insert(3,'generic')
+    projections=outputs['publishedResult']['schema']['properties']['projections']
+    projections['properties']['generic']={'type':'integer','minimum':0}
+    projections['required'].append('generic')
+    for name in ('checkpointResult','publishedResult'):
+        outputs[name]['surface']='Retained cleanup V1 job or receipt result; no historical authoring or execution.'
+    return {LEGACY_COMPILER:{name:outputs[name] for name in ('checkpointResult','publishedResult')}}

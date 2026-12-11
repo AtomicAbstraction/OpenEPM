@@ -22,20 +22,6 @@ const result = (value: unknown) =>
   new Response(JSON.stringify({ result: value }));
 const denied = () =>
   new Response(JSON.stringify({ code: "OLD_READ_DENIED" }), { status: 403 });
-const tables = (name: string, nextAfterTableId: string | null = null) =>
-  result({
-    rows: [
-      { table_id: "table_a", name: `${name} A`, status: "Active" },
-      { table_id: "table_b", name: `${name} B`, status: "Active" },
-    ],
-    nextAfterTableId,
-  });
-const facts = (label: string, nextCursor: string | null = null) =>
-  result({
-    rows: [{ series_key: label, value: { exact: label }, change_id: label }],
-    snapshotRevision: 1,
-    nextCursor,
-  });
 const members = (label: string) =>
   result({
     rows: [{ member_id: label, name: label, status: "Active" }],
@@ -52,6 +38,7 @@ const defer = () => {
 async function setup(
   handler?: (call: Call) => Response | Promise<Response> | undefined,
   onCommit?: () => void,
+  semantics: "stored" | "own" = "stored",
 ) {
   const calls: Call[] = [];
   let app = {
@@ -72,8 +59,8 @@ async function setup(
       [
         "metadata.dimension.list",
         "metadata.member.list",
-        "facts.generic.table.list",
-        "facts.generic.value.snapshot.scan",
+        "facts.cube.scan",
+        ...(semantics === "own" ? ["facts.cube.resolved.read"] : []),
       ].map((name) => [name, {}]),
     ),
     enabledCapabilities: [],
@@ -112,10 +99,6 @@ async function setup(
           metadataRevision: 1,
           nextAfterMemberId: null,
         });
-      if (call.function === "facts.generic.table.list")
-        return tables("Current");
-      if (call.function === "facts.generic.value.snapshot.scan")
-        return facts(`Current-${call.arguments.tableId}`);
       throw new Error(`Unexpected function ${call.function}`);
     }),
   );
@@ -124,7 +107,7 @@ async function setup(
       <Analyze app={app} catalog={catalog} index={0} subject={subject} />
     );
     return onCommit ? (
-      <Profiler id="generic-context-readiness" onRender={onCommit}>
+      <Profiler id="grid-context-readiness" onRender={onCommit}>
         {analyze}
       </Profiler>
     ) : (
@@ -158,6 +141,97 @@ async function setup(
 }
 const changes = ["application", "identity", "grant"] as const;
 const outcomes = ["success", "denial"] as const;
+
+it.each(["stored", "own"] as const)(
+  "describes the broad %s POV without choosing a member or inferring scope from returned rows",
+  async (semantics) => {
+    const pending = defer();
+    const { calls } = await setup(
+      (call) =>
+        call.function.startsWith("facts.") ? pending.promise : undefined,
+      undefined,
+      semantics,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
+    await within(screen.getByLabelText("Rows")).findByRole("option", {
+      name: "Account",
+    });
+    fireEvent.change(screen.getByLabelText("Rows"), {
+      target: { value: "Account" },
+    });
+    fireEvent.change(screen.getByLabelText("Columns"), {
+      target: { value: "Period" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+    await waitFor(() =>
+      expect(
+        calls.filter((call) => call.function.startsWith("facts.")),
+      ).toHaveLength(1),
+    );
+    const read = calls.find((call) => call.function.startsWith("facts."))!;
+    if (semantics === "stored") expect(read.arguments.members).toEqual({});
+    else
+      expect(
+        read.arguments.selection.dimensions.find(
+          (d: any) => d.dimensionId === "Scenario",
+        ),
+      ).toEqual({
+        dimensionId: "Scenario",
+        include: {
+          kind: "members",
+          memberIds: ["Default-Scenario", "Manual-Scenario"],
+        },
+        exclude: null,
+      });
+    const label = semantics === "stored" ? "All members" : "All active members";
+    expect(
+      screen.getByRole("button", { name: `Scenario ${label}, point of view` }),
+    ).toBeVisible();
+    // One visible coordinate must not be mistaken for a one-member filter.
+    await act(async () =>
+      pending.resolve(
+        semantics === "stored"
+          ? currentGridPage("42.00000000")
+          : result({
+              rows: [
+                {
+                  members: {
+                    Account: "Default-Account",
+                    Period: "Default-Period",
+                    Scenario: "Default-Scenario",
+                    Region: "Default-Region",
+                  },
+                  present: true,
+                  value: "42.00000000",
+                  resultUnit: "numeric",
+                  origin: "input",
+                  currentness: "current",
+                  resultStateToken: null,
+                  lineage: [],
+                },
+              ],
+              snapshot: { commitRevision: 1 },
+              stages: [],
+              presentation: {
+                pageSize: 100,
+                suppression: { missing: false, zero: false },
+                rowCount: 1,
+                memberOrder: {},
+              },
+            }),
+      ),
+    );
+    await screen.findByRole("button", { name: /\. 42\.00000000$/ });
+    expect(
+      screen.getByRole("button", { name: `Scenario ${label}, point of view` }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", {
+        name: "Scenario Default Scenario, point of view",
+      }),
+    ).not.toBeInTheDocument();
+  },
+);
 
 it("offers only current fact axes in the Grid layout", async () => {
   await setup((call) =>
@@ -200,339 +274,13 @@ it("offers only current fact axes in the Grid layout", async () => {
         })
       : undefined,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
   const rows = within(screen.getByRole("combobox", { name: "Rows" }));
   expect(
     await rows.findByRole("option", { name: "Region" }),
   ).toBeInTheDocument();
   expect(rows.queryByRole("option", { name: "Quote currency" })).toBeNull();
   expect(rows.queryByRole("option", { name: "Former channel" })).toBeNull();
-});
-
-it.each(
-  changes.flatMap((change) =>
-    outcomes.map((outcome) => [change, outcome] as const),
-  ),
-)(
-  "ignores late generic discovery %s context / %s, including continuation and finalization",
-  async (change, outcome) => {
-    const old = defer(),
-      current = defer();
-    let lists = 0;
-    const { calls, switchContext } = await setup((call) =>
-      call.function === "facts.generic.table.list"
-        ? ++lists === 1
-          ? old.promise
-          : current.promise
-        : undefined,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await waitFor(() => expect(lists).toBe(1));
-    const oldCall = calls.find(
-      (call) => call.function === "facts.generic.table.list",
-    )!;
-    await switchContext(change);
-    expect(oldCall.signal?.aborted).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await waitFor(() => expect(lists).toBe(2));
-    await act(async () =>
-      old.resolve(
-        outcome === "success"
-          ? tables("Old private table", "old-continuation")
-          : denied(),
-      ),
-    );
-    expect(
-      screen.getByRole("button", { name: "Generic facts" }),
-    ).toBeDisabled();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.queryByText(/Old private table/)).not.toBeInTheDocument();
-    expect(lists).toBe(2);
-    await act(async () => current.resolve(tables("Current table")));
-    expect(screen.getByLabelText("Generic fact table")).toHaveValue("table_a");
-    expect(
-      screen.getByRole("option", { name: "Current table A" }),
-    ).toBeInTheDocument();
-  },
-);
-
-it.each(
-  changes.flatMap((change) =>
-    outcomes.map((outcome) => [change, outcome] as const),
-  ),
-)(
-  "hides loaded generic records and rejects late page %s context / %s",
-  async (change, outcome) => {
-    const old = defer(),
-      current = defer();
-    let reads = 0;
-    const { calls, switchContext } = await setup((call) =>
-      call.function === "facts.generic.value.snapshot.scan"
-        ? ++reads === 1
-          ? facts("Old private record", "old-page")
-          : reads === 2
-            ? old.promise
-            : current.promise
-        : undefined,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await screen.findByLabelText("Generic fact table");
-    fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-    await screen.findByText("Old private record", { selector: "th" });
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await waitFor(() => expect(reads).toBe(2));
-    await switchContext(change);
-    expect(screen.queryByText("Old private record")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Generic fact table")).toHaveValue("");
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await waitFor(() =>
-      expect(screen.getByLabelText("Generic fact table")).toHaveValue(
-        "table_a",
-      ),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-    await waitFor(() => expect(reads).toBe(3));
-    const currentRead = calls.filter(
-      (call) => call.function === "facts.generic.value.snapshot.scan",
-    )[2];
-    expect(currentRead.signal?.aborted).toBe(false);
-    await act(async () =>
-      old.resolve(
-        outcome === "success" ? facts("Late private page") : denied(),
-      ),
-    );
-    expect(currentRead.signal?.aborted).toBe(false);
-    expect(
-      within(screen.getByLabelText("Generic facts")).getByRole("button", {
-        name: "Reading…",
-      }),
-    ).toBeDisabled();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.queryByText("Late private page")).not.toBeInTheDocument();
-    await act(async () => current.resolve(facts("Current record")));
-    expect(
-      screen.getByText("Current record", { selector: "th" }),
-    ).toBeInTheDocument();
-  },
-);
-
-it.each([
-  [403, "APPLICATION_GRANT_REQUIRED"],
-  [409, "GENERIC_FACT_READ_AUTHORIZATION_STALE"],
-  [400, "FACT_TABLE_UNAVAILABLE"],
-] as const)(
-  "clears old generic tables when the current read returns %s %s",
-  async (status, code) => {
-    let directoryReads = 0;
-    let snapshots = 0;
-    await setup((call) => {
-      if (call.function === "facts.generic.table.list")
-        return ++directoryReads === 1
-          ? tables("Previous table")
-          : tables("Current table");
-      if (call.function === "facts.generic.value.snapshot.scan")
-        return ++snapshots === 1
-          ? facts("Prior authorized row", "prior-next")
-          : new Response(JSON.stringify({ code }), { status });
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await screen.findByRole("option", { name: "Previous table A" });
-    fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-    await screen.findByRole("rowheader", { name: "Prior authorized row" });
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await screen.findByRole("alert");
-    expect(
-      screen.queryByRole("rowheader", { name: "Prior authorized row" }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole("option", { name: "Previous table A" }),
-    ).toBeNull();
-    expect(
-      screen.getByRole("option", {
-        name: "Choose Generic facts to reload tables",
-      }),
-    ).toBeVisible();
-    expect(screen.getByRole("button", { name: "Read records" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    expect(
-      await screen.findByRole("option", { name: "Current table A" }),
-    ).toBeVisible();
-  },
-);
-
-it("keeps a current read started when refreshed tables become actionable before passive cleanup", async () => {
-  const old = defer();
-  const current = defer();
-  let reads = 0;
-  let armed = false;
-  let started = false;
-  const { calls, switchContext } = await setup(
-    (call) =>
-      call.function === "facts.generic.value.snapshot.scan"
-        ? ++reads === 1
-          ? old.promise
-          : current.promise
-        : undefined,
-    () => {
-      // Commit-time observation exercises the earliest actionable DOM, before
-      // passive cleanup of the prior table context. Use the real button handler.
-      if (!armed || started) return;
-      const table = screen.queryByLabelText(
-        "Generic fact table",
-      ) as HTMLSelectElement | null;
-      const button = screen.queryByRole("button", {
-        name: "Read records",
-      }) as HTMLButtonElement | null;
-      if (table?.value !== "table_a" || !button || button.disabled) return;
-      started = true;
-      button.click();
-    },
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  await screen.findByLabelText("Generic fact table");
-  fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-  await waitFor(() => expect(reads).toBe(1));
-  await switchContext("grant");
-  const oldRead = calls.find(
-    (call) => call.function === "facts.generic.value.snapshot.scan",
-  )!;
-  expect(oldRead.signal?.aborted).toBe(true);
-  armed = true;
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  await waitFor(() => expect(reads).toBe(2));
-  const currentRead = calls.filter(
-    (call) => call.function === "facts.generic.value.snapshot.scan",
-  )[1];
-  expect(currentRead.signal?.aborted).toBe(false);
-  await act(async () => old.resolve(facts("Late private record")));
-  expect(currentRead.signal?.aborted).toBe(false);
-  expect(
-    within(screen.getByLabelText("Generic facts")).getByRole("button", {
-      name: "Reading…",
-    }),
-  ).toBeDisabled();
-  expect(screen.queryByText("Late private record")).not.toBeInTheDocument();
-  await act(async () => current.resolve(facts("Current record")));
-  expect(
-    screen.getByText("Current record", { selector: "th" }),
-  ).toBeInTheDocument();
-});
-
-it("aborts the current generic request when the editor unmounts", async () => {
-  const pending = defer();
-  const { calls, view } = await setup((call) =>
-    call.function === "facts.generic.value.snapshot.scan"
-      ? pending.promise
-      : undefined,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  await screen.findByLabelText("Generic fact table");
-  fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-  await waitFor(() =>
-    expect(
-      calls.some(
-        (call) => call.function === "facts.generic.value.snapshot.scan",
-      ),
-    ).toBe(true),
-  );
-  const currentRead = calls.find(
-    (call) => call.function === "facts.generic.value.snapshot.scan",
-  )!;
-  expect(currentRead.signal?.aborted).toBe(false);
-  view.unmount();
-  expect(currentRead.signal?.aborted).toBe(true);
-  await act(async () => pending.resolve(facts("Unmounted private record")));
-  expect(
-    screen.queryByText("Unmounted private record"),
-  ).not.toBeInTheDocument();
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-});
-
-it.each(outcomes)(
-  "table selection cancels its old %s response without ending the newer read",
-  async (outcome) => {
-    const old = defer(),
-      current = defer();
-    let reads = 0;
-    const { calls } = await setup((call) =>
-      call.function === "facts.generic.value.snapshot.scan"
-        ? ++reads === 1
-          ? old.promise
-          : current.promise
-        : undefined,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await screen.findByLabelText("Generic fact table");
-    fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-    await waitFor(() => expect(reads).toBe(1));
-    fireEvent.change(screen.getByLabelText("Generic fact table"), {
-      target: { value: "table_b" },
-    });
-    expect(
-      calls.find(
-        (call) => call.function === "facts.generic.value.snapshot.scan",
-      )?.signal?.aborted,
-    ).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-    await waitFor(() => expect(reads).toBe(2));
-    await act(async () =>
-      old.resolve(outcome === "success" ? facts("Old table row") : denied()),
-    );
-    expect(
-      within(screen.getByLabelText("Generic facts")).getByRole("button", {
-        name: "Reading…",
-      }),
-    ).toBeDisabled();
-    await act(async () => current.resolve(facts("New table row")));
-    expect(screen.getByLabelText("Generic fact table")).toHaveValue("table_b");
-    expect(
-      screen.getByText("New table row", { selector: "th" }),
-    ).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.queryByText("Old table row")).not.toBeInTheDocument();
-  },
-);
-
-it("choosing Grid cancels a pending generic discovery even when Grid was already selected", async () => {
-  const pending = defer();
-  await setup((call) =>
-    call.function === "facts.generic.table.list" ? pending.promise : undefined,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  fireEvent.click(screen.getByRole("button", { name: "Grid" }));
-  await act(async () => pending.resolve(tables("Old table")));
-  expect(screen.queryByLabelText("Generic fact table")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Grid" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-});
-
-it("preserves legitimate pagination and clears previously shown records on a current denial", async () => {
-  let reads = 0;
-  await setup((call) =>
-    call.function === "facts.generic.value.snapshot.scan"
-      ? ++reads === 1
-        ? facts("First row", "page-2")
-        : reads === 2
-          ? facts("Second row", "page-3")
-          : denied()
-      : undefined,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-  await screen.findByLabelText("Generic fact table");
-  fireEvent.click(screen.getByRole("button", { name: "Read records" }));
-  await screen.findByText("First row", { selector: "th" });
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByText("Second row", { selector: "th" });
-  expect(screen.getByText("First row", { selector: "th" })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByRole("alert");
-  expect(
-    screen.queryByLabelText("Generic fact records"),
-  ).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
 });
 
 it.each(
@@ -551,7 +299,7 @@ it.each(
           : members("Current member")
         : undefined,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Suggest layout" }),
@@ -599,7 +347,7 @@ it.each(
     );
     expect(screen.getByLabelText("Columns")).toHaveValue("Period");
     expect(
-      screen.getByRole("button", { name: "Region taxonomy point of view" }),
+      screen.getByRole("button", { name: /^Region taxonomy .*point of view$/ }),
     ).toHaveTextContent("Current member");
   },
 );
@@ -614,7 +362,7 @@ it.each(outcomes)(
         ? old.promise
         : undefined,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Suggest layout" }),
@@ -628,7 +376,7 @@ it.each(outcomes)(
     });
     const choosePov = async (label: string) => {
       fireEvent.click(
-        screen.getByRole("button", { name: "Scenario point of view" }),
+        screen.getByRole("button", { name: /^Scenario .*point of view$/ }),
       );
       const dialog = await screen.findByRole("dialog", {
         name: "Choose one Scenario member",
@@ -636,9 +384,7 @@ it.each(outcomes)(
       fireEvent.click(
         within(dialog).getByRole("button", { name: new RegExp(label) }),
       );
-      fireEvent.click(
-        within(dialog).getByRole("button", { name: "Add selected member" }),
-      );
+
       fireEvent.click(
         within(dialog).getByRole("button", { name: "Apply selection" }),
       );
@@ -650,689 +396,12 @@ it.each(outcomes)(
       old.resolve(outcome === "success" ? members("Old region") : denied()),
     );
     expect(
-      screen.getByRole("button", { name: "Scenario point of view" }),
+      screen.getByRole("button", { name: /^Scenario .*point of view$/ }),
     ).toHaveTextContent("Manual Scenario");
     expect(
-      screen.getByRole("button", { name: "Region taxonomy point of view" }),
-    ).toHaveTextContent("Choose member");
+      screen.getByRole("button", { name: /^Region taxonomy .*point of view$/ }),
+    ).toHaveTextContent("All members");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  },
-);
-
-async function aggregateSetup(
-  handler: (call: Call) => Response | Promise<Response> | undefined,
-  onCommit?: () => void,
-) {
-  const calls: Call[] = [];
-  const app = {
-    workspaceId: "w",
-    applicationId: "a",
-    name: "Model",
-    status: "Active",
-  };
-  let catalog: ApplicationCatalog = {
-    applicationAccess: {
-      issuer: "issuer",
-      subjectId: "actor-one",
-      role: "Editor",
-      workspaceAdministrator: false,
-    },
-    functions: Object.fromEntries(
-      [
-        "metadata.dimension.list",
-        "metadata.member.list",
-        "facts.cube.aggregate.request",
-        "facts.cube.aggregate.read",
-        "facts.cube.aggregate.cancel",
-        "facts.generic.table.list",
-        "facts.generic.value.snapshot.scan",
-      ].map((name) => [name, {}]),
-    ),
-    enabledCapabilities: [],
-    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
-  };
-  vi.stubGlobal(
-    "confirm",
-    vi.fn(() => true),
-  );
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_path, init) => {
-      const body = JSON.parse(String(init.body));
-      const call = {
-        ...body.program,
-        applicationId: body.applicationId,
-        signal: init.signal,
-      } as Call;
-      calls.push(call);
-      const custom = handler(call);
-      if (custom !== undefined) return custom;
-      if (call.function === "metadata.dimension.list")
-        return result({
-          rows: ["Account", "Period", "Region"].map((id) => ({
-            dimension_id: id,
-            name: id,
-            model_role: id === "Region" ? "Custom" : id,
-            status: "Active",
-          })),
-          metadataRevision: 1,
-          nextAfterDimensionId: null,
-        });
-      if (call.function === "metadata.member.list")
-        return result({
-          rows: [{ member_id: "Default", name: "Default", status: "Active" }],
-          metadataRevision: 1,
-          nextAfterMemberId: null,
-        });
-      if (call.function === "facts.generic.table.list")
-        return tables("Current");
-      if (call.function === "facts.generic.value.snapshot.scan")
-        return facts("Current generic record");
-      throw new Error(`Unexpected aggregate test function ${call.function}`);
-    }),
-  );
-  const element = () => {
-    const analyze = (
-      <Analyze app={app} catalog={catalog} index={0} subject="actor-one" />
-    );
-    return onCommit ? (
-      <Profiler id="aggregate-authority-readiness" onRender={onCommit}>
-        {analyze}
-      </Profiler>
-    ) : (
-      analyze
-    );
-  };
-  const view = render(element());
-  await waitFor(() =>
-    expect(screen.getByLabelText("Rows")).toHaveTextContent("Account"),
-  );
-  fireEvent.change(screen.getByLabelText("Rows"), {
-    target: { value: "Account" },
-  });
-  fireEvent.change(screen.getByLabelText("Columns"), {
-    target: { value: "Period" },
-  });
-  fireEvent.click(screen.getByText("Aggregate large cube selections"));
-  const request = async () => {
-    const checkbox = screen.getByLabelText(
-      "I reviewed this exact aggregate query",
-    );
-    await waitFor(() => expect(checkbox).toBeEnabled());
-    fireEvent.click(checkbox);
-    const button = screen.getByRole("button", {
-      name: "Request durable aggregate",
-    });
-    await waitFor(() => expect(button).toBeEnabled());
-    fireEvent.click(button);
-  };
-  const refresh = () =>
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    );
-  const changeAuthority = async (accessContextOnly = false) => {
-    catalog = accessContextOnly
-      ? { ...catalog, accessContext: "b".repeat(64) }
-      : {
-          ...catalog,
-          revisions: {
-            ...catalog.revisions,
-            security: catalog.revisions.security + 1,
-          },
-        };
-    view.rerender(element());
-    await act(async () => undefined);
-  };
-  return { calls, view, request, refresh, changeAuthority };
-}
-const aggregateResult = (
-  queryId = "query-1",
-  value = "12.50000000",
-  nextCursor: string | null = "next-private",
-) =>
-  result({
-    queryId,
-    status: "sealed",
-    rows: [
-      {
-        ordinal: 1,
-        members: { Account: "Revenue", Period: "P1" },
-        sumAmount: value,
-        countPresent: "2",
-      },
-    ],
-    nextCursor,
-  });
-const aggregateRefusal = (code: string, status = 403) =>
-  new Response(JSON.stringify({ code, error: code }), { status });
-
-it.each(["APPLICATION_GRANT_REQUIRED", "CUBE_AGGREGATE_STALE_CONTEXT"])(
-  "hides aggregate values, original intent and continuation after current-authority refusal %s, retaining only the known handle",
-  async (code) => {
-    let reads = 0;
-    const { calls, request, refresh } = await aggregateSetup((call) => {
-      if (call.function === "facts.cube.aggregate.request")
-        return result({ queryId: "query-1", status: "ready" });
-      if (call.function === "facts.cube.aggregate.read")
-        return ++reads === 1
-          ? aggregateResult()
-          : reads === 2
-            ? aggregateRefusal(code, code.includes("STALE") ? 409 : 403)
-            : result({ queryId: "query-1", status: "ready" });
-    });
-    await request();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      ).toBeEnabled(),
-    );
-    refresh();
-    await screen.findByText("12.50000000");
-    expect(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    ).toBeDisabled();
-    refresh();
-    await screen.findByText(code);
-    expect(screen.queryByText("12.50000000")).not.toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Accepted aggregate query"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Next result page" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    ).toBeDisabled();
-    refresh();
-    await waitFor(() => expect(reads).toBe(3));
-    expect(
-      calls
-        .filter((x) => x.function === "facts.cube.aggregate.read")
-        .map((x) => x.arguments),
-    ).toEqual([
-      { queryId: "query-1", pageSize: 100 },
-      { queryId: "query-1", pageSize: 100 },
-      { queryId: "query-1", pageSize: 100 },
-    ]);
-    expect(
-      calls.filter((x) => x.function === "facts.cube.aggregate.request"),
-    ).toHaveLength(1);
-    expect(
-      calls.filter((x) => x.function === "facts.cube.aggregate.cancel"),
-    ).toHaveLength(0);
-  },
-);
-
-it("keeps native ready/running cancellation separate from sealed result pages", async () => {
-  const { calls, request, refresh } = await aggregateSetup((call) => {
-    if (call.function === "facts.cube.aggregate.request")
-      return result({ queryId: "query-1", status: "ready" });
-    if (call.function === "facts.cube.aggregate.read")
-      return result({ queryId: "query-1", status: "running" });
-    if (call.function === "facts.cube.aggregate.cancel")
-      return result({ queryId: "query-1", status: "cancel_requested" });
-  });
-  await request();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    ).toBeEnabled(),
-  );
-  expect(
-    screen.getByLabelText("I reviewed cancellation of this exact query state"),
-  ).toBeDisabled();
-  refresh();
-  await waitFor(() =>
-    expect(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    ).toBeEnabled(),
-  );
-  fireEvent.click(
-    screen.getByLabelText("I reviewed cancellation of this exact query state"),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Request cancellation" }));
-  await screen.findByText(/Aggregate request · cancel_requested/);
-  expect(
-    screen.queryByRole("table", { name: "Aggregate results" }),
-  ).not.toBeInTheDocument();
-  expect(
-    calls.filter((x) => x.function === "facts.cube.aggregate.cancel")[0]
-      .arguments,
-  ).toEqual({ queryId: "query-1" });
-});
-
-it.each(
-  (["request", "read", "cancel"] as const).flatMap((action) =>
-    (["success", "denial"] as const).map(
-      (outcome) => [action, outcome] as const,
-    ),
-  ),
-)(
-  "fences old aggregate %s / %s after a same-mounted authority change without clearing a newer pending request",
-  async (action, outcome) => {
-    const old = defer(),
-      current = defer();
-    let requests = 0;
-    let reads = 0;
-    const { calls, request, refresh, changeAuthority } = await aggregateSetup(
-      (call) => {
-        if (call.function === "facts.cube.aggregate.request")
-          return ++requests === 1
-            ? action === "request"
-              ? old.promise
-              : result({ queryId: "query-1", status: "ready" })
-            : current.promise;
-        if (call.function === "facts.cube.aggregate.read")
-          return ++reads === 1 && action === "read"
-            ? old.promise
-            : result({ queryId: "query-1", status: "running" });
-        if (call.function === "facts.cube.aggregate.cancel") return old.promise;
-      },
-    );
-    await request();
-    if (action !== "request") {
-      await waitFor(() =>
-        expect(
-          screen.getByRole("button", { name: "Refresh status and results" }),
-        ).toBeEnabled(),
-      );
-      refresh();
-      if (action === "cancel") {
-        await waitFor(() =>
-          expect(
-            screen.getByLabelText(
-              "I reviewed cancellation of this exact query state",
-            ),
-          ).toBeEnabled(),
-        );
-        fireEvent.click(
-          screen.getByLabelText(
-            "I reviewed cancellation of this exact query state",
-          ),
-        );
-        fireEvent.click(
-          screen.getByRole("button", { name: "Request cancellation" }),
-        );
-      }
-    }
-    const oldCall = calls.findLast(
-      (x) => x.function === `facts.cube.aggregate.${action}`,
-    )!;
-    await changeAuthority();
-    expect(oldCall.signal?.aborted).toBe(true);
-    expect(
-      screen.queryByLabelText("Accepted aggregate query"),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("Revenue")).not.toBeInTheDocument();
-    await request();
-    const currentCall = calls.findLast(
-      (x) => x.function === "facts.cube.aggregate.request",
-    )!;
-    expect(currentCall.signal?.aborted).toBe(false);
-    await act(async () =>
-      old.resolve(
-        outcome === "denial"
-          ? aggregateRefusal("OLD_AGGREGATE_DENIED")
-          : action === "read"
-            ? aggregateResult("query-1", "999.00000000")
-            : result({ queryId: "query-1", status: "ready" }),
-      ),
-    );
-    expect(screen.queryByText("999.00000000")).not.toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Request durable aggregate" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    ).toBeDisabled();
-    expect(currentCall.signal?.aborted).toBe(false);
-    await act(async () =>
-      current.resolve(result({ queryId: "query-2", status: "ready" })),
-    );
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      ).toBeEnabled(),
-    );
-    expect(requests).toBe(2);
-    expect(
-      calls.filter((x) => x.function === "facts.cube.aggregate.cancel"),
-    ).toHaveLength(action === "cancel" ? 1 : 0);
-  },
-);
-
-it("keeps accepted aggregate intent and paging immutable while later layout and measure edits form a separate draft", async () => {
-  const pending = defer();
-  const { calls, request, refresh } = await aggregateSetup((call) => {
-    if (call.function === "facts.cube.aggregate.request")
-      return pending.promise;
-    if (call.function === "facts.cube.aggregate.read") return aggregateResult();
-  });
-  await request();
-  const original = calls.find(
-    (x) => x.function === "facts.cube.aggregate.request",
-  )!.arguments;
-  fireEvent.change(screen.getByLabelText("Rows"), {
-    target: { value: "Period" },
-  });
-  fireEvent.click(screen.getByLabelText("Count present"));
-  await act(async () =>
-    pending.resolve(result({ queryId: "query-1", status: "ready" })),
-  );
-  const summary = screen.getByLabelText("Accepted aggregate query");
-  expect(summary).toHaveTextContent("Account → Period");
-  expect(summary).toHaveTextContent("Count present");
-  expect(screen.getByLabelText("Count present")).not.toBeChecked();
-  fireEvent.change(screen.getByLabelText("Aggregate result page size"), {
-    target: { value: "20" },
-  });
-  refresh();
-  await screen.findByText("12.50000000");
-  expect(
-    calls.find((x) => x.function === "facts.cube.aggregate.read")!.arguments,
-  ).toEqual({ queryId: "query-1", pageSize: 100 });
-  expect(original).toMatchObject({
-    query: {
-      grain: { groupBy: ["Account", "Period"] },
-      measures: [{ kind: "SumAmount" }, { kind: "CountPresent" }],
-    },
-    limits: { pageSize: 100 },
-  });
-  expect(
-    screen.getByLabelText("I reviewed this exact aggregate query"),
-  ).not.toBeChecked();
-});
-
-it.each([false, true])(
-  "hides loaded aggregate intent and rows without another effect when only the access context changes (%s)",
-  async (accessContextOnly) => {
-    const { calls, request, refresh, changeAuthority } = await aggregateSetup(
-      (call) => {
-        if (call.function === "facts.cube.aggregate.request")
-          return result({ queryId: "query-1", status: "ready" });
-        if (call.function === "facts.cube.aggregate.read")
-          return aggregateResult();
-      },
-    );
-    await request();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      ).toBeEnabled(),
-    );
-    refresh();
-    await screen.findByText("12.50000000");
-    await changeAuthority(accessContextOnly);
-    expect(screen.queryByText("12.50000000")).not.toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Accepted aggregate query"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Next result page" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    ).toBeDisabled();
-    expect(
-      calls.filter((x) => x.function.startsWith("facts.cube.aggregate.")),
-    ).toHaveLength(2);
-  },
-);
-
-it("aborts only aggregate HTTP observation on unmount and never automatically cancels the durable query", async () => {
-  const pending = defer();
-  const { calls, view, request, refresh } = await aggregateSetup((call) => {
-    if (call.function === "facts.cube.aggregate.request")
-      return result({ queryId: "query-1", status: "ready" });
-    if (call.function === "facts.cube.aggregate.read") return pending.promise;
-  });
-  await request();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    ).toBeEnabled(),
-  );
-  refresh();
-  const read = calls.find((x) => x.function === "facts.cube.aggregate.read")!;
-  view.unmount();
-  expect(read.signal?.aborted).toBe(true);
-  await act(async () => pending.resolve(aggregateResult()));
-  expect(
-    calls.filter((x) => x.function === "facts.cube.aggregate.request"),
-  ).toHaveLength(1);
-  expect(
-    calls.filter((x) => x.function === "facts.cube.aggregate.cancel"),
-  ).toHaveLength(0);
-});
-
-it.each(["different-query", "unsealed-rows"] as const)(
-  "refuses aggregate response %s without replacing the original query or retaining prior result values",
-  async (invalid) => {
-    let reads = 0;
-    const { calls, request, refresh } = await aggregateSetup((call) => {
-      if (call.function === "facts.cube.aggregate.request")
-        return result({ queryId: "query-1", status: "ready" });
-      if (call.function === "facts.cube.aggregate.read")
-        return ++reads === 1
-          ? aggregateResult()
-          : reads > 2
-            ? result({ queryId: "query-1", status: "ready" })
-            : invalid === "different-query"
-              ? aggregateResult("another-query")
-              : result({
-                  queryId: "query-1",
-                  status: "computed",
-                  rows: [{ members: {}, sumAmount: "100.00000000" }],
-                });
-    });
-    await request();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      ).toBeEnabled(),
-    );
-    refresh();
-    await screen.findByText("12.50000000");
-    refresh();
-    await screen.findByText(
-      invalid === "different-query"
-        ? "The aggregate response does not match the requested query."
-        : "Aggregate results are unavailable until the query is sealed.",
-    );
-    expect(
-      screen.queryByLabelText("Aggregate results"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByLabelText("Accepted aggregate query"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Next result page" }),
-    ).toBeDisabled();
-    refresh();
-    await waitFor(() => expect(reads).toBe(3));
-    expect(
-      calls
-        .filter((call) => call.function === "facts.cube.aggregate.read")
-        .every((call) => call.arguments.queryId === "query-1"),
-    ).toBe(true);
-  },
-);
-
-it("hides the formerly authorized intent when an explicitly requested aggregate cancellation is refused", async () => {
-  const { calls, request, refresh } = await aggregateSetup((call) => {
-    if (call.function === "facts.cube.aggregate.request")
-      return result({ queryId: "query-1", status: "ready" });
-    if (call.function === "facts.cube.aggregate.read")
-      return result({ queryId: "query-1", status: "running" });
-    if (call.function === "facts.cube.aggregate.cancel")
-      return aggregateRefusal("CUBE_AGGREGATE_STALE_CONTEXT", 409);
-  });
-  await request();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    ).toBeEnabled(),
-  );
-  refresh();
-  await waitFor(() =>
-    expect(
-      screen.getByLabelText(
-        "I reviewed cancellation of this exact query state",
-      ),
-    ).toBeEnabled(),
-  );
-  fireEvent.click(
-    screen.getByLabelText("I reviewed cancellation of this exact query state"),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Request cancellation" }));
-  await screen.findByText("CUBE_AGGREGATE_STALE_CONTEXT");
-  expect(
-    screen.queryByLabelText("Accepted aggregate query"),
-  ).not.toBeInTheDocument();
-  expect(
-    screen.getByLabelText("I reviewed cancellation of this exact query state"),
-  ).toBeDisabled();
-  expect(
-    calls.filter((call) => call.function === "facts.cube.aggregate.cancel"),
-  ).toHaveLength(1);
-  expect(
-    calls.filter((call) => call.function === "facts.cube.aggregate.read"),
-  ).toHaveLength(1);
-});
-
-it("preserves a current aggregate refresh dispatched from the real ready button before authority-change effects finish", async () => {
-  const old = defer(),
-    current = defer();
-  let reads = 0,
-    armed = false,
-    dispatched = false;
-  const { calls, request, refresh, changeAuthority } = await aggregateSetup(
-    (call) => {
-      if (call.function === "facts.cube.aggregate.request")
-        return result({ queryId: "query-1", status: "ready" });
-      if (call.function === "facts.cube.aggregate.read")
-        return ++reads === 1 ? old.promise : current.promise;
-    },
-    () => {
-      const button = screen.queryByRole("button", {
-        name: "Refresh status and results",
-      }) as HTMLButtonElement | null;
-      if (armed && button && !button.disabled) {
-        armed = false;
-        dispatched = true;
-        button.click();
-      }
-    },
-  );
-  await request();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Refresh status and results" }),
-    ).toBeEnabled(),
-  );
-  refresh();
-  await waitFor(() => expect(reads).toBe(1));
-  armed = true;
-  await changeAuthority();
-  expect(dispatched).toBe(true);
-  expect(reads).toBe(2);
-  const [previous, active] = calls.filter(
-    (call) => call.function === "facts.cube.aggregate.read",
-  );
-  expect(previous.signal?.aborted).toBe(true);
-  expect(active.signal?.aborted).toBe(false);
-  expect(
-    screen.getByRole("button", { name: "Refresh status and results" }),
-  ).toBeDisabled();
-  await act(async () =>
-    old.resolve(aggregateResult("query-1", "999.00000000")),
-  );
-  expect(screen.queryByText("999.00000000")).not.toBeInTheDocument();
-  expect(
-    screen.queryByLabelText("Accepted aggregate query"),
-  ).not.toBeInTheDocument();
-  expect(active.signal?.aborted).toBe(false);
-  expect(
-    screen.getByRole("button", { name: "Refresh status and results" }),
-  ).toBeDisabled();
-  await act(async () =>
-    current.resolve(aggregateResult("query-1", "25.00000000", null)),
-  );
-  await screen.findByText("25.00000000");
-  expect(active.signal?.aborted).toBe(false);
-  expect(screen.getByLabelText("Accepted aggregate query")).toBeVisible();
-  expect(
-    calls.filter((call) => call.function === "facts.cube.aggregate.request"),
-  ).toHaveLength(1);
-  expect(
-    calls.filter((call) => call.function === "facts.cube.aggregate.cancel"),
-  ).toHaveLength(0);
-});
-
-it.each(["success", "denial"] as const)(
-  "does not let a departed aggregate %s callback clear a newer unrelated current-authority generic read",
-  async (outcome) => {
-    const old = defer(),
-      current = defer();
-    const { calls, request, refresh, changeAuthority } = await aggregateSetup(
-      (call) => {
-        if (call.function === "facts.cube.aggregate.request")
-          return result({ queryId: "query-1", status: "ready" });
-        if (call.function === "facts.cube.aggregate.read") return old.promise;
-        if (call.function === "facts.generic.table.list")
-          return current.promise;
-      },
-    );
-    await request();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh status and results" }),
-      ).toBeEnabled(),
-    );
-    refresh();
-    await changeAuthority();
-    fireEvent.click(screen.getByRole("button", { name: "Generic facts" }));
-    await waitFor(() =>
-      expect(
-        calls.filter((call) => call.function === "facts.generic.table.list"),
-      ).toHaveLength(1),
-    );
-    const generic = calls.find(
-      (call) => call.function === "facts.generic.table.list",
-    )!;
-    expect(generic.signal?.aborted).toBe(false);
-    await act(async () =>
-      old.resolve(
-        outcome === "success"
-          ? aggregateResult("query-1", "999.00000000")
-          : aggregateRefusal("OLD_AGGREGATE_DENIED"),
-      ),
-    );
-    expect(screen.getByRole("button", { name: "Reading…" })).toBeDisabled();
-    expect(generic.signal?.aborted).toBe(false);
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.queryByText("999.00000000")).not.toBeInTheDocument();
-    await act(async () => current.resolve(tables("Current")));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Read records" }),
-      ).toBeEnabled(),
-    );
-    expect(
-      calls.filter((call) => call.function === "facts.cube.aggregate.request"),
-    ).toHaveLength(1);
-    expect(
-      calls.filter((call) => call.function === "facts.cube.aggregate.cancel"),
-    ).toHaveLength(0);
   },
 );
 
@@ -1369,7 +438,7 @@ it.each(["deferred", "immediate"] as const)(
           "Columns",
         ) as HTMLSelectElement | null;
         const button = screen.queryByRole("button", {
-          name: "Read grid",
+          name: "Apply layout",
         }) as HTMLButtonElement | null;
         if (
           rows?.value !== "Account" ||
@@ -1379,12 +448,10 @@ it.each(["deferred", "immediate"] as const)(
         )
           return;
         clicked = true;
-        const before = created.length;
         button.click();
-        gridController = created[before];
       },
     );
-    fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Suggest layout" }),
@@ -1392,6 +459,17 @@ it.each(["deferred", "immediate"] as const)(
     );
     fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
     await waitFor(() => expect(clicked).toBe(true));
+    // Applying the layout queues its read after the drawer closes.
+    await waitFor(() =>
+      expect(calls.some((call) => call.function === "facts.cube.scan")).toBe(
+        true,
+      ),
+    );
+    gridController = created.find(
+      (controller) =>
+        controller.signal ===
+        calls.find((call) => call.function === "facts.cube.scan")?.signal,
+    );
     expect(gridController).toBeDefined();
     expect(gridController!.signal.aborted).toBe(false);
     const axisMemberReads = calls.filter(
@@ -1408,12 +486,20 @@ it.each(["deferred", "immediate"] as const)(
       ).toHaveLength(1),
     );
     if (delivery === "deferred") {
-      expect(screen.getByRole("button", { name: "Reading…" })).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: "Refreshing…" }),
+      ).toBeDisabled();
       await act(async () => pending.resolve(currentGridPage("0.00000000")));
     }
-    await screen.findByText("0.00000000");
-    expect(screen.getByText("0.00000000")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled();
+    await screen.findByRole("button", {
+      name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 0.00000000",
+    });
+    expect(
+      screen.getByRole("button", {
+        name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 0.00000000",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh data" })).toBeEnabled();
     expect(gridController!.signal.aborted).toBe(false);
   },
 );
@@ -1441,7 +527,7 @@ it("preserves a suggestion dispatched from the first enabled button after metada
       button.click();
     },
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
   await act(async () =>
     metadata.resolve(
       result({
@@ -1466,7 +552,7 @@ it("preserves a suggestion dispatched from the first enabled button after metada
   await act(async () => pendingMember.resolve(members("Default-Scenario")));
   expect(screen.getByLabelText("Rows")).toHaveValue("Account");
   expect(screen.getByLabelText("Columns")).toHaveValue("Period");
-  expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled();
 });
 
 function currentGridPage(amount: string, nextCursor: string | null = null) {
@@ -1506,7 +592,7 @@ it.each(outcomes)(
             : current.promise
         : undefined,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+    fireEvent.click(screen.getByRole("button", { name: "New view" }));
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Suggest layout" }),
@@ -1514,10 +600,14 @@ it.each(outcomes)(
     );
     fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+      expect(
+        screen.getByRole("button", { name: "Apply layout" }),
+      ).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
-    await screen.findByText("1.00000000");
+    fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
+    await screen.findByRole("button", {
+      name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 1.00000000",
+    });
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(reads).toBe(2));
     const oldRead = calls.filter(
@@ -1525,11 +615,17 @@ it.each(outcomes)(
     )[1];
     await switchContext("grant");
     expect(oldRead.signal?.aborted).toBe(true);
-    expect(screen.queryByText("1.00000000")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 1.00000000",
+      }),
+    ).not.toBeInTheDocument();
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+      expect(
+        screen.getByRole("button", { name: "Refresh data" }),
+      ).toBeEnabled(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh data" }));
     await waitFor(() => expect(reads).toBe(3));
     const currentRead = calls.filter(
       (call) => call.function === "facts.cube.scan",
@@ -1541,12 +637,20 @@ it.each(outcomes)(
       ),
     );
     expect(currentRead.signal?.aborted).toBe(false);
-    expect(screen.getByRole("button", { name: "Reading…" })).toBeDisabled();
-    expect(screen.queryByText("999.00000000")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refreshing…" })).toBeDisabled();
+    expect(
+      screen.queryByRole("button", {
+        name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 999.00000000",
+      }),
+    ).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await act(async () => current.resolve(currentGridPage("2.00000000")));
-    expect(screen.getByText("2.00000000")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", {
+        name: "Account Default-Account, Period Default-Period, Region Default-Region, Scenario Default-Scenario. 2.00000000",
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh data" })).toBeEnabled();
   },
 );
 
@@ -1555,7 +659,7 @@ it("aborts the current pending grid HTTP read on unmount and ignores its late re
   const { calls, view } = await setup((call) =>
     call.function === "facts.cube.scan" ? pending.promise : undefined,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
@@ -1563,9 +667,9 @@ it("aborts the current pending grid HTTP read on unmount and ignores its late re
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Read grid" })).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await waitFor(() =>
     expect(
       calls.filter((call) => call.function === "facts.cube.scan"),
@@ -1581,4 +685,74 @@ it("aborts the current pending grid HTTP read on unmount and ignores its late re
   expect(
     calls.filter((call) => call.function === "facts.cube.scan"),
   ).toHaveLength(1);
+});
+
+it("refreshes a lagging catalogue before exposing newly read model choices", async () => {
+  const app = {
+    workspaceId: "revision",
+    applicationId: "model",
+    name: "Model",
+    status: "Active",
+  };
+  const catalogue: ApplicationCatalog = {
+    applicationAccess: { role: "Editor", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: {
+      "metadata.dimension.list": {},
+      "metadata.member.list": {},
+      "facts.cube.scan": {},
+    },
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+  };
+  const current = {
+    ...catalogue,
+    revisions: { ...catalogue.revisions, metadata: 2 },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_path, init) => {
+      const { program } = JSON.parse(String(init.body));
+      if (program.function !== "metadata.dimension.list")
+        throw new Error("Unexpected read before model is current");
+      return result({
+        rows: ["Account", "Period"].map((id) => ({
+          dimension_id: id,
+          name: id,
+          model_role: id,
+          status: "Active",
+        })),
+        metadataRevision: 2,
+        nextAfterDimensionId: null,
+      });
+    }),
+  );
+  const refresh = vi.fn(async () => current);
+  const view = render(
+    <Analyze
+      app={app}
+      subject="model-author"
+      catalog={catalogue}
+      index={0}
+      onRefreshCatalog={refresh}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+  expect(refresh).toHaveBeenCalledWith(expect.any(AbortSignal), true);
+  expect(screen.getByRole("button", { name: "Suggest layout" })).toBeDisabled();
+  view.rerender(
+    <Analyze
+      app={app}
+      subject="model-author"
+      catalog={current}
+      index={0}
+      onRefreshCatalog={refresh}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Suggest layout" }),
+    ).toBeEnabled(),
+  );
+  expect(refresh).toHaveBeenCalledTimes(1);
 });

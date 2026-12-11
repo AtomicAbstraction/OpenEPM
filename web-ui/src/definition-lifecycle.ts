@@ -51,11 +51,13 @@ export function isDefinitionLifecycle(
 }
 
 export function definitionAvailabilityLabel(owner: DefinitionLifecycle) {
+  if (owner.reason === "validation_required" && !owner.active)
+    return "Awaiting activation";
   return owner.reason ? DEFINITION_OWNER_REASONS[owner.reason] : "Executable";
 }
 
 export const DEFINITION_VALIDATION_EXPLANATION =
-  "This technical build status is separate from the current definition's acceptance and execution validity. An expired build does not itself deactivate a definition; execution still checks current actor authority, approved environment, dependencies and execution fences.";
+  "Validation checks the saved source. Activation makes its definition available for use. An expired validation result does not deactivate an already active definition.";
 
 export type DefinitionSourceBinding = {
   programId: string;

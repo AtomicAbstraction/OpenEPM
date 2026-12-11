@@ -1,7 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, readProgram, request } from "./api";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ApiError, request } from "./api";
 import { parameterObject } from "./ParameterFields";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
+import { useViewMemory } from "./view-memory";
+import { recordedTimestampLabel } from "./workflow-display";
 
 export type WorkFocus = {
   workspaceId?: string;
@@ -17,52 +20,34 @@ type Item = {
   title: string;
   detail: string;
   source: string;
+  flowId?: string;
+  flowName?: string;
+  occurrenceStartedAt?: string;
+  startedLabel?: string;
   page: WorkPage;
   focus: WorkFocus;
   state: "ready" | "waiting" | "blocked";
 };
 
-export type WorkflowWorkItem = {
-  occurrenceId: string;
-  activityId: string;
-  name: string;
-  flowId: string;
-};
+import {
+  blockedWorkflowDetail,
+  waitingWorkDetails,
+  readWorkflowWorklistPage,
+  type WorkflowWorkItem,
+  type WorkflowWorkPage,
+  type WaitingWorkflowWork,
+  type BlockedWorkflowWork,
+} from "./workflow-worklist";
+export { blockedWorkflowDetail } from "./workflow-worklist";
+export type {
+  WorkflowWorkItem,
+  BlockedWorkflowWork,
+} from "./workflow-worklist";
 
-const blockedWorkDetails = {
-  SelectionMetadataChanged:
-    "The model changed after this workflow was published. Ask an application administrator to review it.",
-  WorkflowDefinitionUnavailable:
-    "The workflow definition is no longer active for this occurrence. Ask an application administrator to review it.",
-  WorkflowDependencyUnavailable:
-    "A required workflow dependency is unavailable. Ask an application administrator to review it.",
-};
-
-export type BlockedWorkflowWork = WorkflowWorkItem & {
-  reason: keyof typeof blockedWorkDetails;
-};
-
-const waitingWorkDetails = {
-  DependencyPending: "Waiting on an earlier workflow dependency",
-  ReturnedForRework: "Waiting for the returned work to be completed",
-};
-
-type WaitingWorkflowWork = WorkflowWorkItem & {
-  reason: keyof typeof waitingWorkDetails;
-};
-
-export function blockedWorkflowDetail(item: BlockedWorkflowWork) {
-  return blockedWorkDetails[item.reason];
-}
-
-type WorkflowWorkPage<T extends WorkflowWorkItem> = {
+type CompleteWorkflowWork<T extends WorkflowWorkItem> = {
   items: T[];
-  blockedItems?: BlockedWorkflowWork[];
-  waitingItems?: WaitingWorkflowWork[];
-  nextCursor?: {
-    afterOccurrenceId: string;
-    afterActivityId: string;
-  } | null;
+  blockedItems: BlockedWorkflowWork[];
+  waitingItems: WaitingWorkflowWork[];
 };
 
 type WaitingTaskPage = {
@@ -84,15 +69,13 @@ export async function readCompleteWorkflowWorklist<
   {
     occurrenceId,
     includeWaiting = false,
+    onFirstPage,
   }: {
     occurrenceId?: string;
     includeWaiting?: boolean;
+    onFirstPage?: (worklist: CompleteWorkflowWork<T>) => void;
   } = {},
-): Promise<{
-  items: T[];
-  blockedItems: BlockedWorkflowWork[];
-  waitingItems: WaitingWorkflowWork[];
-}> {
+): Promise<CompleteWorkflowWork<T>> {
   const items: T[] = [];
   const blockedItems: BlockedWorkflowWork[] = [];
   const waitingItems: WaitingWorkflowWork[] = [];
@@ -100,75 +83,39 @@ export async function readCompleteWorkflowWorklist<
   const seen = new Set<string>();
   const seenItems = new Set<string>();
   do {
-    const page: WorkflowWorkPage<T> = await readProgram<WorkflowWorkPage<T>>(
+    const page: WorkflowWorkPage<T> & {
+      blockedItems: BlockedWorkflowWork[];
+      waitingItems: WaitingWorkflowWork[];
+    } = await readWorkflowWorklistPage<T>(
       scope,
-      "application.workflow.worklist",
-      {
-        limit: 100,
-        includeBlocked: true,
-        ...(includeWaiting ? { includeWaiting: true } : {}),
-        ...(occurrenceId ? { occurrenceId } : {}),
-        ...(cursor || {}),
-      },
+      { occurrenceId, includeWaiting, cursor },
       signal,
     );
-    const blocked =
-      !includeWaiting && page.blockedItems === undefined
-        ? []
-        : page.blockedItems;
-    const waiting = includeWaiting ? page.waitingItems : [];
-    if (
-      !Array.isArray(page.items) ||
-      !Array.isArray(blocked) ||
-      !Array.isArray(waiting)
-    )
-      throw new Error("Workflow worklist rows are invalid.");
+    const blocked = page.blockedItems;
+    const waiting = page.waitingItems;
     for (const item of [...page.items, ...blocked, ...waiting]) {
-      if (
-        !item ||
-        typeof item.occurrenceId !== "string" ||
-        !item.occurrenceId ||
-        (occurrenceId && item.occurrenceId !== occurrenceId) ||
-        typeof item.activityId !== "string" ||
-        !item.activityId
-      )
-        throw new Error("Workflow worklist returned an invalid row.");
       const identity = `${item.occurrenceId}\u0000${item.activityId}`;
       if (seenItems.has(identity))
         throw new Error("Workflow worklist continuation repeated a row.");
       seenItems.add(identity);
-    }
-    for (const item of blocked) {
-      if (
-        !Object.prototype.hasOwnProperty.call(blockedWorkDetails, item.reason)
-      )
-        throw new Error(
-          "Workflow worklist returned an invalid blocked reason.",
-        );
-    }
-    for (const item of waiting) {
-      if (
-        typeof item.name !== "string" ||
-        !Object.prototype.hasOwnProperty.call(waitingWorkDetails, item.reason)
-      )
-        throw new Error("Workflow worklist returned an invalid Waiting row.");
     }
     items.push(...page.items);
     blockedItems.push(...blocked);
     waitingItems.push(...waiting);
     cursor = page.nextCursor || null;
     if (cursor) {
-      if (
-        typeof cursor.afterOccurrenceId !== "string" ||
-        !cursor.afterOccurrenceId ||
-        (occurrenceId && cursor.afterOccurrenceId !== occurrenceId) ||
-        typeof cursor.afterActivityId !== "string" ||
-        !cursor.afterActivityId
-      )
-        throw new Error("Workflow worklist cursor is invalid.");
       const key = `${cursor.afterOccurrenceId}\u0000${cursor.afterActivityId}`;
       if (seen.has(key)) throw new Error("Workflow worklist cursor repeated.");
       seen.add(key);
+      // Expose only a fully validated first page. Keep accumulating privately
+      // until the native cursor establishes completion, avoiding repeated copies
+      // of an ever-growing worklist and premature complete/empty claims.
+      if (seen.size === 1)
+        onFirstPage?.({
+          items: [...items],
+          blockedItems: [...blockedItems],
+          waitingItems: [...waitingItems],
+        });
     }
   } while (cursor);
   return { items, blockedItems, waitingItems };
@@ -227,6 +174,7 @@ type WorkRead<Context, Rows> =
   | {
       context: Context;
       rows: Rows;
+      complete?: boolean;
       error?: undefined;
       accessDenied?: undefined;
     }
@@ -253,9 +201,8 @@ export function MyWork({
   );
   const [refresh, setRefresh] = useState(0);
   const [waitingRetry, setWaitingRetry] = useState(0);
-  const [query, setQuery] = useState("");
-  const [workState, setWorkState] = useState<"all" | Item["state"]>("all");
   const workHeading = useRef<HTMLHeadingElement>(null);
+  const workRoot = useRef<HTMLDivElement>(null);
   const workspaceId = app?.workspaceId;
   const applicationId = app?.applicationId;
   const worklistSpec = parameterObject(
@@ -267,6 +214,60 @@ export function MyWork({
     parameterObject(args?.properties)?.includeWaiting,
   );
   const nativeWaiting = waitingSchema?.type === "boolean";
+  const viewOwner =
+    app && catalog
+      ? JSON.stringify([
+          outcomeAuthorityKey(app, catalog),
+          catalog.applicationAccess.authorizationModel,
+          Boolean(catalog.functions["application.workflow.worklist"]),
+          nativeWaiting,
+        ])
+      : "";
+  const [view, setView] = useViewMemory(viewOwner, "my-work", {
+    query: "",
+    state: "all" as "all" | Item["state"],
+    readyPage: 0,
+    waitingPage: 0,
+    blockedPage: 0,
+    returnKey: "",
+  });
+  const query = view.query;
+  const workState = view.state;
+  const returnFocus = useRef({
+    owner: viewOwner,
+    pending: Boolean(view.returnKey),
+  });
+  const [returnNotice, setReturnNotice] = useState<{
+    owner: string;
+    text: string;
+  } | null>(null);
+  function setQuery(query: string) {
+    returnFocus.current.pending = false;
+    setReturnNotice(null);
+    setView((current) => ({
+      ...current,
+      query,
+      readyPage: 0,
+      waitingPage: 0,
+      blockedPage: 0,
+      returnKey: "",
+    }));
+  }
+  function setWorkState(state: "all" | Item["state"]) {
+    returnFocus.current.pending = false;
+    setReturnNotice(null);
+    setView((current) => ({ ...current, state }));
+  }
+  function pageKey(state: Item["state"]) {
+    return state === "ready"
+      ? "readyPage"
+      : state === "waiting"
+        ? "waitingPage"
+        : "blockedPage";
+  }
+  function activityKey(item: Item) {
+    return JSON.stringify([item.focus.occurrenceId, item.focus.activityId]);
+  }
   const context = useMemo(
     () =>
       workspaceId && applicationId && catalog
@@ -295,6 +296,9 @@ export function MyWork({
   const loadError = accessFailure ?? current?.error;
   const loading = Boolean(context && canRead && !current && !accessFailure);
   const assignmentRead = Boolean(current?.rows && accessFailure === undefined);
+  const completingWork = Boolean(
+    assignmentRead && current?.rows && current.complete === false,
+  );
   const waitingConfirmed = nativeWaiting
     ? assignmentRead
     : Boolean(currentWaiting?.rows);
@@ -307,39 +311,55 @@ export function MyWork({
       workspaceId: context.workspaceId,
       applicationId: context.applicationId,
     };
+    const showWorklist = (
+      worklist: CompleteWorkflowWork<WorkflowWorkItem>,
+      complete: boolean,
+    ) => {
+      if (signal.aborted) return;
+      const assignment = (
+        item: WorkflowWorkItem,
+        detail: string,
+        state: Item["state"],
+      ): Item => ({
+        key: `flow-${item.occurrenceId}-${item.activityId}`,
+        title: item.name,
+        detail,
+        source: "Workflow",
+        flowId: typeof item.flowId === "string" ? item.flowId : undefined,
+        flowName: item.flowName,
+        occurrenceStartedAt: item.occurrenceStartedAt,
+        startedLabel: recordedTimestampLabel(item.occurrenceStartedAt),
+        page: "flows",
+        focus: {
+          ...scope,
+          occurrenceId: item.occurrenceId,
+          activityId: item.activityId,
+        },
+        state,
+      });
+      const ready = worklist.items.map((item) =>
+        assignment(item, "Ready for your action", "ready"),
+      );
+      const blocked = worklist.blockedItems.map((item) =>
+        assignment(item, blockedWorkflowDetail(item), "blocked"),
+      );
+      const waiting = worklist.waitingItems.map((item) =>
+        assignment(item, waitingWorkDetails[item.reason], "waiting"),
+      );
+      setRead({ context, rows: [...ready, ...blocked, ...waiting], complete });
+    };
     void readCompleteWorkflowWorklist(scope, signal, {
       includeWaiting: context.nativeWaiting,
+      // Legacy Waiting uses a second projection; retain its complete-read
+      // reconciliation until that native catalogue exposes includeWaiting.
+      ...(context.nativeWaiting
+        ? {
+            onFirstPage: (worklist: CompleteWorkflowWork<WorkflowWorkItem>) =>
+              showWorklist(worklist, false),
+          }
+        : {}),
     })
-      .then((worklist) => {
-        if (signal.aborted) return;
-        const assignment = (
-          item: WorkflowWorkItem,
-          detail: string,
-          state: Item["state"],
-        ): Item => ({
-          key: `flow-${item.occurrenceId}-${item.activityId}`,
-          title: item.name,
-          detail,
-          source: "Workflow",
-          page: "flows",
-          focus: {
-            ...scope,
-            occurrenceId: item.occurrenceId,
-            activityId: item.activityId,
-          },
-          state,
-        });
-        const ready = worklist.items.map((item) =>
-          assignment(item, "Ready for your action", "ready"),
-        );
-        const blocked = worklist.blockedItems.map((item) =>
-          assignment(item, blockedWorkflowDetail(item), "blocked"),
-        );
-        const waiting = worklist.waitingItems.map((item) =>
-          assignment(item, waitingWorkDetails[item.reason], "waiting"),
-        );
-        setRead({ context, rows: [...ready, ...blocked, ...waiting] });
-      })
+      .then((worklist) => showWorklist(worklist, true))
       .catch((reason: Error) => {
         if (!signal.aborted) setRead({ context, error: reason.message });
       });
@@ -405,7 +425,7 @@ export function MyWork({
   }, [context, current, currentWaiting]);
 
   const matching = rows.filter((item) =>
-    `${item.title} ${item.detail}`
+    `${item.title} ${item.detail} ${item.flowId || ""} ${item.flowName || ""} ${item.focus.occurrenceId || ""} ${item.occurrenceStartedAt || ""} ${item.startedLabel || ""}`
       .toLocaleLowerCase()
       .includes(query.trim().toLocaleLowerCase()),
   );
@@ -416,14 +436,14 @@ export function MyWork({
     rows.some((item) => item.state === "blocked") || workState === "blocked";
   const columns = [
     {
-      key: "ready",
+      key: "ready" as const,
       label: "Ready",
       dot: "blue-dot",
       items: ready,
       empty: "No work is currently ready",
     },
     {
-      key: "waiting",
+      key: "waiting" as const,
       label: "Waiting",
       dot: "muted-dot",
       items: waitingConfirmed ? waiting : undefined,
@@ -432,7 +452,7 @@ export function MyWork({
     ...(showBlocked
       ? [
           {
-            key: "blocked",
+            key: "blocked" as const,
             label: "Blocked",
             dot: "muted-dot",
             items: blocked,
@@ -445,42 +465,125 @@ export function MyWork({
     workState === "all"
       ? columns
       : columns.filter((item) => item.key === workState);
+  useLayoutEffect(() => {
+    if (returnFocus.current.owner !== viewOwner)
+      returnFocus.current = {
+        owner: viewOwner,
+        pending: Boolean(view.returnKey),
+      };
+    if (
+      !returnFocus.current.pending ||
+      !view.returnKey ||
+      !assignmentRead ||
+      completingWork ||
+      loadError !== undefined
+    )
+      return;
+    const item = rows.find((item) => activityKey(item) === view.returnKey);
+    // A legacy waiting projection may still supply the original activity.
+    if ((!item || item.state === "waiting") && !waitingConfirmed) return;
+    const column = visibleColumns.find((column) => column.key === item?.state);
+    const index =
+      column?.items?.findIndex(
+        (item) => activityKey(item) === view.returnKey,
+      ) ?? -1;
+    if (item && index >= 0) {
+      const key = pageKey(item.state);
+      const page = Math.floor(index / activityPageSize);
+      if (view[key] !== page) {
+        setView((current) => ({ ...current, [key]: page }));
+        return;
+      }
+      const button = [
+        ...(workRoot.current?.querySelectorAll<HTMLButtonElement>(
+          "button[data-work-key]",
+        ) ?? []),
+      ].find((button) => button.dataset.workKey === view.returnKey);
+      if (!button) return;
+      returnFocus.current.pending = false;
+      button.focus();
+      button.scrollIntoView?.({ block: "nearest" });
+    } else {
+      returnFocus.current.pending = false;
+      setReturnNotice({
+        owner: viewOwner,
+        text: item
+          ? "The activity you opened is no longer in this filtered list. Your filters are unchanged."
+          : "The activity you opened is no longer in your current worklist.",
+      });
+      setView((current) => ({ ...current, returnKey: "" }));
+      workHeading.current?.focus();
+    }
+  }, [
+    viewOwner,
+    view,
+    rows,
+    visibleColumns,
+    assignmentRead,
+    loadError,
+    waitingConfirmed,
+    completingWork,
+  ]);
   return (
-    <div className="page">
+    <div
+      className="page work-page"
+      ref={workRoot}
+      onPointerDownCapture={() => {
+        returnFocus.current.pending = false;
+      }}
+      onKeyDownCapture={() => {
+        returnFocus.current.pending = false;
+      }}
+    >
       <div className="page-heading">
         <div>
-          <small>{app?.name || "Workspace"}</small>
           <h1 ref={workHeading} tabIndex={-1}>
             My Work
           </h1>
-          <p>
-            Your assigned activities in{" "}
-            {app?.name || "the selected application"}. Open an activity to see
-            its context and next step.
-          </p>
         </div>
       </div>
-      <div
-        className="filter-row"
-        role="group"
-        aria-label="Filter work by state"
-      >
-        {[
-          ["all", "All", waitingConfirmed ? matching.length : "—"],
-          ["ready", "Ready", ready.length],
-          ["waiting", "Waiting", waitingConfirmed ? waiting.length : "—"],
-          ...(showBlocked ? [["blocked", "Blocked", blocked.length]] : []),
-        ].map(([value, label, count]) => (
-          <button
-            key={String(value)}
-            className={workState === value ? "selected" : ""}
-            aria-pressed={workState === value}
-            disabled={!assignmentRead}
-            onClick={() => setWorkState(value as typeof workState)}
-          >
-            {label} <span>{assignmentRead ? count : "—"}</span>
-          </button>
-        ))}
+      {returnNotice?.owner === viewOwner && (
+        <p role="status">{returnNotice.text}</p>
+      )}
+      <div className="work-toolbar">
+        <div
+          className="filter-row"
+          role="group"
+          aria-label="Filter work by state"
+        >
+          {[
+            ["all", "All", waitingConfirmed ? matching.length : "—"],
+            ["ready", "Ready", ready.length],
+            ["waiting", "Waiting", waitingConfirmed ? waiting.length : "—"],
+            ...(showBlocked ? [["blocked", "Blocked", blocked.length]] : []),
+          ].map(([value, label, count]) => (
+            <button
+              key={String(value)}
+              className={workState === value ? "selected" : ""}
+              aria-pressed={workState === value}
+              disabled={!assignmentRead}
+              onClick={() => setWorkState(value as typeof workState)}
+            >
+              {label}{" "}
+              <span>
+                {assignmentRead
+                  ? completingWork && count !== "—"
+                    ? `${count} loaded`
+                    : count
+                  : "—"}
+              </span>
+            </button>
+          ))}
+        </div>
+        <label className="work-search">
+          <span className="sr-only">Find an activity</span>
+          <input
+            type="search"
+            value={query}
+            placeholder="Find an activity…"
+            onChange={(event) => setQuery(event.target.value)}
+          />
+        </label>
       </div>
       {loadError !== undefined && (
         <div className="alert" role="alert">
@@ -500,18 +603,14 @@ export function MyWork({
           </button>
         </div>
       )}
-      <label className="work-search">
-        Find an activity
-        <input
-          type="search"
-          value={query}
-          placeholder="Activity or workflow"
-          onChange={(event) => setQuery(event.target.value)}
-        />
-      </label>
       {loading && <p role="status">Loading your work…</p>}
+      {completingWork && (
+        <p role="status">
+          Loading remaining work… Counts show loaded activities.
+        </p>
+      )}
       {assignmentRead && (
-        <section className="work-board" aria-label="Authoritative work board">
+        <section className="work-board" aria-label="Assigned activities">
           {visibleColumns.map((column) => (
             <WorkColumn
               key={`${column.key}:${query}`}
@@ -519,6 +618,14 @@ export function MyWork({
               dot={column.dot}
               items={column.items}
               empty={column.empty}
+              complete={!completingWork}
+              page={view[pageKey(column.key)]}
+              onPage={(page) =>
+                setView((current) => ({
+                  ...current,
+                  [pageKey(column.key)]: page,
+                }))
+              }
               error={
                 column.key === "waiting" ? currentWaiting?.error : undefined
               }
@@ -527,7 +634,16 @@ export function MyWork({
                   ? () => setWaitingRetry((value) => value + 1)
                   : undefined
               }
-              open={open}
+              open={(page, focus) => {
+                setView((current) => ({
+                  ...current,
+                  returnKey: JSON.stringify([
+                    focus?.occurrenceId,
+                    focus?.activityId,
+                  ]),
+                }));
+                open(page, focus);
+              }}
             />
           ))}
         </section>
@@ -554,7 +670,6 @@ export function MyWork({
 function EmptyWork({ text }: { text: string }) {
   return (
     <div className="empty-work">
-      <span>✓</span>
       <p>{text}</p>
     </div>
   );
@@ -574,11 +689,15 @@ export function ActivityPagination({
   label,
   bounds: { start, end, count },
   empty,
+  complete = true,
+  hideSinglePageControls = false,
   onPage,
 }: {
   label: string;
   bounds: ReturnType<typeof activityPageBounds>;
   empty?: string;
+  complete?: boolean;
+  hideSinglePageControls?: boolean;
   onPage: (page: number) => void;
 }) {
   const canGoBack = start > 0;
@@ -587,32 +706,36 @@ export function ActivityPagination({
   return (
     <div className="directory-pagination work-pagination">
       <span role="status">
-        {count ? `${start + 1}–${end} of ${count} ${activities}` : empty}
+        {count
+          ? `${start + 1}–${end} of ${count} ${complete ? "" : "loaded "}${activities}`
+          : empty}
       </span>
-      <div>
-        <button
-          type="button"
-          aria-label={`Previous ${activities}`}
-          aria-disabled={!canGoBack || undefined}
-          tabIndex={canGoBack ? undefined : -1}
-          onClick={() => {
-            if (canGoBack) onPage(start / activityPageSize - 1);
-          }}
-        >
-          Previous
-        </button>
-        <button
-          type="button"
-          aria-label={`Next ${activities}`}
-          aria-disabled={!canGoForward || undefined}
-          tabIndex={canGoForward ? undefined : -1}
-          onClick={() => {
-            if (canGoForward) onPage(start / activityPageSize + 1);
-          }}
-        >
-          Next
-        </button>
-      </div>
+      {(!hideSinglePageControls || !complete || canGoBack || canGoForward) && (
+        <div>
+          <button
+            type="button"
+            aria-label={`Previous ${activities}`}
+            aria-disabled={!canGoBack || undefined}
+            tabIndex={canGoBack ? undefined : -1}
+            onClick={() => {
+              if (canGoBack) onPage(start / activityPageSize - 1);
+            }}
+          >
+            Previous
+          </button>
+          <button
+            type="button"
+            aria-label={`Next ${activities}`}
+            aria-disabled={!canGoForward || undefined}
+            tabIndex={canGoForward ? undefined : -1}
+            onClick={() => {
+              if (canGoForward) onPage(start / activityPageSize + 1);
+            }}
+          >
+            Next
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -622,27 +745,47 @@ function WorkColumn({
   dot,
   items,
   empty,
+  complete,
   error,
   retry,
+  page,
+  onPage,
   open,
 }: {
   label: string;
   dot: string;
   items?: Item[];
   empty: string;
+  complete: boolean;
   error?: string;
   retry?: () => void;
+  page: number;
+  onPage: (page: number) => void;
   open: (page: WorkPage, focus?: WorkFocus) => void;
 }) {
-  const [page, setPage] = useState(0);
   const header = useRef<HTMLElement>(null);
   const count = items?.length ?? 0;
   const bounds = activityPageBounds(page, count);
+  const firstFlow = items?.[0]?.flowId;
+  const firstFlowName = items?.[0]?.flowName;
+  const commonFlow =
+    firstFlow &&
+    items?.every(
+      (item) => item.flowId === firstFlow && item.flowName === firstFlowName,
+    )
+      ? firstFlowName || firstFlow
+      : undefined;
   return (
     <div className="work-column">
       <header ref={header} tabIndex={-1}>
         <span className={dot} />
-        {label} <b>{items ? count : "—"}</b>
+        {label}
+        {commonFlow && (
+          <span className="work-section-context">
+            Workflow <span>{commonFlow}</span>
+          </span>
+        )}
+        <b>{items ? (complete ? count : `${count} loaded`) : "—"}</b>
       </header>
       {!items ? (
         error !== undefined ? (
@@ -667,27 +810,62 @@ function WorkColumn({
             <ActivityPagination
               label={label}
               bounds={bounds}
-              onPage={setPage}
+              complete={complete}
+              onPage={onPage}
             />
           )}
           <div className="work-items">
             {items.slice(bounds.start, bounds.end).map((item) => (
-              <article key={item.key}>
-                <span>{item.source}</span>
-                <strong>{item.title}</strong>
-                <p>{item.detail}</p>
+              <article
+                key={item.key}
+                data-work-state={item.state}
+                data-work-context={Boolean(
+                  (item.flowId && !commonFlow) || item.startedLabel,
+                )}
+              >
                 <button
                   type="button"
-                  className="secondary-link"
+                  className="work-item-open"
                   aria-label={`Open activity ${item.title}`}
+                  aria-describedby={
+                    item.startedLabel ? `work-run-${item.key}` : undefined
+                  }
+                  data-work-key={JSON.stringify([
+                    item.focus.occurrenceId,
+                    item.focus.activityId,
+                  ])}
                   onClick={() => open(item.page, item.focus)}
                 >
-                  Open activity →
+                  <strong>{item.title}</strong>
+                  <span aria-hidden="true">→</span>
                 </button>
+                {((item.flowId && !commonFlow) || item.startedLabel) && (
+                  <p className="work-item-context" id={`work-run-${item.key}`}>
+                    {item.flowId && !commonFlow && (
+                      <span>{item.flowName || item.flowId}</span>
+                    )}
+                    {item.startedLabel && (
+                      <span className="work-run-start">
+                        Run started{" "}
+                        <time
+                          dateTime={item.occurrenceStartedAt}
+                          title={item.occurrenceStartedAt}
+                        >
+                          {item.startedLabel}
+                        </time>
+                      </span>
+                    )}
+                  </p>
+                )}
+                {item.state !== "ready" && (
+                  <p className="work-item-reason">{item.detail}</p>
+                )}
               </article>
             ))}
           </div>
         </>
+      ) : !complete ? (
+        <p role="status">Still loading {label.toLowerCase()} activities…</p>
       ) : (
         <EmptyWork text={empty} />
       )}

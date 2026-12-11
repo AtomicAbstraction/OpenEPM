@@ -11,12 +11,14 @@ from .application_authorization_actions import ACTION_SCOPE_KINDS
 from . import application_role_templates as templates
 from .authorization_requester_benefit import requester_benefit
 from .application_authorization_config import (
-    APPLY, COLLECTIONS, FIELDS, INVALID, KEY, OPERATIONS, READ, REVIEW, REVISION,
+    ADMISSION_EXPIRED, APPLY, COLLECTIONS, FIELDS, INVALID, KEY, OPERATIONS, READ, REVIEW, REVISION,
     compile_config, covers, desired_state,
 )
 from .postgres_access import AccessDenied, PostgresAccessChecker
 from .postgres_connection import connect_postgres
 from .postgres_jobs import _canonical_digest
+from .operation_admission_contract import (
+    authenticate_operation_admission, is_signed_operation_id, validate_operation_admission)
 
 
 _TABLES = {
@@ -289,6 +291,11 @@ def run_configuration(dsn,scope,actor,program,*,secret,operation_id=None):
     write=function==APPLY
     if write and (not isinstance(operation_id,str) or not 8<=len(operation_id)<=128):
         raise ValueError(INVALID)
+    if write and is_signed_operation_id(operation_id):
+        # Authentication binds scope, actor and program. Expiry is resolved only
+        # after the writer fence and original receipt lookup, below.
+        authenticate_operation_admission(secret,scope,actor,operation_id=operation_id,
+            function=function,intent_digest=_canonical_digest(program))
     params={'workspace':scope.workspace_id,'app':scope.application_id,'issuer':actor.issuer}
     with connect_postgres(dsn,row_factory=dict_row) as db, db.transaction():
         if not write: db.execute('SET TRANSACTION READ ONLY')
@@ -312,7 +319,11 @@ def run_configuration(dsn,scope,actor,program,*,secret,operation_id=None):
             raise ValueError(REVISION)
         if PostgresAccessChecker.current_groups_in_transaction(db,actor)!=decision.groups:
             raise AccessDenied('APPLICATION_ACCESS_GROUPS_CHANGED')
-        return {'languageVersion':2,'function':function,'result':result}
+    # A terminal refusal is committed before being reported. Losing this reply
+    # cannot make a later attempt (including on another clock) into new work.
+    if write and result.get('refusalCode') == ADMISSION_EXPIRED:
+        raise ValueError(ADMISSION_EXPIRED)
+    return {'languageVersion':2,'function':function,'result':result}
 
 
 def _change(db,scope,actor,params,state,decision,args,program,operation_id,secret):
@@ -329,10 +340,29 @@ def _change(db,scope,actor,params,state,decision,args,program,operation_id,secre
         if prior is not None:
             if prior['command_digest']!=command_digest: raise ValueError('IDEMPOTENCY_KEY_REUSED')
             if (state['authorization_model']=='group_assignments'
-                    and prior['result']['impact'].get('reviewedWorkflowDuties')
+                    and prior['result'].get('impact',{}).get('reviewedWorkflowDuties')
                     and not {'roles.manage','access.manage'}.issubset(decision.actions)):
                 raise AccessDenied('APPLICATION_AUTHORIZATION_MANAGEMENT_REQUIRED')
             return prior['result']
+        if is_signed_operation_id(operation_id):
+            try:
+                validate_operation_admission(secret,scope,actor,operation_id=operation_id,
+                    function=program['function'],intent_digest=_canonical_digest(program))
+            except ValueError as error:
+                if str(error)!='OPERATION_ADMISSION_EXPIRED':
+                    raise
+                result = {'workspaceId':scope.workspace_id,'applicationId':scope.application_id,
+                    'outcome':'NotApplied','refusalCode':ADMISSION_EXPIRED}
+                db.execute('''INSERT INTO epm.security_operation_receipt
+                    (workspace_id,operation_id,command_digest,payload_digest,actor_digest,action,result)
+                    VALUES (%s,%s,%s,%s,%s,'application-authorization.apply',%s)''',
+                    (scope.workspace_id,operation_id,command_digest,_canonical_digest(args),actor_digest,Jsonb(result)))
+                db.execute('''INSERT INTO epm.security_audit
+                    (actor_id,action,workspace_id,application_id,outcome,detail)
+                    VALUES (%s,'application-authorization.apply',%s,%s,'Rejected',%s)''',
+                    (actor_digest,scope.workspace_id,scope.application_id,
+                     Jsonb({'operationId':operation_id,'refusalCode':ADMISSION_EXPIRED})))
+                return result
     if args['expectedRevision']!=state['security_revision']: raise ValueError(REVISION)
     changes=args['changes']
     before=_load_affected(db,params,changes)

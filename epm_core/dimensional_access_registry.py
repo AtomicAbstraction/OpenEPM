@@ -16,6 +16,13 @@ FORMAT = "openepm-dimensional-access-enforcement-matrix-v1"
 
 
 _FAMILIES = {
+    "metadata_classification": {
+        "matches": lambda entry: entry["function"] == "metadata.classification.list",
+        "mechanism": "classification-only target identities and tags require current application-wide classifier authority; normal browse and data predicates remain separate; bounded pages bind the actor, application, filter and current state",
+        "sources": {"epm_core/postgres_metadata_classification.py": (
+            "function=FUNCTION", "_state(db, scope)",
+            "validate_metadata_page_token(", "LIMIT %s")},
+    },
     "populated_layout_source": {
         "matches": lambda entry: entry["function"] in {
             "metadata.layout.populated.source.read", "metadata.layout.populated.preview",
@@ -45,9 +52,13 @@ _FAMILIES = {
         },
     },
     "direct_reads": {
-        "matches": lambda entry: entry["function"] == "facts.cube.select",
-        "mechanism": "bounded raw pages are filtered by current exact-coordinate READ policy",
-        "sources": {"epm_core/postgres_cube_select.py": ("filter_read_rows(",)},
+        "matches": lambda entry: entry["function"] in {"facts.cube.select", "facts.line-detail.list"},
+        "mechanism": "bounded raw pages use current exact-coordinate READ policy; supporting-detail summaries retain export-plus-read admission, pre-limit numeric and dimensional filtering, operation-bound continuation and final authority rechecks",
+        "sources": {
+            "epm_core/postgres_cube_select.py": ("filter_read_rows(",),
+            "epm_core/postgres_line_detail_coordinates.py": ("operation=FUNCTION", "def _read_counts("),
+            "epm_core/postgres_cube_query.py": ("numeric_only=operation == 'facts.line-detail.list'", "authorized_read_page(", "current_groups_in_transaction(db, self.identity)"),
+        },
     },
     "metadata_directory": {
         "matches": lambda entry: entry["function"] in {
@@ -156,15 +167,11 @@ _FAMILIES = {
         },
     },
     "source_evidence_records": {
-        "matches": lambda entry: (entry["function"].startswith(
-            "source.evidence.record.") or entry["function"] ==
-            "source.evidence.generic.cutover.apply"),
-        "mechanism": "record reads and list continuations disclose only currently readable coordinates. Create, replacement, retirement and legacy cutover authorize every affected coordinate with WRITE policy. The native record write owner rechecks effective authority before commit",
+        "matches": lambda entry: entry["function"].startswith("source.evidence.record."),
+        "mechanism": "record reads and list continuations disclose only currently readable coordinates. Create, replacement and retirement authorize every affected coordinate with WRITE policy. The native record write owner rechecks effective authority before commit",
         "sources": {
             "epm_core/postgres_source_evidence.py": (
                 "filter_read_rows(", "authorized_read_page(", "authorize_coordinates(", "recheck_authority()"),
-            "epm_core/postgres_source_evidence_cutover.py": (
-                "authorize_coordinates(",),
         },
     },
     "aggregates": {

@@ -26,6 +26,7 @@ from epm_core.postgres_processing_limits import (configure_lock_wait,
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .source_csv_diagnostics import attribute_input as attribute_csv_input
 from .persistence_contract import (ApplicationScope, Coordinate, LineItem,
                                    NumericCell, TextCell)
 from .postgres_access import (AccessDecision, AccessDenied, AccessGroupsChanged,
@@ -198,7 +199,11 @@ def preview_program_contract() -> dict:
 
 
 def csv_input_rejections() -> dict:
-    """Fixed append refusals raised before any staging connection or write.
+    """Fixed append refusals raised before writing the attempted chunk.
+
+    Parser refusals precede the connection. An unavailable coordinate member
+    is checked after current access, batch ownership and chunk replay/order,
+    but before inserting any rows. Its transaction rolls back on refusal.
 
     This does not classify arbitrary validation errors or a prior uncertain
     dispatch. A corrected chunk is a new admitted intent on the same native
@@ -217,6 +222,7 @@ def csv_input_rejections() -> dict:
             'SOURCE_CSV_INVALID', 'SOURCE_ROW_INVALID',
             'SOURCE_DETAIL_ROW_INVALID', 'SOURCE_DUPLICATE_COORDINATE',
             'SOURCE_CHUNK_BYTES_LIMIT', 'SOURCE_AMOUNT_INVALID',
+            'SOURCE_COORDINATE_MEMBER_UNAVAILABLE',
         ],
     }
 
@@ -546,6 +552,8 @@ class PostgresSourceBatch:
             raise ValueError('SOURCE_CSV_BYTES_INVALID') from error
         if byte_count > 8_000_000:
             raise ValueError('SOURCE_CSV_BYTES_INVALID')
+        rows = None
+        field = None
         try:
             reader = csv.reader(StringIO(csv_text, newline=''), strict=True)
             header = next(reader)
@@ -558,9 +566,10 @@ class PostgresSourceBatch:
                            for name in axis_columns)):
                 raise ValueError('SOURCE_CSV_HEADER_INVALID')
             rows = []
+            field = None
             for record in reader:
                 if len(record) != len(header) or len(rows) >= 500:
-                    raise ValueError('SOURCE_CSV_ROW_INVALID')
+                    raise attribute_csv_input(ValueError('SOURCE_CSV_ROW_INVALID'), chunk_index, len(rows) + 1)
                 cells = dict(zip(header, record, strict=True))
                 members = {name[5:]: cells[name] for name in axis_columns}
                 base = {'members': members,
@@ -571,22 +580,25 @@ class PostgresSourceBatch:
                 elif kind == 'TextLiteral':
                     rows.append({**base, 'text': cells['value']})
                 elif kind == 'LineDetailLiteral':
+                    field = 'value'
                     items = json.loads(cells['value'])
                     if (not isinstance(items, list)
                             or any(not isinstance(item, dict)
                                    or set(item) != {'description', 'decimal'}
                                    for item in items)):
-                        raise ValueError('SOURCE_CSV_ROW_INVALID')
+                        raise attribute_csv_input(ValueError('SOURCE_CSV_ROW_INVALID'), chunk_index, len(rows) + 1, 'value')
                     rows.append({**base, 'detail': [
                         {'description': item['description'],
                          'amount': item['decimal']} for item in items]})
                 else:
-                    raise ValueError('SOURCE_CSV_LITERAL_INVALID')
+                    raise attribute_csv_input(ValueError('SOURCE_CSV_LITERAL_INVALID'), chunk_index, len(rows) + 1, 'literalType')
+                field = None
             if not rows:
                 raise ValueError('SOURCE_CSV_ROW_INVALID')
         except (csv.Error, StopIteration, UnicodeError, json.JSONDecodeError,
                 RecursionError, TypeError) as error:
-            raise ValueError('SOURCE_CSV_INVALID') from error
+            raise attribute_csv_input(ValueError('SOURCE_CSV_INVALID'), chunk_index,
+                len(rows) + 1 if rows is not None else 0, field) from error
         return self.append(scope, batch_id, chunk_index=chunk_index,
                            rows=rows,replay_only=replay_only,csv_source=True)
 
@@ -730,15 +742,21 @@ class PostgresSourceBatch:
             raise ValueError('SOURCE_CHUNK_BOUNDS_INVALID')
         prepared = []
         digest_rows = []
-        for row in rows:
+        for row_index, row in enumerate(rows, 1):
             if (not isinstance(row, dict)
                     or set(row) not in ({'members', 'amount', 'sourceRef'},
                                         {'members', 'text', 'sourceRef'},
                                         {'members', 'detail', 'sourceRef'})
                     or not isinstance(row['sourceRef'], str)
                     or not 1 <= len(row['sourceRef']) <= 200):
-                raise ValueError('SOURCE_ROW_INVALID')
-            coordinate = Coordinate.from_mapping(row['members'])
+                raise attribute_csv_input(ValueError('SOURCE_ROW_INVALID'), chunk_index, row_index,
+                    'sourceRef' if csv_source else None, csv_source=csv_source)
+            try:
+                coordinate = Coordinate.from_mapping(row['members'])
+            except ValueError as error:
+                if not csv_source:
+                    raise
+                raise attribute_csv_input(ValueError('SOURCE_ROW_INVALID'), chunk_index, row_index) from error
             base = {'series_key': coordinate.series_key,
                     'members': dict(coordinate.members),
                     'source_ref': row['sourceRef']}
@@ -747,14 +765,20 @@ class PostgresSourceBatch:
                     cell = NumericCell.from_wire(present=True,
                                                  amount=row['amount'])
                 except ValueError as error:
-                    raise ValueError('SOURCE_AMOUNT_INVALID') from error
+                    raise attribute_csv_input(ValueError('SOURCE_AMOUNT_INVALID'), chunk_index, row_index,
+                        'value', csv_source=csv_source) from error
                 amount = cell.wire_amount()
                 prepared.append({**base, 'value_kind': 'numeric',
                                  'amount': amount, 'text_value': None,
                                  'detail_items': None})
                 digest_rows.append({**base, 'amount': amount})
             elif 'text' in row:
-                cell = TextCell(True, row['text'], '')
+                try:
+                    cell = TextCell(True, row['text'], '')
+                except ValueError as error:
+                    if not csv_source:
+                        raise
+                    raise attribute_csv_input(ValueError('SOURCE_ROW_INVALID'), chunk_index, row_index, 'value') from error
                 prepared.append({**base, 'value_kind': 'text',
                                  'amount': None, 'text_value': cell.value,
                                  'detail_items': None})
@@ -762,7 +786,8 @@ class PostgresSourceBatch:
             else:
                 raw_items = row['detail']
                 if not isinstance(raw_items,list) or len(raw_items)>500:
-                    raise ValueError('SOURCE_DETAIL_ROW_INVALID')
+                    raise attribute_csv_input(ValueError('SOURCE_DETAIL_ROW_INVALID'), chunk_index, row_index,
+                        'value', csv_source=csv_source)
                 try:
                     items=tuple(LineItem(item['description'],
                         Decimal(item['amount'])) for item in raw_items
@@ -776,7 +801,8 @@ class PostgresSourceBatch:
                         total=sum((item.amount for item in items),Decimal(0))
                     NumericCell(True,total,'')
                 except (ArithmeticError,KeyError,TypeError,ValueError) as error:
-                    raise ValueError('SOURCE_DETAIL_ROW_INVALID') from error
+                    raise attribute_csv_input(ValueError('SOURCE_DETAIL_ROW_INVALID'), chunk_index, row_index,
+                        'value', csv_source=csv_source) from error
                 encoded=[{'description':item.description,
                     'amount':format(item.amount,'f')} for item in items]
                 amount=format(total,'f')
@@ -784,8 +810,12 @@ class PostgresSourceBatch:
                     'amount':amount,'text_value':None,
                     'detail_items':encoded})
                 digest_rows.append({**base,'amount':amount,'detail':encoded})
-        if len({row['series_key'] for row in prepared}) != len(prepared):
-            raise ValueError('SOURCE_DUPLICATE_COORDINATE')
+        seen = set()
+        for row_index, row in enumerate(prepared, 1):
+            if row['series_key'] in seen:
+                raise attribute_csv_input(ValueError('SOURCE_DUPLICATE_COORDINATE'), chunk_index, row_index,
+                    csv_source=csv_source)
+            seen.add(row['series_key'])
         try:
             chunk_bytes = len(json.dumps(digest_rows, ensure_ascii=False,
                 separators=(',', ':'), allow_nan=False).encode('utf-8'))
@@ -829,7 +859,8 @@ class PostgresSourceBatch:
                     raise ValueError('SOURCE_BATCH_ROW_LIMIT')
                 if batch['group_numeric_import']:
                     group_import.require_plannable_rows(db,self.identity,scope,access,prepared)
-                self._validate_rows(db, scope, batch, prepared)
+                self._validate_rows(db, scope, batch, prepared,
+                    csv_chunk_index=chunk_index if csv_source else None)
                 staged = [{**row,
                            'row_ordinal': batch['row_count'] + ordinal}
                           for ordinal, row in enumerate(prepared, 1)]
@@ -1895,7 +1926,7 @@ class PostgresSourceBatch:
         if len(found) != len(members) or any(not row['active'] for row in found):
             raise ValueError('SOURCE_SCOPE_MEMBER_UNAVAILABLE')
 
-    def _validate_rows(self, db, scope, batch, rows):
+    def _validate_rows(self, db, scope, batch, rows, *, csv_chunk_index=None):
         axes = {row['dimension_id'] for row in db.execute('''SELECT dimension_id
             FROM epm.dimension WHERE workspace_id=%s AND application_id=%s
             AND status='Active'
@@ -1921,8 +1952,14 @@ class PostgresSourceBatch:
             (Jsonb([{'dimension_id': axis,'member_id': member}
                     for axis, member in pairs]),
              scope.workspace_id,scope.application_id)).fetchall()
-        if any(not row['active'] for row in found):
-            raise ValueError('SOURCE_COORDINATE_MEMBER_UNAVAILABLE')
+        unavailable = {(item['dimension_id'], item['member_id'])
+                       for item in found if not item['active']}
+        for row_index, row in enumerate(rows, 1):
+            for axis, member in sorted(row['members'].items()):
+                if (axis, member) in unavailable:
+                    raise attribute_csv_input(ValueError('SOURCE_COORDINATE_MEMBER_UNAVAILABLE'),
+                        csv_chunk_index, row_index, 'axis.' + axis,
+                        csv_source=csv_chunk_index is not None)
 
     @staticmethod
     def _validate_staged(db, scope, batch):

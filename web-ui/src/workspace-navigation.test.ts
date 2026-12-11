@@ -35,8 +35,8 @@ it("constrains user-supplied sections to the current area", () => {
   }
 });
 
-it("opens Python authoring as the normal rules workspace without changing exact artifact links", () => {
-  expect(resolveWorkspaceSection("rules")).toBe("python");
+it("opens the rule library without changing exact artifact links", () => {
+  expect(resolveWorkspaceSection("rules")).toBe("rules");
   expect(resolveWorkspaceSection("rules", undefined, "ApplicationRule")).toBe(
     "rules",
   );

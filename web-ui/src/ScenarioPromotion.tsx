@@ -27,6 +27,7 @@ import type { MemberSelectionResult } from "./member-selection/selection-types";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { usePreservedDraft, type DraftRecoveryLease } from "./unsaved-work";
 import { transferAction } from "./data-transfer-action";
+import "./scenario-workspace.css";
 
 type Proposal = {
   dimensionId: string;
@@ -123,6 +124,7 @@ export function ScenarioPromotion({
   memberCatalog,
   loadMembers,
   onRefreshCatalog,
+  onPublished,
   comparisonControl,
 }: {
   app: ApplicationSummary;
@@ -133,7 +135,11 @@ export function ScenarioPromotion({
     dimensionId: string,
     signal: AbortSignal,
   ) => Promise<MetadataMember[]>;
-  onRefreshCatalog?: () => Promise<ApplicationCatalog>;
+  onRefreshCatalog?: (
+    signal?: AbortSignal,
+    background?: boolean,
+  ) => Promise<ApplicationCatalog>;
+  onPublished?: () => void;
   comparisonControl?: Ref<ScenarioPromotionControl>;
 }) {
   const axes = activeFactDimensions(dimensions);
@@ -150,7 +156,7 @@ export function ScenarioPromotion({
   >({});
   const [review, setReview] = useState<Review | null>(null);
   const [prepared, setPrepared] = useState<Prepared | null>(null);
-  const [approved, setApproved] = useState(false);
+
   const [pending, setPending] = useState<Pending | null>(null);
   const [offeredSource, setOfferedSource] = useState<{
     context: string;
@@ -176,6 +182,11 @@ export function ScenarioPromotion({
     authority: string;
     message: string;
   } | null>(null);
+  const [publicationCut, setPublicationCut] = useState<{
+    owner: string;
+    commit: number;
+  } | null>(null);
+  const catalogRefresh = useRef<AbortController | null>(null);
   const owner = JSON.stringify([
     app.workspaceId,
     app.applicationId,
@@ -188,7 +199,9 @@ export function ScenarioPromotion({
   ]);
   const copyRefusal = refusal?.owner === owner ? refusal : null;
   const refreshRequired =
-    copyRefusal?.revisionBasis === revisionBasis && !copyRefusal.refreshed;
+    (copyRefusal?.revisionBasis === revisionBasis && !copyRefusal.refreshed) ||
+    (publicationCut?.owner === owner &&
+      catalog.revisions.commit < publicationCut.commit);
   const flight = useRef<{ owner: string } | null>(null);
   const focusTransition = useRef<{
     owner: string;
@@ -260,6 +273,7 @@ export function ScenarioPromotion({
   }, [pickerContext]);
   const currentAuthority = useRef(authority);
   currentAuthority.current = authority;
+  useEffect(() => () => catalogRefresh.current?.abort(), [authority]);
   const visibleReceipt =
     receipt?.authority === authority ? receipt.message : "";
   const currentPending = pending?.owner === owner ? pending : null;
@@ -342,7 +356,7 @@ export function ScenarioPromotion({
     retryableRequest.operationId === currentPending?.packet.body.idempotencyKey;
   useEffect(() => {
     setReview(null);
-    setApproved(false);
+
     setError("");
   }, [context]);
   useEffect(() => {
@@ -354,6 +368,7 @@ export function ScenarioPromotion({
     setMode("");
     setScope({});
     setReceipt(null);
+    setPublicationCut(null);
     setRefusal(null);
     setActivity(null);
   }, [owner]);
@@ -371,7 +386,6 @@ export function ScenarioPromotion({
       setPending(saved.pending);
       setPrepared(saved.prepared);
       setReview(null);
-      setApproved(false);
     },
   );
   const ready =
@@ -447,9 +461,10 @@ export function ScenarioPromotion({
     else if (action === "new-copy")
       (sourcePicker.current || sourceInput.current)?.focus();
     else if (currentPending) reconcileButton.current?.focus();
-    else if (visibleReview && action !== "publish")
-      reviewHeading.current?.focus();
-    else if (
+    else if (visibleReview && action !== "publish") {
+      reviewHeading.current?.focus({ preventScroll: true });
+      reviewHeading.current?.scrollIntoView?.({ block: "start" });
+    } else if (
       originRemoved ||
       origin.getAttribute("aria-disabled") === "true" ||
       origin === statusTarget.current
@@ -458,7 +473,7 @@ export function ScenarioPromotion({
   });
   function invalidate() {
     setReview(null);
-    setApproved(false);
+
     setError("");
     setReceipt(null);
   }
@@ -596,7 +611,7 @@ export function ScenarioPromotion({
   }
   function requireFreshCopy() {
     setReview(null);
-    setApproved(false);
+
     setRefusal({ owner, revisionBasis, refreshed: false });
     setError(
       "The model or facts changed. Refresh the application context before preparing a new copy.",
@@ -635,7 +650,7 @@ export function ScenarioPromotion({
     const reviewContext = context;
     setActivity("review");
     setReview(null);
-    setApproved(false);
+
     const response = await request<{ result: Record<string, unknown> }>(
       "/api/source-load",
       scopedProgram(app, "facts.source.preview", { batchId: accepted.batchId }),
@@ -755,7 +770,7 @@ export function ScenarioPromotion({
             "The publication receipt is incomplete; reconcile the original request.",
           );
         if (currentAuthority.current !== authority) return;
-        settlePublication(
+        await settlePublication(
           candidate,
           lease,
           Number(response.result.committedRevision),
@@ -774,7 +789,6 @@ export function ScenarioPromotion({
         if (mounted.current && currentOwner.current === candidate.owner) {
           setPending(null);
           setReview(null);
-          setApproved(false);
         }
       }
       throw failure;
@@ -790,7 +804,7 @@ export function ScenarioPromotion({
     setPending(null);
     setPrepared(accepted);
   }
-  function settlePublication(
+  async function settlePublication(
     candidate: Pending,
     lease: DraftRecoveryLease,
     committedRevision: number,
@@ -800,11 +814,43 @@ export function ScenarioPromotion({
     setPending(null);
     setPrepared(null);
     setReview(null);
-    setApproved(false);
+    setPublicationCut((previous) => ({
+      owner: candidate.owner,
+      commit: Math.max(
+        committedRevision,
+        previous?.owner === candidate.owner ? previous.commit : 0,
+      ),
+    }));
     setReceipt({
       authority,
-      message: `Copied ${candidate.proposal.sourceMemberId} to ${candidate.proposal.targetMemberId}; committed revision ${committedRevision}. Read the destination again to inspect current facts.`,
+      message: `Copied ${candidate.proposal.sourceMemberId} to ${candidate.proposal.targetMemberId}; committed revision ${committedRevision}.`,
     });
+    // Publication is settled before refreshing reads. A failed read must never
+    // resurrect the admitted write or turn its confirmed outcome into uncertainty.
+    const controller = new AbortController();
+    catalogRefresh.current?.abort();
+    catalogRefresh.current = controller;
+    const stillCurrent = () =>
+      mounted.current &&
+      currentAuthority.current === authority &&
+      !controller.signal.aborted;
+    try {
+      if (onRefreshCatalog) {
+        const refreshed = await onRefreshCatalog(controller.signal, true);
+        if (stillCurrent() && refreshed.revisions.commit < committedRevision)
+          throw new Error(
+            "The application context has not caught up with the copy.",
+          );
+      }
+    } catch {
+      if (stillCurrent())
+        setError(
+          "The copy completed, but application context could not refresh. Refresh it before preparing another copy.",
+        );
+    } finally {
+      if (stillCurrent()) onPublished?.();
+      if (catalogRefresh.current === controller) catalogRefresh.current = null;
+    }
   }
   async function checkOriginal(candidate: Pending, lease: DraftRecoveryLease) {
     if (!mayCheckOriginal) return;
@@ -874,8 +920,8 @@ export function ScenarioPromotion({
       recorded.outcome.setCount !== expected.setCount ||
       recorded.outcome.clearCount !== expected.clearCount
     )
-      throw new Error("The recorded outcome does not match the reviewed copy.");
-    settlePublication(candidate, lease, recorded.committedRevision);
+      throw new Error("The recorded outcome does not match the copy.");
+    await settlePublication(candidate, lease, recorded.committedRevision);
   }
   async function act(
     action: CopyActivity,
@@ -900,7 +946,7 @@ export function ScenarioPromotion({
           failure.code === "CUBE_READ_AUTHORIZATION_STALE"
         ) {
           setReview(null);
-          setApproved(false);
+
           setError(
             "Access changed during this copy step. Check current access before trying the same step again.",
           );
@@ -909,7 +955,7 @@ export function ScenarioPromotion({
           failure.kind === "authorization"
         ) {
           setReview(null);
-          setApproved(false);
+
           setError(
             "This copy step is unavailable under your current access. Check which scope you can access before trying again.",
           );
@@ -985,7 +1031,7 @@ export function ScenarioPromotion({
     );
   }
   async function publish() {
-    if (!visibleReview || !approved || currentPending) return;
+    if (!visibleReview || currentPending) return;
     const accepted = visibleReview;
     const lease = recovery.lease;
     if (!lease) throw new Error("DRAFT_RECOVERY_LEASE_REQUIRED");
@@ -1032,7 +1078,7 @@ export function ScenarioPromotion({
   )
     return null;
   return (
-    <details className="context-note" ref={copyDetails}>
+    <details className="context-note scenario-copy-workspace" ref={copyDetails}>
       <summary ref={copySummary}>Copy scenario facts</summary>
       <p>
         Copy stored numeric, text and supporting-detail facts between explicit
@@ -1072,6 +1118,7 @@ export function ScenarioPromotion({
         </p>
       )}
       <fieldset
+        className="scenario-copy-setup"
         hidden={!canCopy || memberDiscoveryUnavailable}
         disabled={
           !canCopy || busy || Boolean(currentPending || currentPrepared)
@@ -1169,7 +1216,7 @@ export function ScenarioPromotion({
               ))}
           </div>
         ))}
-        <label>
+        <label className="scenario-copy-policy">
           Destination policy
           <select
             aria-label="Copy destination policy"
@@ -1263,7 +1310,10 @@ export function ScenarioPromotion({
         </button>
       )}
       {currentPrepared && !currentPending && (
-        <section aria-label="Prepared scenario copy">
+        <section
+          className="scenario-copy-prepared"
+          aria-label="Prepared scenario copy"
+        >
           <p>Copy status {currentPrepared.status}.</p>
           {currentPrepared.status === "ready" && (
             <button
@@ -1328,7 +1378,10 @@ export function ScenarioPromotion({
         </section>
       )}
       {visibleReview && (
-        <section aria-label="Scenario copy review">
+        <section
+          className="scenario-copy-review"
+          aria-label="Scenario copy review"
+        >
           <h3 tabIndex={-1} ref={reviewHeading}>
             Scenario copy review
           </h3>
@@ -1352,19 +1405,10 @@ export function ScenarioPromotion({
               memberId: visibleReview.proposal.sourceMemberId,
             }}
           />
-          <label>
-            <input
-              type="checkbox"
-              checked={approved}
-              disabled={busy || Boolean(currentPending)}
-              onChange={(event) => setApproved(event.target.checked)}
-            />
-            I reviewed the exact source, destination, scope, policy and changes.
-          </label>
+
           <button
-            {...transferAction(
-              !approved || busy || Boolean(currentPending),
-              (origin) => act("publish", publish, origin),
+            {...transferAction(busy || Boolean(currentPending), (origin) =>
+              act("publish", publish, origin),
             )}
           >
             Publish scenario copy

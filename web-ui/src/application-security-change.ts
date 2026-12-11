@@ -6,10 +6,6 @@ import {
   replayAdmittedEffect,
   type AdmittedEffectPacket,
 } from "./api";
-import {
-  requesterBenefitEvidence,
-  type RequesterBenefitEvidence,
-} from "./RequesterBenefit";
 import type { ApplicationCatalog, Scope } from "./types";
 import { usePreservedDraft, type DraftRecoveryLease } from "./unsaved-work";
 
@@ -22,7 +18,11 @@ type ChangeBody = Scope & {
   confirmed: boolean;
   program: { function: string; languageVersion: number };
 };
-type OriginalChange = { packet: AdmittedEffectPacket; label: string };
+type OriginalChange = {
+  packet: AdmittedEffectPacket;
+  label: string;
+  notApplied?: true;
+};
 
 function exactScope(value: Record<string, unknown>, scope: Scope) {
   return (
@@ -31,7 +31,7 @@ function exactScope(value: Record<string, unknown>, scope: Scope) {
   );
 }
 
-function definitiveRejection(reason: unknown) {
+function definitiveRejection(reason: unknown): reason is ApiError {
   return (
     reason instanceof ApiError &&
     [400, 401, 403, 409, 412, 422].includes(reason.status) &&
@@ -42,35 +42,21 @@ function definitiveRejection(reason: unknown) {
 export function useApplicationSecurityChange(
   scope: Scope | undefined,
   catalog: ApplicationCatalog | null,
-  onRecorded: (message: string) => void,
+  onRecorded: (message: string, original: AdmittedEffectPacket["body"]) => void,
+  onRejected?: (
+    reason: ApiError,
+    original: AdmittedEffectPacket["body"],
+  ) => boolean,
 ) {
   const [original, setOriginal] = useState<OriginalChange | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [receiptAbsent, setReceiptAbsent] = useState(false);
-  const [benefitRecord, setBenefitRecord] = useState<{
-    context: string;
-    evidence: RequesterBenefitEvidence | null;
-  } | null>(null);
-  const context = JSON.stringify([
-    scope?.workspaceId,
-    scope?.applicationId,
-    catalog?.accessContext,
-    catalog?.applicationAccess.issuer,
-    catalog?.applicationAccess.subjectId,
-    catalog?.revisions.security,
-  ]);
-  const retainBenefit = (mode: unknown, value: unknown, duties?: unknown) => {
-    const evidence = requesterBenefitEvidence(mode, value, duties);
-    setBenefitRecord(
-      value === undefined || value === null ? null : { context, evidence },
-    );
-  };
   const active = useRef<AbortController | null>(null);
-  const latest = useRef({ catalog, onRecorded });
+  const latest = useRef({ catalog, onRecorded, onRejected });
   useLayoutEffect(() => {
-    latest.current = { catalog, onRecorded };
-  }, [catalog, onRecorded]);
+    latest.current = { catalog, onRecorded, onRejected };
+  }, [catalog, onRecorded, onRejected]);
   useLayoutEffect(
     () => () => {
       active.current?.abort();
@@ -83,7 +69,9 @@ export function useApplicationSecurityChange(
     scope?.workspaceId || "",
     scope?.applicationId || "",
     "application-security-change",
-    "Application security change with an unconfirmed outcome",
+    original?.notApplied
+      ? "Expired authorization change ready for review"
+      : "Application security change with an unconfirmed outcome",
     Boolean(original),
     original,
     setOriginal,
@@ -101,7 +89,6 @@ export function useApplicationSecurityChange(
     active.current = request;
     setBusy(true);
     setMessage("");
-    setBenefitRecord(null);
     return request;
   }
 
@@ -111,11 +98,25 @@ export function useApplicationSecurityChange(
     setBusy(false);
   }
 
-  function recorded(lease: DraftRecoveryLease, notice: string) {
+  function recorded(
+    attempt: OriginalChange,
+    lease: DraftRecoveryLease,
+    notice: string,
+  ) {
     recovery.release(lease, null);
     setOriginal(null);
     setReceiptAbsent(false);
-    latest.current.onRecorded(notice);
+    latest.current.onRecorded(notice, attempt.packet.body);
+  }
+
+  function notApplied(attempt: OriginalChange, lease: DraftRecoveryLease) {
+    const refused = { ...attempt, notApplied: true as const };
+    recovery.retain(refused, lease);
+    setOriginal(refused);
+    setReceiptAbsent(false);
+    setMessage(
+      "This access change expired before it was applied. Review it again using current access.",
+    );
   }
 
   async function send(
@@ -145,34 +146,30 @@ export function useApplicationSecurityChange(
         setMessage("The reply could not confirm the original security change.");
         return;
       }
-      if (functionName === "security.application.authorization.apply") {
-        const impact = response.result.impact;
-        if (
-          impact &&
-          typeof impact === "object" &&
-          "requesterBenefit" in impact
-        )
-          retainBenefit(
-            response.result.authorizationMode,
-            impact.requesterBenefit,
-            "reviewedWorkflowDuties" in impact
-              ? impact.reviewedWorkflowDuties
-              : undefined,
-          );
-      }
       recorded(
+        attempt,
         lease,
         response.result.changed === false
-          ? `The reviewed ${label} already matched the current state.`
-          : `The reviewed ${label} change was committed.`,
+          ? `No change needed to ${label}.`
+          : `Saved ${label}.`,
       );
     } catch (reason) {
       if (request.signal.aborted) return;
+      if (
+        functionName === "security.application.authorization.apply" &&
+        reason instanceof ApiError &&
+        reason.code === "APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED"
+      ) {
+        notApplied(attempt, lease);
+        return;
+      }
       if (firstDispatch && definitiveRejection(reason)) {
         recovery.release(lease, null);
         setOriginal(null);
         setMessage(
-          reason instanceof Error ? reason.message : "Change rejected.",
+          latest.current.onRejected?.(reason, packet.body)
+            ? ""
+            : reason.message,
         );
         return;
       }
@@ -207,7 +204,14 @@ export function useApplicationSecurityChange(
       await send(attempt, lease, request, true);
     } catch (reason) {
       if (!request.signal.aborted)
-        setMessage(reason instanceof Error ? reason.message : String(reason));
+        setMessage(
+          definitiveRejection(reason) &&
+            latest.current.onRejected?.(reason, body)
+            ? ""
+            : reason instanceof Error
+              ? reason.message
+              : String(reason),
+        );
     } finally {
       finish(request);
     }
@@ -236,7 +240,16 @@ export function useApplicationSecurityChange(
         !receipt ||
         !exactScope(receipt, body) ||
         receipt.operationId !== body.idempotencyKey ||
-        receipt.outcome !== "Committed" ||
+        !(
+          (receipt.outcome === "Committed" &&
+            receipt.refusalCode === undefined) ||
+          (receipt.outcome === "NotApplied" &&
+            body.program.function ===
+              "security.application.authorization.apply" &&
+            receipt.action === "application-authorization.apply" &&
+            receipt.refusalCode ===
+              "APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED")
+        ) ||
         !["actorDigest", "commandDigest", "payloadDigest"].every(
           (field) =>
             typeof receipt[field] === "string" && sha256.test(receipt[field]),
@@ -249,16 +262,15 @@ export function useApplicationSecurityChange(
         );
         return;
       }
-      if (
-        original.packet.body.program.function ===
-        "security.application.authorization.apply"
-      )
-        retainBenefit(
-          receipt.authorizationMode,
-          receipt.requesterBenefit,
-          receipt.reviewedWorkflowDuties,
-        );
-      recorded(lease, `The original ${original.label} change was recorded.`);
+      if (receipt.outcome === "NotApplied") {
+        notApplied(original, lease);
+        return;
+      }
+      recorded(
+        original,
+        lease,
+        `The original ${original.label} change was recorded.`,
+      );
     } catch (reason) {
       if (request.signal.aborted) return;
       if (
@@ -280,7 +292,14 @@ export function useApplicationSecurityChange(
   }
 
   async function retry() {
-    if (!original || !recovery.lease || !receiptAbsent || !canReplay) return;
+    if (
+      !original ||
+      original.notApplied ||
+      !recovery.lease ||
+      !receiptAbsent ||
+      !canReplay
+    )
+      return;
     const request = start();
     if (!request) return;
     setReceiptAbsent(false);
@@ -318,16 +337,24 @@ export function useApplicationSecurityChange(
     }
   }
 
+  function releaseNotApplied() {
+    if (!original?.notApplied || !recovery.lease || active.current) return null;
+    const body = original.packet.body;
+    recovery.release(recovery.lease, null);
+    setOriginal(null);
+    setReceiptAbsent(false);
+    setMessage("");
+    return body;
+  }
+
   return {
     original: Boolean(original),
-    requesterBenefit:
-      benefitRecord?.context === context ? benefitRecord.evidence : null,
-    requesterBenefitUnavailable:
-      benefitRecord?.context === context && !benefitRecord.evidence,
+    notAppliedRequest: original?.notApplied ? original.packet.body : null,
+    releaseNotApplied,
     busy,
     message,
     canReadReceipt,
-    canRetry: receiptAbsent && canReplay,
+    canRetry: !original?.notApplied && receiptAbsent && canReplay,
     submit,
     checkReceipt,
     retry,

@@ -20,12 +20,18 @@ CONTRACT_DIGEST = hashlib.sha256(CONTRACT.encode("ascii")).hexdigest()
 def authoring_contract() -> dict[str, object]:
     """Return the static, machine-readable authoring surface.
 
-    The descriptor names only delivered SDK primitives.  Application names and
-    versions remain fixed-core-resolved symbolic references.
+    This is an unselected reference surface, not proof that a helper exists in
+    an application's pinned SDK. Environment-specific guidance is returned by
+    python.environment.authoring.read and by an authorized single-source read.
     """
     value = {
         "format": "openepm-authoring-contract-v1",
-        "version": 4,
+        "version": 5,
+        "sdkAvailability": {
+            "binding": "unselected_reference",
+            "selectedEnvironment": "python.environment.authoring.read",
+            "savedSource": "python.program.read.environmentAuthoring",
+        },
         "objects": {
             "member": "scoped identity; explicit singleton selection",
             "relationship": "scoped immediate edge reference",
@@ -117,11 +123,17 @@ def read_context(dsn, scope, identity, raw):
                 raise ValueError("APPLICATION_UNAVAILABLE")
             metadata = bootstrap_context(db, scope, identity,
                 expected_metadata_revision=state["metadata_revision"])
-            PostgresAccessChecker.check_in_transaction(db, identity, scope, "read", function=READ)
+            closing_access = PostgresAccessChecker.check_in_transaction(
+                db, identity, scope, "read", function=READ)
+            closing_scope = resolve_effective_dimensional_scope(
+                db, identity, scope, access=closing_access)
             final = db.execute("""SELECT metadata_revision,policy_revision,schema_epoch,security_revision
                 FROM epm.application_state WHERE workspace_id=%s AND application_id=%s""",
                 (scope.workspace_id, scope.application_id)).fetchone()
-            if state != final:
+            # Directory membership can change dimensional authority without
+            # advancing application revisions. Do not return an earlier wider
+            # projection merely because the caller still has metadata.browse.
+            if (state != final or metadata["authorizationScopeDigest"] != closing_scope.scope_digest):
                 raise ValueError("PYTHON_BUILD_STALE_CONTEXT")
     return {"workspaceId": scope.workspace_id, "applicationId": scope.application_id,
         "metadataRevision": state["metadata_revision"], "policyRevision": state["policy_revision"],
@@ -248,4 +260,5 @@ def read_program_contract(function):
             binding='Use the granted workspace/application scope; no private identifiers or saved builder are required.')],
         semantic_rules=['Only current-authorized dimensions are emitted; cubeGrainAvailable=false does not authorize a partial full-coordinate build.',
             'Member, hierarchy, attribute and named-definition references remain symbolic and are resolved under current fixed-core authority during binding.',
-            'The authoringContract is the exact current owner descriptor. Its digest and the bootstrap context digest are verified by native consumers.'])
+            'The authoringContract is an unselected reference, not a guarantee of helpers in a saved environment. Obtain exact SDK methods from python.environment.authoring.read or the authorized source environmentAuthoring field.',
+            'The owner descriptor digest and bootstrap context digest remain verified by native consumers.'])

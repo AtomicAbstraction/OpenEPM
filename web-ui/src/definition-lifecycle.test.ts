@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
   isDefinitionLifecycle,
   isDefinitionSourceBinding,
+  definitionAvailabilityLabel,
 } from "./definition-lifecycle";
 
 const inactive = {
@@ -12,7 +13,27 @@ const inactive = {
   sourceCurrent: true,
   executable: false,
   reason: "inactive",
-};
+} as const;
+
+it("distinguishes an unactivated definition from an active definition needing validation", () => {
+  expect(
+    definitionAvailabilityLabel({
+      ...inactive,
+      status: "Inactive",
+      reason: "validation_required",
+      valid: false,
+    }),
+  ).toBe("Awaiting activation");
+  expect(
+    definitionAvailabilityLabel({
+      ...inactive,
+      status: "Active",
+      reason: "validation_required",
+      valid: false,
+      active: true,
+    }),
+  ).toBe("Current definition validation required");
+});
 
 it("rejects coerced or contradictory native lifecycle evidence", () => {
   expect(isDefinitionLifecycle(inactive)).toBe(true);

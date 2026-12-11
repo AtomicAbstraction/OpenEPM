@@ -166,17 +166,15 @@ export async function request<T>(
     );
     if (error.kind === "authentication")
       setBrowserLifecycle("expired", code, true);
-    else if (
-      error.kind === "unavailable" ||
-      (error.status === 409 && error.code === "BROWSER_IDENTITY_CHANGED")
-    )
+    else if (error.status === 409 && error.code === "BROWSER_IDENTITY_CHANGED")
       setBrowserLifecycle("unavailable", code);
+    // A failed operation does not establish that the session is unavailable.
+    // Required session/catalogue checks fence their context in their owner;
+    // task components retain their error, draft and exact recovery packet.
     throw error;
   }
   if (!parsed) {
-    const error = new ApiError(502, "INVALID_RESPONSE_CONTENT");
-    setBrowserLifecycle("unavailable", error.code);
-    throw error;
+    throw new ApiError(502, "INVALID_RESPONSE_CONTENT");
   }
   return payload as T;
 }

@@ -21,6 +21,7 @@ import { unsavedWorkSnapshot, usePreservedDraft } from "./unsaved-work";
 import { ApiError } from "./api";
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   delete (window as Window & { showSaveFilePicker?: unknown })
@@ -59,7 +60,7 @@ function exportOutcome(body: any, overrides: Record<string, unknown> = {}) {
     metadataRevision: 7,
     securityRevision: 1,
     expiresAt: fixtureExpiry,
-    pageCount: 0,
+    pageCount: overrides.status === "Completed" ? 1 : 0,
     cancelRequested: false,
     artifactId: null,
     errorCode: null,
@@ -75,7 +76,7 @@ function manifestSnapshot() {
     metadataRevision: 7,
     securityRevision: 1,
     expiresAt: fixtureExpiry,
-    pageCount: 0,
+    pageCount: 1,
   };
 }
 
@@ -105,11 +106,20 @@ it("creates a readable snapshot filename without a backend artifact identity", (
   expect(exportFileName("***")).toBe("openepm-application-snapshot.json");
 });
 
+function sequenceManifest(rowCounts: number[]) {
+  return {
+    pageCount: rowCounts.length,
+    totalRowCount: rowCounts.reduce((sum, count) => sum + count, 0),
+    pages: rowCounts.map((rowCount, pageIndex) => ({ pageIndex, rowCount })),
+  };
+}
+
 it("streams every ordered payload chunk into one complete bundle", async () => {
   const artifactId = "a".repeat(32);
   const manifest = {
     contractVersion: "openepm-complete-export-manifest-v2",
     manifestDigest: "b".repeat(64),
+    ...sequenceManifest([2]),
   };
   const requests: Array<Record<string, string>> = [];
   const output: string[] = [];
@@ -117,18 +127,36 @@ it("streams every ordered payload chunk into one complete bundle", async () => {
     {
       artifactId,
       manifestDigest: manifest.manifestDigest,
+      payloadDigest: "d".repeat(64),
       ordinal: 0,
       hasMore: true,
       nextCursor: "cursor-1",
-      chunk: { rowCount: 1, rows: [{ value: "α" }] },
+      chunk: {
+        artifactId,
+        manifestDigest: manifest.manifestDigest,
+        pageIndex: 0,
+        chunkIndex: 0,
+        finalChunkForPage: false,
+        rowCount: 1,
+        rows: [{ value: "α" }],
+      },
     },
     {
       artifactId,
       manifestDigest: manifest.manifestDigest,
+      payloadDigest: "d".repeat(64),
       ordinal: 1,
       hasMore: false,
       nextCursor: null,
-      chunk: { rowCount: 1, rows: [{ value: "0" }] },
+      chunk: {
+        artifactId,
+        manifestDigest: manifest.manifestDigest,
+        pageIndex: 0,
+        chunkIndex: 1,
+        finalChunkForPage: true,
+        rowCount: 1,
+        rows: [{ value: "0" }],
+      },
     },
   ];
   const count = await streamCompleteExportBundle(
@@ -158,6 +186,7 @@ it("fails a repeated or discontinuous export continuation", async () => {
   const manifest = {
     contractVersion: "openepm-complete-export-manifest-v2",
     manifestDigest: "c".repeat(64),
+    ...sequenceManifest([3]),
   };
   let ordinal = 0;
   await expect(
@@ -167,10 +196,19 @@ it("fails a repeated or discontinuous export continuation", async () => {
       async () => ({
         artifactId,
         manifestDigest: manifest.manifestDigest,
+        payloadDigest: "d".repeat(64),
         ordinal: ordinal++,
         hasMore: true,
         nextCursor: "repeated-cursor",
-        chunk: { rows: [] },
+        chunk: {
+          artifactId,
+          manifestDigest: manifest.manifestDigest,
+          pageIndex: 0,
+          chunkIndex: ordinal - 1,
+          finalChunkForPage: false,
+          rowCount: 1,
+          rows: [{ value: "0" }],
+        },
       }),
       async () => undefined,
     ),
@@ -183,6 +221,7 @@ it("fails a repeated or discontinuous export continuation", async () => {
       async () => ({
         artifactId,
         manifestDigest: manifest.manifestDigest,
+        payloadDigest: "d".repeat(64),
         ordinal: 2,
         hasMore: false,
         nextCursor: null,
@@ -191,6 +230,71 @@ it("fails a repeated or discontinuous export continuation", async () => {
       async () => undefined,
     ),
   ).rejects.toThrow("incomplete or invalid");
+});
+
+it.each([
+  "complete",
+  "early-end",
+  "changed-payload",
+  "skipped-chunk",
+  "zero-progress",
+  "excess-rows",
+])("checks the whole declared page sequence: %s", async (variant) => {
+  const artifactId = "a".repeat(32);
+  const manifest = {
+    contractVersion: "openepm-complete-export-manifest-v2",
+    manifestDigest: "b".repeat(64),
+    ...sequenceManifest([1, 1]),
+  };
+  const pages = [0, 1].map((ordinal) => ({
+    artifactId,
+    manifestDigest: manifest.manifestDigest,
+    payloadDigest: "c".repeat(64),
+    ordinal,
+    hasMore: ordinal === 0,
+    nextCursor: ordinal === 0 ? "next-page" : null,
+    chunk: {
+      artifactId,
+      manifestDigest: manifest.manifestDigest,
+      pageIndex: ordinal,
+      chunkIndex: 0,
+      rowCount: 1,
+      rows: [{ value: "0.00000001" }],
+      finalChunkForPage: true,
+    },
+  }));
+  if (variant === "early-end")
+    Object.assign(pages[0], { hasMore: false, nextCursor: null });
+  if (variant === "changed-payload") pages[1].payloadDigest = "d".repeat(64);
+  if (variant === "skipped-chunk") pages[0].chunk.chunkIndex = 1;
+  if (variant === "zero-progress")
+    Object.assign(pages[0].chunk, {
+      rows: [],
+      rowCount: 0,
+      finalChunkForPage: false,
+    });
+  if (variant === "excess-rows") {
+    pages[0].chunk.rows.push({ value: "1.00000000" });
+    pages[0].chunk.rowCount = 2;
+  }
+  const output: string[] = [];
+  let read = 0;
+  const result = streamCompleteExportBundle(
+    artifactId,
+    manifest,
+    async () => pages[read++],
+    async (part) => {
+      output.push(part);
+    },
+  );
+  if (variant === "complete") {
+    await expect(result).resolves.toBe(2);
+    expect(JSON.parse(output.join("")).chunks).toHaveLength(2);
+  } else {
+    await expect(result).rejects.toThrow("incomplete or invalid");
+    expect(output.join("")).not.toContain('"chunkCount":');
+  }
+  expect(read).toBeLessThanOrEqual(2);
 });
 
 it("uses the unchanged read and export contracts", async () => {
@@ -278,14 +382,15 @@ it("uses the unchanged read and export contracts", async () => {
   const chooser = await screen.findByRole("dialog", {
     name: "Choose one Scenario member",
   });
+  expect(
+    within(chooser).getByRole("button", { name: "Apply selection" }),
+  ).toBeDisabled();
+  fireEvent.click(within(chooser).getByRole("button", { name: /^Plan/ }));
+
   fireEvent.click(
     within(chooser).getByRole("button", { name: "Apply selection" }),
   );
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact export scope and availability",
-    ),
-  );
+
   fireEvent.click(
     screen.getByRole("button", { name: "Start snapshot export" }),
   );
@@ -372,11 +477,7 @@ it("reuses one logical export key when the response must be retried", async () =
   installOperationAdmissionFixture("8");
   render(<DataExport app={app} catalog={catalog} />);
   fireEvent.click(screen.getByLabelText("Whole application"));
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact export scope and availability",
-    ),
-  );
+
   fireEvent.click(
     screen.getByRole("button", { name: "Start snapshot export" }),
   );
@@ -438,137 +539,155 @@ it("requires a reviewed current state before cancellation", async () => {
   // Seed the durable request through the public component contract.
   render(<DataExport app={app} catalog={catalog} />);
   fireEvent.click(screen.getByLabelText("Whole application"));
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact export scope and availability",
-    ),
-  );
+
   fireEvent.click(
     screen.getByRole("button", { name: "Start snapshot export" }),
   );
   await screen.findByText("Accepted");
   expect(screen.queryByText("export-1")).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Cancel export" })).toHaveAttribute(
-    "aria-disabled",
-    "true",
-  );
-  fireEvent.click(
-    screen.getByLabelText("Review cancellation of this exact current state"),
-  );
+  expect(
+    screen.getByRole("button", { name: "Cancel export" }),
+  ).not.toHaveAttribute("aria-disabled", "true");
+
   expect(
     screen.getByRole("button", { name: "Cancel export" }),
   ).not.toHaveAttribute("aria-disabled");
 });
 
-it("downloads the verified manifest and every payload page as one file", async () => {
-  const artifactId = "a".repeat(32);
-  const manifest = {
-    contractVersion: "openepm-complete-export-manifest-v2",
-    manifestDigest: "b".repeat(64),
-  };
-  Object.defineProperty(globalThis, "crypto", {
-    configurable: true,
-    value: { randomUUID: () => "request-1" },
-  });
-  const written: string[] = [];
-  const close = vi.fn(async () => undefined);
-  const showSaveFilePicker = vi.fn(async () => ({
-    createWritable: async () => ({
-      write: async (value: string) => written.push(value),
-      close,
-      abort: vi.fn(async () => undefined),
-    }),
-  }));
-  Object.defineProperty(window, "showSaveFilePicker", {
-    configurable: true,
-    value: showSaveFilePicker,
-  });
-  const functions: string[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body));
-      if (String(input) === "/api/catalog")
-        return new Response(JSON.stringify({ revisions: catalog.revisions }));
-      const fn = body.program.function;
-      functions.push(fn);
-      if (fn === "facts.transfer.export.request")
-        return new Response(
-          JSON.stringify({
-            result: exportOutcome(body, { artifactId, status: "Completed" }),
-          }),
-        );
-      if (fn === "facts.transfer.export.manifest.read")
+it.each([false, true])(
+  "finalizes only a complete download; truncated=%s",
+  async (truncated) => {
+    const artifactId = "a".repeat(32);
+    const manifest = {
+      contractVersion: "openepm-complete-export-manifest-v2",
+      manifestDigest: "b".repeat(64),
+      ...sequenceManifest([truncated ? 1 : 0]),
+    };
+    Object.defineProperty(globalThis, "crypto", {
+      configurable: true,
+      value: { randomUUID: () => "request-1" },
+    });
+    const written: string[] = [];
+    const close = vi.fn(async () => undefined);
+    const abort = vi.fn(async () => undefined);
+    const showSaveFilePicker = vi.fn(async () => ({
+      createWritable: async () => ({
+        write: async (value: string) => written.push(value),
+        close,
+        abort,
+      }),
+    }));
+    Object.defineProperty(window, "showSaveFilePicker", {
+      configurable: true,
+      value: showSaveFilePicker,
+    });
+    const functions: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        if (String(input) === "/api/catalog")
+          return new Response(JSON.stringify({ revisions: catalog.revisions }));
+        const fn = body.program.function;
+        functions.push(fn);
+        if (fn === "facts.transfer.export.request")
+          return new Response(
+            JSON.stringify({
+              result: exportOutcome(body, { artifactId, status: "Completed" }),
+            }),
+          );
+        if (fn === "facts.transfer.export.manifest.read")
+          return new Response(
+            JSON.stringify({
+              result: {
+                artifactId,
+                artifact: { ...manifest, ...manifestSnapshot() },
+              },
+            }),
+          );
         return new Response(
           JSON.stringify({
             result: {
               artifactId,
-              artifact: { ...manifest, ...manifestSnapshot() },
+              manifestDigest: manifest.manifestDigest,
+              payloadDigest: "c".repeat(64),
+              ordinal: 0,
+              hasMore: false,
+              nextCursor: null,
+              chunk: {
+                artifactId,
+                manifestDigest: manifest.manifestDigest,
+                pageIndex: 0,
+                chunkIndex: 0,
+                finalChunkForPage: true,
+                rowCount: 0,
+                rows: [],
+              },
             },
           }),
         );
-      return new Response(
-        JSON.stringify({
-          result: {
-            artifactId,
-            manifestDigest: manifest.manifestDigest,
-            payloadDigest: "c".repeat(64),
-            ordinal: 0,
-            hasMore: false,
-            nextCursor: null,
-            chunk: { rows: [] },
-          },
-        }),
+      }),
+    );
+    installOperationAdmissionFixture("a");
+    const rendered = render(<DataExport app={app} catalog={catalog} />);
+    fireEvent.click(screen.getByLabelText("Whole application"));
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start snapshot export" }),
+    );
+    await screen.findByText("Ready to download");
+    expect(screen.queryByText(artifactId)).not.toBeInTheDocument();
+    const downloadStep = within(
+      screen.getByRole("list", { name: "Export progress" }),
+    ).getByText("Download");
+    expect(downloadStep).not.toHaveClass("complete");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download complete JSON bundle" }),
+    );
+    if (truncated) {
+      await screen.findByText(
+        "Export payload continuation is incomplete or invalid.",
       );
-    }),
-  );
-  installOperationAdmissionFixture("a");
-  const rendered = render(<DataExport app={app} catalog={catalog} />);
-  fireEvent.click(screen.getByLabelText("Whole application"));
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact export scope and availability",
-    ),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Start snapshot export" }),
-  );
-  await screen.findByText("Ready to download");
-  expect(screen.queryByText(artifactId)).not.toBeInTheDocument();
-  const downloadStep = within(
-    screen.getByRole("list", { name: "Export progress" }),
-  ).getByText("Download");
-  expect(downloadStep).not.toHaveClass("complete");
-  fireEvent.click(
-    screen.getByRole("button", { name: "Download complete JSON bundle" }),
-  );
-  await screen.findByRole("button", {
-    name: "Complete bundle downloaded · 1 chunks",
-  });
-  expect(downloadStep).toHaveClass("complete");
-  expect(close).toHaveBeenCalledOnce();
-  expect(showSaveFilePicker).toHaveBeenCalledWith(
-    expect.objectContaining({ suggestedName: "openepm-plan-snapshot.json" }),
-  );
-  expect(JSON.parse(written.join(""))).toMatchObject({
-    contractVersion: "openepm-export-download-v1",
-    artifactId,
-    manifest,
-    chunkCount: 1,
-  });
-  expect(functions).toEqual([
-    "facts.transfer.export.request",
-    "facts.transfer.export.manifest.read",
-    "facts.transfer.export.payload.page",
-  ]);
-  expect(
-    (
-      await axe.run(rendered.container, {
-        rules: { "color-contrast": { enabled: false } },
-      })
-    ).violations,
-  ).toEqual([]);
-});
+      expect(close).not.toHaveBeenCalled();
+      expect(abort).toHaveBeenCalledOnce();
+      expect(downloadStep).not.toHaveClass("complete");
+      expect(
+        screen.queryByRole("button", { name: "Complete export saved" }),
+      ).toBeNull();
+      expect(written.join("")).not.toContain('"chunkCount":');
+      expect(
+        functions.filter((fn) => fn === "facts.transfer.export.request"),
+      ).toHaveLength(1);
+      return;
+    }
+    await screen.findByRole("button", {
+      name: "Complete export saved",
+    });
+    expect(downloadStep).toHaveClass("complete");
+    expect(close).toHaveBeenCalledOnce();
+    expect(showSaveFilePicker).toHaveBeenCalledWith(
+      expect.objectContaining({ suggestedName: "openepm-plan-snapshot.json" }),
+    );
+    expect(JSON.parse(written.join(""))).toMatchObject({
+      contractVersion: "openepm-export-download-v1",
+      artifactId,
+      manifest,
+      chunkCount: 1,
+    });
+    expect(functions).toEqual([
+      "facts.transfer.export.request",
+      "facts.transfer.export.manifest.read",
+      "facts.transfer.export.payload.page",
+    ]);
+    expect(
+      (
+        await axe.run(rendered.container, {
+          rules: { "color-contrast": { enabled: false } },
+        })
+      ).violations,
+    ).toEqual([]);
+  },
+);
 
 function exportFixture(handler?: (body: any) => Promise<unknown>) {
   const calls: Array<{ path: string; body: any }> = [];
@@ -603,11 +722,7 @@ function exportFixture(handler?: (body: any) => Promise<unknown>) {
 }
 async function startFixtureExport() {
   fireEvent.click(screen.getByLabelText("Whole application"));
-  fireEvent.click(
-    screen.getByLabelText(
-      "I reviewed this exact export scope and availability",
-    ),
-  );
+
   fireEvent.click(
     screen.getByRole("button", { name: "Start snapshot export" }),
   );
@@ -619,6 +734,35 @@ function deferred<T>() {
   });
   return { promise, resolve };
 }
+
+it.each([false, true])(
+  "starts a new export's availability when submitted after an idle form; remounted=%s",
+  async (remounted) => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+    const calls = exportFixture();
+    const view = render(<DataExport app={app} catalog={catalog} />);
+    fireEvent.click(screen.getByLabelText("Whole application"));
+    await act(async () => {});
+    // The unsubmitted scope can sit open, or be restored later, for hours.
+    clock.mockReturnValue(8_200_000);
+    if (remounted) {
+      view.unmount();
+      render(<DataExport app={app} catalog={catalog} />);
+      await waitFor(() =>
+        expect(screen.getByLabelText("Whole application")).toBeChecked(),
+      );
+    }
+    fireEvent.click(
+      screen.getByRole("button", { name: "Start snapshot export" }),
+    );
+    await screen.findByText("Accepted");
+    const writes = calls.filter(
+      (call) => call.body.program?.function === "facts.transfer.export.request",
+    );
+    expect(writes).toHaveLength(1);
+    expect(writes[0].body.program.arguments.expiresAt).toBe(8_200 + 3_600);
+  },
+);
 
 it("retains one exact export across remount, expiry and accepted processing", async () => {
   let attempts = 0;
@@ -733,7 +877,7 @@ it("rejects status for a different request without releasing original recovery",
   render(<DataExport app={app} catalog={catalog} />);
   await startFixtureExport();
   await screen.findByText("Accepted");
-  fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+  fireEvent.click(screen.getByRole("button", { name: "Check status" }));
   await screen.findByText(
     "Export outcome does not match the original request.",
   );
@@ -779,6 +923,7 @@ it.each(["picker", "writer", "page"])(
     const manifest = {
       contractVersion: "openepm-complete-export-manifest-v2",
       manifestDigest: "b".repeat(64),
+      ...sequenceManifest([0]),
     };
     const delayedPicker = deferred<any>();
     const delayedWriter = deferred<any>();
@@ -851,6 +996,138 @@ it.each(["picker", "writer", "page"])(
   },
 );
 
+it.each(["data", "security", "metadata", "access"])(
+  "keeps a snapshot download through data refresh while respecting %s changes",
+  async (change) => {
+    const artifactId = "a".repeat(32);
+    const manifest = {
+      contractVersion: "openepm-complete-export-manifest-v2",
+      manifestDigest: "b".repeat(64),
+      ...sequenceManifest([2]),
+    };
+    const first = {
+      artifactId,
+      manifestDigest: manifest.manifestDigest,
+      payloadDigest: "c".repeat(64),
+      ordinal: 0,
+      hasMore: true,
+      nextCursor: "next",
+      chunk: {
+        artifactId,
+        manifestDigest: manifest.manifestDigest,
+        pageIndex: 0,
+        chunkIndex: 0,
+        finalChunkForPage: false,
+        rowCount: 1,
+        rows: [{ value: "125.25000001" }],
+      },
+    };
+    const second = {
+      ...first,
+      ordinal: 1,
+      hasMore: false,
+      nextCursor: null,
+      chunk: {
+        ...first.chunk,
+        chunkIndex: 1,
+        finalChunkForPage: true,
+        rows: [{ value: "0.00000001" }],
+      },
+    };
+    const pending = deferred<typeof second>();
+    const output: string[] = [];
+    const writer = {
+      write: vi.fn(async (text: string) => {
+        output.push(text);
+      }),
+      close: vi.fn(async () => undefined),
+      abort: vi.fn(async () => undefined),
+    };
+    Object.defineProperty(window, "showSaveFilePicker", {
+      configurable: true,
+      value: async () => ({ createWritable: async () => writer }),
+    });
+    const calls = exportFixture(async (body) => {
+      if (body.program.function === "facts.transfer.export.request")
+        return exportOutcome(body, { status: "Completed", artifactId });
+      if (body.program.function === "facts.transfer.export.manifest.read")
+        return { artifactId, artifact: { ...manifest, ...manifestSnapshot() } };
+      expect(body.program.function).toBe("facts.transfer.export.payload.page");
+      return body.program.arguments.cursor ? pending.promise : first;
+    });
+    const current = { ...catalog, accessContext: "current-access" };
+    const view = render(<DataExport app={app} catalog={current} />);
+    await startFixtureExport();
+    await screen.findByText("Ready to download");
+    fireEvent.click(
+      screen.getByRole("button", { name: "Download complete JSON bundle" }),
+    );
+    await waitFor(() =>
+      expect(
+        calls.filter(
+          (call) =>
+            call.body.program?.function ===
+            "facts.transfer.export.payload.page",
+        ),
+      ).toHaveLength(2),
+    );
+    const updated = {
+      ...current,
+      accessContext:
+        change === "access" ? "different-access" : current.accessContext,
+      revisions: {
+        ...current.revisions,
+        ...(change === "data"
+          ? { data: 10, commit: 13 }
+          : change === "security"
+            ? { security: 2 }
+            : change === "metadata"
+              ? { metadata: 8 }
+              : {}),
+      },
+    };
+    view.rerender(<DataExport app={app} catalog={updated} />);
+    await act(async () => {
+      pending.resolve(second);
+    });
+    if (change === "data") {
+      await screen.findByRole("button", { name: "Complete export saved" });
+      expect(writer.close).toHaveBeenCalledOnce();
+      expect(writer.abort).not.toHaveBeenCalled();
+      const bundle = JSON.parse(output.join(""));
+      expect(bundle.artifactId).toBe(artifactId);
+      expect(bundle.chunkCount).toBe(2);
+      expect(
+        bundle.chunks.map((page: any) => page.chunk.rows[0].value),
+      ).toEqual(["125.25000001", "0.00000001"]);
+      view.rerender(
+        <DataExport
+          app={app}
+          catalog={{
+            ...updated,
+            revisions: { ...updated.revisions, data: 11, commit: 14 },
+          }}
+        />,
+      );
+      expect(
+        screen.getByRole("button", { name: "Complete export saved" }),
+      ).toBeVisible();
+    } else {
+      expect(writer.abort).toHaveBeenCalled();
+      expect(writer.close).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole("button", { name: "Complete export saved" }),
+      ).toBeNull();
+    }
+    expect(
+      calls.filter(
+        (call) =>
+          call.body.program?.function === "facts.transfer.export.request",
+      ),
+    ).toHaveLength(1);
+  },
+);
+
 it("keeps an unknown cancellation through remount and settles only its exact native reply", async () => {
   vi.stubGlobal(
     "confirm",
@@ -871,9 +1148,7 @@ it("keeps an unknown cancellation through remount and settles only its exact nat
   const view = render(<DataExport app={app} catalog={catalog} />);
   await startFixtureExport();
   await screen.findByText("Accepted");
-  fireEvent.click(
-    screen.getByLabelText("Review cancellation of this exact current state"),
-  );
+
   fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
   await screen.findByText("Cancellation reply lost");
   view.unmount();
@@ -881,7 +1156,7 @@ it("keeps an unknown cancellation through remount and settles only its exact nat
   await screen.findByRole("button", {
     name: "Reconcile original cancellation",
   });
-  fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+  fireEvent.click(screen.getByRole("button", { name: "Check status" }));
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Reconcile original cancellation" }),
@@ -930,9 +1205,7 @@ it.each(["Accepted", "Cancelled", "Completed", "Failed"])(
     const view = render(<DataExport app={app} catalog={catalog} />);
     await startFixtureExport();
     await screen.findByText("Accepted");
-    fireEvent.click(
-      screen.getByLabelText("Review cancellation of this exact current state"),
-    );
+
     fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
     await screen.findByText("Cancellation reply lost");
     vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7_200_000);
@@ -947,7 +1220,7 @@ it.each(["Accepted", "Cancelled", "Completed", "Failed"])(
     expect(
       screen.getByText(/Cancellation outcome unknown/),
     ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check status" }));
     const label =
       status === "Completed" ? status : `${status} · cancellation requested`;
     await screen.findByText(label);
@@ -988,9 +1261,7 @@ it("does not forget a cancellation when its response has no cancellation evidenc
   render(<DataExport app={app} catalog={catalog} />);
   await startFixtureExport();
   await screen.findByText("Accepted");
-  fireEvent.click(
-    screen.getByLabelText("Review cancellation of this exact current state"),
-  );
+
   fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
   await screen.findByText(
     "Export cancellation was not confirmed. Reconcile the original cancellation.",
@@ -1053,7 +1324,7 @@ it.each(["request", "status"])(
     await startFixtureExport();
     if (phase === "status") {
       await screen.findByText("Accepted");
-      fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+      fireEvent.click(screen.getByRole("button", { name: "Check status" }));
     }
     await waitFor(() => expect(delayedStarted).toBe(true));
     if (phase === "request") {
@@ -1071,9 +1342,7 @@ it.each(["request", "status"])(
         }),
       );
     await screen.findByText("Accepted");
-    fireEvent.click(
-      screen.getByLabelText("Review cancellation of this exact current state"),
-    );
+
     fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
     await screen.findByText("Newer cancellation reply lost");
     await act(async () => delayed.resolve(exportOutcome(originalBody)));
@@ -1096,3 +1365,125 @@ it.each(["request", "status"])(
     expect(requestCalls).toBe(1);
   },
 );
+
+it("discards a late background status reply while preserving an explicit cancellation", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal(
+    "confirm",
+    vi.fn(() => true),
+  );
+  const background = deferred<unknown>();
+  const cancellation = deferred<unknown>();
+  let readBody: any;
+  let cancelBody: any;
+  const calls = exportFixture(async (body) => {
+    if (body.program.function === "facts.transfer.export.read") {
+      readBody = body;
+      return background.promise;
+    }
+    if (body.program.function === "facts.transfer.export.cancel") {
+      cancelBody = body;
+      return cancellation.promise;
+    }
+    return exportOutcome(body);
+  });
+  const view = render(<DataExport app={app} catalog={catalog} />);
+  await act(async () => {
+    await startFixtureExport();
+  });
+  expect(screen.getByText("Accepted", { exact: true })).toBeVisible();
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(readBody.program.arguments).toEqual({ requestId: REQUEST_ID });
+  expect(screen.queryByText("Checking export status…")).not.toBeInTheDocument();
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+  });
+  expect(cancelBody.program.arguments).toEqual({ requestId: REQUEST_ID });
+  await act(async () => {
+    background.resolve(
+      exportOutcome(readBody, {
+        status: "Completed",
+        artifactId: "a".repeat(32),
+      }),
+    );
+  });
+  expect(screen.queryByText("Ready to download")).not.toBeInTheDocument();
+  expect(screen.getByText("Requesting export cancellation…")).toBeVisible();
+  await act(async () => {
+    cancellation.resolve(
+      exportOutcome(cancelBody, { status: "Cancelled", cancelRequested: true }),
+    );
+  });
+  expect(screen.getByText("Cancelled · cancellation requested")).toBeVisible();
+  expect(
+    calls.filter(
+      ({ body }) => body.program?.function === "facts.transfer.export.cancel",
+    ),
+  ).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(10_000));
+  expect(
+    calls.filter(
+      ({ body }) => body.program?.function === "facts.transfer.export.read",
+    ),
+  ).toHaveLength(1);
+  view.unmount();
+  vi.useRealTimers();
+});
+
+it("follows a long pending export and makes its exact snapshot downloadable after a hidden wait", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+  let completed = false;
+  const calls = exportFixture(async (body) => {
+    if (body.program.function === "facts.transfer.export.read") {
+      expect(body.program.arguments).toEqual({ requestId: REQUEST_ID });
+      if (completed)
+        return exportOutcome(body, {
+          status: "Completed",
+          artifactId: "a".repeat(32),
+        });
+    }
+    return exportOutcome(body);
+  });
+  render(<DataExport app={app} catalog={catalog} />);
+  await act(async () => startFixtureExport());
+  const check = screen.getByRole("button", { name: "Check status" });
+  const download = screen.getByRole("button", {
+    name: "Download complete JSON bundle",
+  });
+  check.focus();
+  for (let elapsed = 0; elapsed < 150_000; elapsed += 2000)
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+  const reads = () =>
+    calls.filter(
+      ({ body }) => body.program?.function === "facts.transfer.export.read",
+    );
+  expect(reads()).toHaveLength(75);
+  expect(screen.queryByText(/Automatic checks have paused/)).toBeNull();
+  expect(download).toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByLabelText("Whole application")).toBeDisabled();
+  expect(check).toHaveFocus();
+  visibility.mockReturnValue(true);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  completed = true;
+  await act(() => vi.advanceTimersByTimeAsync(150_000));
+  expect(reads()).toHaveLength(75);
+  expect(download).toHaveAttribute("aria-disabled", "true");
+  visibility.mockReturnValue(false);
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await act(() => vi.advanceTimersByTimeAsync(2000));
+  expect(
+    screen.getByRole("heading", { name: "Download your export" }),
+  ).toBeVisible();
+  expect(screen.getByText("Ready to download")).toBeVisible();
+  expect(download).not.toHaveAttribute("aria-disabled");
+  expect(check).toHaveFocus();
+  await act(() => vi.advanceTimersByTimeAsync(30_000));
+  expect(reads()).toHaveLength(76);
+  expect(
+    calls.filter(
+      ({ body }) => body.program?.function === "facts.transfer.export.request",
+    ),
+  ).toHaveLength(1);
+});

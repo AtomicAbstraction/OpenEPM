@@ -18,10 +18,17 @@ from .postgres_processing_limits import configure_statement_timeout, lock_busy_b
 
 FUNCTION = 'facts.projections.rebuild'
 LEGACY_COMPILER = 'fact-projections-rebuild-v1'
-COMPILER = 'fact-projections-rebuild-v2'
+LEGACY_V2_COMPILER = 'fact-projections-rebuild-v2'
+COMPILER = 'fact-projections-rebuild-v3'
 EXECUTION_SECONDS = 20
 LEGACY_PLAN_DIGEST = _canonical_digest({'function': FUNCTION, 'compiler': LEGACY_COMPILER,
     'source': 'sealed-immutable-history', 'effect': 'atomic-derived-state-reconstruction',
+    'preserve': ['source-events', 'change-ids', 'data-revision', 'metadata-revision', 'schema-epoch'],
+    'executionSeconds': EXECUTION_SECONDS})
+LEGACY_V2_PLAN_DIGEST = _canonical_digest({'function': FUNCTION, 'compiler': LEGACY_V2_COMPILER,
+    'source': 'sealed-immutable-history', 'effect': 'bounded-native-generation-reconstruction',
+    'publication': 'certified-generation-pointer-swap', 'checkpoint': 'durable-ready-yield',
+    'retryAccounting': 'successful-quantum-does-not-consume-failure-attempt',
     'preserve': ['source-events', 'change-ids', 'data-revision', 'metadata-revision', 'schema-epoch'],
     'executionSeconds': EXECUTION_SECONDS})
 PLAN_DIGEST = _canonical_digest({'function': FUNCTION, 'compiler': COMPILER,
@@ -33,14 +40,15 @@ PLAN_DIGEST = _canonical_digest({'function': FUNCTION, 'compiler': COMPILER,
 
 
 def compiler_for(normalized):
-    return ((LEGACY_COMPILER, LEGACY_PLAN_DIGEST) if normalized['version'] == 1
-            else (COMPILER, PLAN_DIGEST))
+    return {1: (LEGACY_COMPILER, LEGACY_PLAN_DIGEST),
+            2: (LEGACY_V2_COMPILER, LEGACY_V2_PLAN_DIGEST),
+            3: (COMPILER, PLAN_DIGEST)}[normalized['version']]
 
 _NATIVE_CODES = frozenset(('STALE_WORKER_FENCE', 'STALE_RECONSTRUCTION_SOURCE',
     'APPLICATION_NOT_WRITABLE', 'APPLICATION_GRANT_REQUIRED',
     'RECONSTRUCTION_RECEIPT_INVALID', 'RECONSTRUCTION_NUMERIC_LINEAGE_INVALID',
     'RECONSTRUCTION_TEXT_LINEAGE_INVALID', 'RECONSTRUCTION_DETAIL_LINEAGE_INVALID',
-    'RECONSTRUCTION_GENERIC_LINEAGE_INVALID', 'RECONSTRUCTION_VALUE_TYPE_CONFLICT',
+    'RECONSTRUCTION_VALUE_TYPE_CONFLICT',
     'RECONSTRUCTION_DETAIL_HISTORY_TOTAL_CONFLICT', 'RECONSTRUCTION_DETAIL_TOTAL_CONFLICT',
     'RECONSTRUCTION_SCOPE_INVALID', 'RECONSTRUCTION_JOB_INVALID',
     'RECONSTRUCTION_TARGET_NOT_EMPTY', 'RECONSTRUCTION_LAYOUT_INVALID',
@@ -77,9 +85,9 @@ def intent(raw):
     return reason.strip()
 
 
-def compile_program(raw, source_commit_revision, schema_epoch, *, version=2):
+def compile_program(raw, source_commit_revision, schema_epoch, *, version=3):
     reason = intent(raw)
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError('RECONSTRUCTION_NORMALIZED_INVALID')
     if any(type(v) is not int or v < 0 for v in (source_commit_revision, schema_epoch)):
         raise ValueError('RECONSTRUCTION_SOURCE_PIN_INVALID')
@@ -91,7 +99,7 @@ def decode_program(value):
     try:
         if (not isinstance(value, dict) or set(value) != {'version', 'function', 'reason',
                 'sourceCommitRevision', 'schemaEpoch'} or type(value['version']) is not int
-                or value['version'] not in (1, 2)):
+                or value['version'] not in (1, 2, 3)):
             raise ValueError('shape')
         checked = compile_program({'languageVersion': 2, 'function': value['function'],
             'arguments': {'reason': value['reason']}}, value['sourceCommitRevision'], value['schemaEpoch'], version=value['version'])
@@ -230,7 +238,7 @@ class PostgresFactReconstructionPublisher:
         if not isinstance(identity, VerifiedIdentity):
             raise ValueError('A verified identity is required')
         assert_nonowner_role(dsn, 'epm_runtime', ('application_state', 'numeric_fact_event',
-            'text_fact_event', 'line_detail_event', 'generic_fact_event'))
+            'text_fact_event', 'line_detail_event'))
         self.dsn, self.identity, self.worker = dsn, identity, worker
 
     @lock_busy_boundary
@@ -252,8 +260,7 @@ class PostgresFactReconstructionPublisher:
                     PostgresAccessChecker.check_in_transaction(db, self.identity, scope, 'admin', function=FUNCTION)
                     configure_statement_timeout(db, 20000)
                     state = db.execute('''SELECT * FROM epm.application_state
-                        WHERE workspace_id=%s AND application_id=%s''' +
-                        ('' if claim.get('compiler_version') == COMPILER else ' FOR UPDATE'),
+                        WHERE workspace_id=%s AND application_id=%s''',
                         (scope.workspace_id, scope.application_id)).fetchone()
                     job = db.execute('''SELECT *,lease_until>clock_timestamp() AS lease_live FROM epm.job
                         WHERE workspace_id=%s AND application_id=%s AND job_id=%s''',
@@ -265,6 +272,8 @@ class PostgresFactReconstructionPublisher:
                         raise ValueError('STALE_WORKER_FENCE')
                     normalized = decode_program(job['normalized_program'])
                     compiler, plan_digest = compiler_for(normalized)
+                    if normalized['version'] != 3:
+                        raise ValueError('RECONSTRUCTION_RETIRED_COMPILER')
                     if (job['function_name'] != FUNCTION or job['compiler_version'] != compiler
                             or job['plan_digest'] != plan_digest
                             or job['program_digest'] != _canonical_digest(normalized)
@@ -278,21 +287,18 @@ class PostgresFactReconstructionPublisher:
                            ('metadata_revision', 'data_revision', 'policy_revision')):
                         raise ValueError('STALE_JOB_INPUT_REVISION')
                     # Native code alone validates and publishes derived values.
-                    # V1 keeps its accepted atomic/20-second execution contract;
-                    # V2 performs one bounded durable quantum per worker claim.
+                    # The current compiler performs one bounded durable quantum per claim.
                     if failures:
                         raise ValueError('STALE_WORKER_FENCE')
                     configure_statement_timeout(db, 20000)
                     with _native_error_boundary():
-                        statement = ('''SELECT epm.fact_projections_rebuild_step(%s,%s,%s,%s,%s) AS result'''
-                            if normalized['version'] == 2 else
-                            '''SELECT epm.fact_projections_rebuild(%s,%s,%s,%s,%s) AS result''')
+                        statement = '''SELECT epm.fact_projections_rebuild_step(%s,%s,%s,%s,%s) AS result'''
                         result = db.execute(statement,
                             (scope.workspace_id, scope.application_id, claim['job_id'], claim['claimant'],
                              claim['claim_generation'])).fetchone()['result']
                     if (not isinstance(result, dict) or
                             (result.get('checkpoint') is True and
-                             (normalized['version'] != 2 or result.get('status') != 'ready'))):
+                             result.get('status') != 'ready')):
                         raise ValueError('RECONSTRUCTION_NATIVE_RESULT_INVALID')
                     return result
 
@@ -321,19 +327,19 @@ def catalog():
                 'Reason is trimmed, nonblank and excludes NUL; arbitrary SQL or replacement values are forbidden.',
                 'Preview pins commit revision, schema epoch and metadata/data/policy revisions without scanning facts.',
                 'A stale source fails; accepted requests never silently rebase onto later business state.',
-                'The fixed compiler builds hidden numeric, text, detail, opaque JSON and coordinate projections in bounded durable quanta.',
+                'The fixed compiler builds hidden numeric, text, detail and coordinate projections in bounded durable quanta.',
                 'Only native certified generation activation publishes the complete replacement; checkpoints remain invisible to current readers.',
                 'Source events, change IDs and data revision are retained; only commit revision advances.',
-                'Each V2 quantum has a 20-second budget and preserves shorter deployment limits; accepted V1 jobs keep their 20-second total budget.',
+                'Each current compiler quantum has a 20-second budget and preserves shorter deployment limits; retired compilers cannot execute.',
                 'A checkpoint result is the last durable quantum, not a statement of the outer job current status; it can remain visible while that job is running, failed or cancelled.',
                 'Exact accepted-job replay still authenticates the original preview even after preview expiry, current authority and unchanged intent/dependencies. This function has no expired outer-operation-admission replay profile; inspect a known owned job instead of automatically obtaining a new operation identity.',
-                'Current outputSchemas describe the V2 compiler. historicalOutputSchemas separately describe retained V1 publication results without upgrading them or enabling new V1 authoring.'],
+                'Current outputSchemas describe the V3 compiler. historicalOutputSchemas describe retained V1/V2 results without enabling their authoring or execution.'],
             'execution': {'scope': 'one authorized application; durable long worker queue',
                 'compiler': COMPILER, 'planDigest': PLAN_DIGEST}}}}
 
 
 def output_schemas():
-    """Current V2 responses owned by preview and native migration 0078."""
+    """Current V3 compiler responses for the typed fact reconstruction owner."""
     from .postgres_jobs import job_submission_schema
     from .postgres_numeric_catalog import obj
     dialect = 'https://json-schema.org/draft/2020-12/schema'
@@ -348,11 +354,11 @@ def output_schemas():
         'workClass': {'const': 'long'}, 'sourceCommitRevision': count, 'schemaEpoch': count})}
     checkpoint = {'$schema': dialect, **obj({
         'status': {'const': 'ready'}, 'checkpoint': {'type': 'boolean', 'const': True},
-        'phase': {'enum': ['coordinates', 'numeric', 'text', 'detail', 'generic', 'activate']},
+        'phase': {'enum': ['coordinates', 'numeric', 'text', 'detail', 'activate']},
         'processedEvents': {'type': 'integer', 'minimum': 0, 'maximum': 128},
         'targetGeneration': positive, 'quantumCount': positive})}
-    required = ('coordinateRows', 'numericEvents', 'textEvents', 'detailEvents', 'genericEvents')
-    optional = ('numericRows', 'textRows', 'detailRows', 'genericRows')
+    required = ('coordinateRows', 'numericEvents', 'textEvents', 'detailEvents')
+    optional = ('numericRows', 'textRows', 'detailRows')
     published = {'$schema': dialect, **obj({
         'committedRevision': positive, 'sourceCommitRevision': count, 'schemaEpoch': count,
         'reason': {'type': 'string', 'minLength': 1, 'maxLength': 500},
@@ -360,17 +366,17 @@ def output_schemas():
         'targetGeneration': positive, 'historyPreserved': {'type': 'boolean', 'const': True}})}
     return {
         'preview': {'schema': preview_schema, 'scope': 'envelope',
-            'surface': 'preview_v2_program / POST /api/preview; complete read-only V2 source-pin response.'},
+            'surface': 'preview_v2_program / POST /api/preview; complete read-only source-pin response.'},
         'submission': {'schema': job_submission_schema(), 'scope': 'envelope',
             'surface': 'submit_v2_program / POST /api/submit; complete admission or exact accepted-job replay response, not publication.'},
         'checkpointResult': {'schema': checkpoint, 'scope': 'result',
-            'surface': 'read_v2_job / POST /api/job result field when checkpoint is true. Last durable V2 checkpoint; inspect outer job status separately. Not the worker response wrapper or activated generation.'},
+            'surface': 'read_v2_job / POST /api/job result field when checkpoint is true. Last durable V3 checkpoint; inspect outer job status separately. Not the worker response wrapper or activated generation.'},
         'publishedResult': {'schema': published, 'scope': 'result',
-            'surface': 'read_v2_job / POST /api/job result field for a published current V2 rebuild; also its operation receipt result. Not the whole job or worker wrapper.'}}
+            'surface': 'read_v2_job / POST /api/job result field for a published current V3 rebuild; also its operation receipt result. Not the whole job or worker wrapper.'}}
 
 
 def historical_output_schemas():
-    """Describe retained V1 results without admitting V1 authoring or coercion."""
+    """Describe retained V1/V2 results without admitting historical execution."""
     from .postgres_numeric_catalog import obj
     count = {'type': 'integer', 'minimum': 0}
     counters = ('coordinateMemberRows', 'coordinateMemberRemoved',
@@ -382,5 +388,18 @@ def historical_output_schemas():
         'reason': {'type': 'string', 'minLength': 1, 'maxLength': 500},
         'projections': obj({name: count for name in counters}),
         'historyPreserved': {'type': 'boolean', 'const': True}})}
-    return {LEGACY_COMPILER: {'publishedResult': {'schema': schema, 'scope': 'result',
-        'surface': 'Retained accepted V1 job/operation receipt result produced by native migration 0077. No targetGeneration or checkpoint stage. This historical shape is not a valid current V2 publication result.'}}}
+    # Historic result shapes are descriptive data only; their executors are absent.
+    import copy
+    previous = copy.deepcopy(output_schemas())
+    checkpoint = previous['checkpointResult']['schema']
+    checkpoint['properties']['phase']['enum'].insert(-1, 'generic')
+    publication = previous['publishedResult']['schema']['properties']['projections']
+    publication['properties'].update(genericEvents=count, genericRows=count)
+    publication['required'].append('genericEvents')
+    for name in ('checkpointResult', 'publishedResult'):
+        previous[name]['surface'] = 'Retained V2 job or receipt result; no new V2 authoring or execution.'
+    return {
+        LEGACY_COMPILER: {'publishedResult': {'schema': schema, 'scope': 'result',
+            'surface': 'Retained V1 job or receipt result; no new V1 authoring or execution.'}},
+        LEGACY_V2_COMPILER: {name: previous[name] for name in ('checkpointResult', 'publishedResult')},
+    }

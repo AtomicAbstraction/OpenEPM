@@ -12,9 +12,15 @@ export type BrowserLifecycleSnapshot = {
   reason?: string;
 };
 
+export type BrowserRevalidationOptions = {
+  background?: boolean;
+  broadcast?: boolean;
+};
+
 type Listener = (snapshot: BrowserLifecycleSnapshot) => void;
 
 const CHANNEL = "openepm-browser-lifecycle-v1";
+const VISIBLE_IDLE_AUTHORITY_CHECK_MS = 60_000;
 const listeners = new Set<Listener>();
 let snapshot: BrowserLifecycleSnapshot = {
   state: "bootstrapping",
@@ -78,17 +84,30 @@ export function setBrowserLifecycle(
 
 export function classifyBrowserFailure(error: unknown) {
   if (error instanceof DOMException && error.name === "AbortError") return;
-  const online = typeof navigator === "undefined" || navigator.onLine;
-  setBrowserLifecycle(
-    online ? "unavailable" : "offline",
-    error instanceof Error ? error.name : "NETWORK_FAILURE",
-  );
+  // One failed request on an available network is an operation failure.
+  // Session/context owners decide whether their required check blocks work.
+  if (typeof navigator !== "undefined" && !navigator.onLine)
+    setBrowserLifecycle(
+      "offline",
+      error instanceof Error ? error.name : "NETWORK_FAILURE",
+    );
 }
 
 export function installConnectivityLifecycle(
-  revalidate: (broadcast?: boolean) => void,
+  revalidate: (options?: BrowserRevalidationOptions) => void,
 ) {
   if (typeof window === "undefined") return () => undefined;
+  const visibleIdleCheck = () => {
+    if (
+      snapshot.state !== "authenticated" ||
+      document.visibilityState !== "visible" ||
+      !navigator.onLine
+    )
+      return;
+    // A healthy session stays usable while its current authority is checked.
+    // Failures and account changes still transition to a blocking state.
+    revalidate({ background: true });
+  };
   const online = () => {
     setBrowserLifecycle("revalidating", "online");
     revalidate();
@@ -96,19 +115,28 @@ export function installConnectivityLifecycle(
   const offline = () => setBrowserLifecycle("offline", "offline");
   const visible = () => {
     if (document.visibilityState === "visible") {
-      setBrowserLifecycle("revalidating", "visibility");
-      revalidate();
+      if (snapshot.state === "authenticated") {
+        revalidate({ background: true });
+      } else {
+        setBrowserLifecycle("revalidating", "visibility");
+        revalidate();
+      }
     }
   };
   window.addEventListener("online", online);
   window.addEventListener("offline", offline);
   document.addEventListener("visibilitychange", visible);
+  const visibleIdleTimer = window.setInterval(
+    visibleIdleCheck,
+    VISIBLE_IDLE_AUTHORITY_CHECK_MS,
+  );
   const unsubscribe = subscribeBrowserLifecycle((current) => {
     if (current.state === "revalidating" && current.reason === "another-tab")
-      revalidate(false);
+      revalidate({ broadcast: false });
   });
   return () => {
     unsubscribe();
+    window.clearInterval(visibleIdleTimer);
     window.removeEventListener("online", online);
     window.removeEventListener("offline", offline);
     document.removeEventListener("visibilitychange", visible);

@@ -8,8 +8,12 @@ import {
   type AdmittedEffectPacket,
 } from "./api";
 import { usePreservedDraft, type DraftRecoveryLease } from "./unsaved-work";
-import { ReceiptInspector } from "./ReceiptInspector";
+import {
+  canInspectNonPolicyReceipt,
+  ReceiptInspector,
+} from "./ReceiptInspector";
 import { transferAction } from "./data-transfer-action";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
 import type { ApplicationCatalog, Scope } from "./types";
 
 type Program = Record<string, unknown>;
@@ -29,6 +33,7 @@ type Outcome = {
   jobId: string;
   status: string;
   committedRevision: number | null;
+  errorCode: string | null;
 };
 type Pending = {
   owner: string;
@@ -113,6 +118,14 @@ export function exactMutationOutcome(
     status: row.status,
     committedRevision:
       row.status === "published" && revision != null ? Number(revision) : null,
+    errorCode:
+      row.status === "failed" &&
+      typeof (row.error_code ?? row.errorCode) === "string" &&
+      /^[A-Z][A-Z0-9_]{2,127}$/.test(
+        (row.error_code ?? row.errorCode) as string,
+      )
+        ? ((row.error_code ?? row.errorCode) as string)
+        : null,
   };
 }
 
@@ -193,7 +206,7 @@ export function useExactCellMutation(
     },
   );
 
-  function begin(phase: MutationAttempt["phase"]) {
+  function begin(phase: MutationAttempt["phase"], background = false) {
     const previous = inFlight.current;
     if (
       previous?.context === activeContext &&
@@ -207,7 +220,7 @@ export function useExactCellMutation(
       controller: new AbortController(),
     };
     inFlight.current = attempt;
-    setAttempt(attempt);
+    if (!background) setAttempt(attempt);
     setFailure(null);
     return attempt;
   }
@@ -226,16 +239,13 @@ export function useExactCellMutation(
     fallback: string,
   ) {
     if (mounted.current && ownsResponse(attempt)) {
-      const conflict = isDefiniteEffectRefusal(
-        reason,
-        attempt.phase === "preview" ? draftConflictCodes : stalePreviewCodes,
-      );
+      const conflict = isDefiniteEffectRefusal(reason, draftConflictCodes);
       setFailure({
         context: attempt.context,
         message:
           conflict &&
           (attempt.phase === "preview" || attempt.phase === "submit")
-            ? "This edit needs a fresh preview. Reread the current values and preview the edit again."
+            ? "The application or cell changed. Reload the current value and review your edit before saving again."
             : reason instanceof Error
               ? reason.message
               : fallback,
@@ -249,6 +259,48 @@ export function useExactCellMutation(
     if (mounted.current) setAttempt(null);
   }
 
+  async function readPreview(captured: Program, attempt: MutationAttempt) {
+    const value = await request<MutationPreview>(
+      "/api/preview",
+      {
+        ...scope,
+        program: captured,
+      },
+      attempt.controller.signal,
+    );
+    if (
+      typeof value.previewToken !== "string" ||
+      value.previewToken.length < 16 ||
+      typeof value.programDigest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(value.programDigest) ||
+      !value.revisionVector ||
+      Object.values(value.revisionVector).some(
+        (pin) => !Number.isSafeInteger(pin) || pin < 0,
+      )
+    )
+      throw new Error("INVALID_MUTATION_PREVIEW");
+    if (captured.function === "facts.line-detail.replace") {
+      const args = captured.arguments as {
+        coordinate: unknown;
+        items: unknown[];
+      };
+      const detail = value.detail;
+      if (
+        !detail ||
+        detail.replacement !== "complete_set" ||
+        detail.present !== true ||
+        detail.itemCount !== args.items.length ||
+        detail.total?.type !== "AmountLiteral" ||
+        typeof detail.total.decimal !== "string" ||
+        !/^-?\d+(?:\.\d+)?$/.test(detail.total.decimal) ||
+        JSON.stringify(Object.entries(detail.coordinate).sort()) !==
+          JSON.stringify(Object.entries(args.coordinate as object).sort())
+      )
+        throw new Error("INVALID_DETAIL_PREVIEW_EVIDENCE");
+    }
+    return value;
+  }
+
   async function preview() {
     if (!scope || !program || frozen) return;
     const attempt = begin("preview");
@@ -256,45 +308,8 @@ export function useExactCellMutation(
     const captured = structuredClone(program);
     setReview(null);
     try {
-      const value = await request<MutationPreview>(
-        "/api/preview",
-        {
-          ...scope,
-          program: captured,
-        },
-        attempt.controller.signal,
-      );
+      const value = await readPreview(captured, attempt);
       if (!mounted.current || !ownsResponse(attempt)) return;
-      if (
-        typeof value.previewToken !== "string" ||
-        value.previewToken.length < 16 ||
-        typeof value.programDigest !== "string" ||
-        !/^[0-9a-f]{64}$/.test(value.programDigest) ||
-        !value.revisionVector ||
-        Object.values(value.revisionVector).some(
-          (pin) => !Number.isSafeInteger(pin) || pin < 0,
-        )
-      )
-        throw new Error("INVALID_MUTATION_PREVIEW");
-      if (captured.function === "facts.line-detail.replace") {
-        const args = captured.arguments as {
-          coordinate: unknown;
-          items: unknown[];
-        };
-        const detail = value.detail;
-        if (
-          !detail ||
-          detail.replacement !== "complete_set" ||
-          detail.present !== true ||
-          detail.itemCount !== args.items.length ||
-          detail.total?.type !== "AmountLiteral" ||
-          typeof detail.total.decimal !== "string" ||
-          !/^-?\d+(?:\.\d+)?$/.test(detail.total.decimal) ||
-          JSON.stringify(Object.entries(detail.coordinate).sort()) !==
-            JSON.stringify(Object.entries(args.coordinate as object).sort())
-        )
-          throw new Error("INVALID_DETAIL_PREVIEW_EVIDENCE");
-      }
       setReview({
         context: attempt.context,
         key: JSON.stringify(captured),
@@ -343,23 +358,32 @@ export function useExactCellMutation(
           setReview(null);
         }
       }
-      reportFailure(attempt, reason, "Mutation outcome unknown");
+      reportFailure(attempt, reason, "Unable to confirm the save");
     }
   }
 
-  async function submit() {
-    if (!scope || !program || !currentReview || frozen) return;
+  async function submit(preparePreview = false) {
+    if (!scope || !program || (!currentReview && !preparePreview) || frozen)
+      return;
     const attempt = begin("submit");
     if (!attempt) return;
+    const captured = structuredClone(program);
     try {
+      const checked = currentReview ?? (await readPreview(captured, attempt));
+      if (
+        !mounted.current ||
+        !ownsResponse(attempt) ||
+        activeProgram.current !== programKey
+      )
+        return;
       const packet = await prepareAdmittedProgramEffect(
         "/api/submit",
         {
           ...scope,
-          program,
+          program: captured,
           dependsOnJobIds: [],
           confirmed: true,
-          previewToken: currentReview.previewToken,
+          previewToken: checked.previewToken,
         },
         `${editor}-${crypto.randomUUID()}`,
         attempt.controller.signal,
@@ -392,11 +416,14 @@ export function useExactCellMutation(
     }
   }
 
-  async function readOutcome() {
+  async function inspectOutcome(signal?: AbortSignal): Promise<boolean> {
     const job = currentPending?.outcome;
-    if (!scope || !currentPending || terminal(job || null)) return;
-    const attempt = begin("inspect");
-    if (!attempt) return;
+    if (!scope || !currentPending || terminal(job || null) || signal?.aborted)
+      return false;
+    const attempt = begin("inspect", Boolean(signal));
+    if (!attempt) return true;
+    const abort = () => attempt.controller.abort();
+    signal?.addEventListener("abort", abort, { once: true });
     const captured = currentPending;
     const operationId = captured.packet.body.idempotencyKey;
     setMissingSubmission(null);
@@ -413,7 +440,7 @@ export function useExactCellMutation(
         },
         attempt.controller.signal,
       );
-      if (!ownsResponse(attempt)) return;
+      if (!ownsResponse(attempt)) return false;
       const outcome = exactMutationOutcome(result, job?.jobId, true);
       if (terminal(outcome)) recovery.release(lease, { pending: null });
       else
@@ -423,6 +450,7 @@ export function useExactCellMutation(
         );
       if (mounted.current)
         setPending({ ...captured, outcome, uncertain: false });
+      return !terminal(outcome) && outcome.status !== "needs_inspection";
     } catch (reason) {
       if (
         !job &&
@@ -435,8 +463,29 @@ export function useExactCellMutation(
         reportFailure(attempt, reason, "Unable to read mutation outcome");
       }
     } finally {
+      signal?.removeEventListener("abort", abort);
       finish(attempt);
     }
+    return false;
+  }
+
+  const observer = useTransferStatusObserver({
+    contextKey: JSON.stringify([
+      activeContext,
+      currentPending?.packet.body.idempotencyKey,
+    ]),
+    enabled: Boolean(
+      currentPending &&
+        !currentPending.uncertain &&
+        !terminal(currentPending.outcome) &&
+        currentPending.outcome?.status !== "needs_inspection",
+    ),
+    paused: phase !== null,
+    read: inspectOutcome,
+  });
+
+  async function readOutcome() {
+    if (await inspectOutcome()) observer.resume();
   }
   return {
     review: currentReview,
@@ -447,6 +496,8 @@ export function useExactCellMutation(
     error: failure?.context === activeContext ? failure.message : "",
     preview,
     submit,
+    save: () => submit(true),
+    observer,
     canRetry,
     retrySubmission,
     readOutcome,
@@ -458,22 +509,39 @@ function outcomeStatus(
   phase: MutationAttempt["phase"] | null,
   canRetry: boolean,
 ) {
-  if (phase === "submit")
-    return "Waiting for acknowledgement of the exact mutation…";
-  if (phase === "reconcile") return "Retrying the original submission…";
-  if (phase === "inspect") return "Reading current mutation status…";
+  if (phase === "submit") return "Saving changes…";
+  if (phase === "reconcile") return "Checking the original save…";
+  if (phase === "inspect") return "Checking save status…";
   if (pending.uncertain)
     return canRetry
-      ? "The original submission is still unconfirmed. Check again or retry the exact original request."
-      : "Mutation outcome unknown. Check the original status before making a different change.";
+      ? "Unable to confirm the save. Check its status or retry the same request."
+      : "Unable to confirm the save. Check status before making another change.";
   const outcome = pending.outcome;
-  if (outcome?.committedRevision != null)
-    return `Committed at revision ${outcome.committedRevision}.`;
+  if (outcome?.committedRevision != null) return "Changes saved.";
   if (outcome?.status === "needs_inspection")
-    return "This mutation needs inspection. Check the original job and receipt before making another change.";
+    return "Save needs review. Check its status and receipt before making another change.";
   if (outcome?.status === "cancel_requested")
-    return "Cancellation requested. Check this mutation again for its final status.";
-  return `Request status: ${outcome?.status}. This is not a confirmed value change.`;
+    return "Cancellation requested. Check the final save status.";
+  if (outcome?.status === "failed") {
+    if (
+      [
+        "STALE_JOB_INPUT_REVISION",
+        "STALE_METADATA_REVISION",
+        "STALE_DATA_REVISION",
+        "STALE_POLICY_REVISION",
+        "STALE_CELL_CHANGE_ID",
+      ].includes(outcome.errorCode || "")
+    )
+      return "The application or cell changed while this save was waiting. Reload the view and preview your change again.";
+    if (outcome.errorCode === "NUMERIC_OVERFLOW")
+      return "The value exceeds the supported numeric range. Enter a smaller value and preview again.";
+    return "Changes could not be saved. Check the failure before trying again.";
+  }
+  if (outcome?.status === "cancelled")
+    return "Save cancelled. No value change was confirmed.";
+  if (outcome?.status === "stale")
+    return "The save used an older cell state. Refresh the cell and review your change again.";
+  return "Changes submitted. The save is still in progress.";
 }
 
 export function ExactMutationOutcome({
@@ -494,27 +562,42 @@ export function ExactMutationOutcome({
   const committed = outcome?.committedRevision != null;
   const inspection = outcome?.status === "needs_inspection";
   const canInspectReceipt = Boolean(
-    (committed || inspection) &&
-      catalog?.functions["application.operation.receipt.read"],
+    (committed || inspection) && canInspectNonPolicyReceipt(catalog),
   );
   return (
-    <section aria-label="Exact mutation outcome">
+    <section aria-label="Save status">
       <p role="status">
         {outcomeStatus(pending, mutation.phase, mutation.canRetry)}
       </p>
-      <button
-        {...transferAction(
-          mutation.busy || terminal(outcome),
-          mutation.readOutcome,
+      {(pending.uncertain ||
+        inspection ||
+        (!terminal(outcome) && mutation.observer.phase !== "watching")) && (
+        <button
+          {...transferAction(
+            mutation.busy || terminal(outcome),
+            mutation.readOutcome,
+          )}
+        >
+          {pending.uncertain
+            ? "Check original save status"
+            : "Refresh save status"}
+        </button>
+      )}
+      {!pending.uncertain &&
+        !inspection &&
+        !terminal(outcome) &&
+        mutation.observer.phase === "watching" && (
+          <details>
+            <summary>Save details</summary>
+            <p>Status updates automatically while this page is visible.</p>
+            <button {...transferAction(mutation.busy, mutation.readOutcome)}>
+              Refresh save status
+            </button>
+          </details>
         )}
-      >
-        {pending.uncertain
-          ? "Check original mutation status"
-          : "Refresh mutation status"}
-      </button>
       {pending.uncertain && mutation.canRetry && (
         <button {...transferAction(mutation.busy, mutation.retrySubmission)}>
-          Retry exact submission
+          Retry same save
         </button>
       )}
       {!pending.uncertain && (
@@ -524,12 +607,12 @@ export function ExactMutationOutcome({
               type="button"
               onClick={() => setReceiptJobId(outcome.jobId)}
             >
-              Inspect mutation receipt
+              View save receipt
             </button>
           )}
           {committed && refresh && (
             <button {...transferAction(mutation.busy, refresh)}>
-              Read committed cell
+              Read saved cell
             </button>
           )}
         </>

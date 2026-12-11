@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from .metadata_references import reference_identity_key
 
-from .model import _canonical_copy, _freeze, _identifier, _thaw
+from .model import _canonical_copy, _freeze, _hierarchy_identifier, _identifier, _thaw
 
 
 FORMAT = "openepm-member-list-v1"
@@ -55,7 +55,7 @@ class MemberListExpression:
         return cls(
             {
                 "kind": kind,
-                "hierarchyId": _identifier(hierarchy_id, "hierarchy_id"),
+                "hierarchyId": _hierarchy_identifier(hierarchy_id, "hierarchy_id"),
                 "memberId": _identifier(member_id, "member_id"),
                 "includeSelf": include_self,
             }
@@ -91,7 +91,7 @@ class MemberListExpression:
                 or len(path_relationship_ids) > 32):
             raise ValueError("path requires an anchor and at most 32 relationship IDs")
         return cls({"kind": "navigation", "operation": operation, "scope": scope,
-            "hierarchyId": None if hierarchy_id is None else _identifier(hierarchy_id, "hierarchy_id"),
+            "hierarchyId": None if hierarchy_id is None else _hierarchy_identifier(hierarchy_id, "hierarchy_id"),
             "anchor": None if member_id is None else {
                 "memberId": _identifier(member_id, "member_id"),
                 "pathRelationshipIds": None if path_relationship_ids is None else

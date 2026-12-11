@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import {
   authoringCompletions,
   authoringContextKey,
+  environmentAuthoringCompletions,
   pythonDiagnostics,
 } from "./python-authoring";
 import type { ApplicationCatalog } from "./types";
@@ -41,6 +42,7 @@ const context = () => ({
         {
           dimensionId: "account",
           name: 'Account "name"',
+          nameLookupAllowed: true,
           referenceMode: "symbolic",
         },
       ],
@@ -48,20 +50,16 @@ const context = () => ({
   },
 });
 
-it("suggests only authorized grain and symbolic object methods", () => {
+it("suggests authorized dimensions without claiming unselected SDK methods", () => {
   expect(authoringCompletions(context(), scope, catalog)).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({
-        label: "descendants",
-        insertText: "descendants",
-        referenceUrl: "/documentation/architecture/python-authoring/",
-      }),
       expect.objectContaining({
         label: 'Account "name"',
         insertText: 'context.app.dimension("Account \\"name\\"")',
       }),
     ]),
   );
+  expect(authoringCompletions(context(), scope, catalog)).toHaveLength(1);
 });
 
 it("rejects stale, foreign, or non-symbolic contexts", () => {
@@ -86,6 +84,31 @@ it("rejects stale, foreign, or non-symbolic contexts", () => {
   expect(() => authoringCompletions(invalid, scope, catalog)).toThrow(
     /Invalid/,
   );
+});
+it("uses the visible dimension ID when native authority forbids resolving its display name", () => {
+  const value = context();
+  Object.assign(value.references.metadata.dimensions[0], {
+    dimensionId: "Account",
+    name: "Entity",
+    nameLookupAllowed: false,
+  });
+  expect(authoringCompletions(value, scope, catalog)).toContainEqual(
+    expect.objectContaining({
+      label: "Entity",
+      insertText: 'context.app.dimension("Account")',
+    }),
+  );
+});
+it("rejects a missing or malformed native name-lookup decision", () => {
+  for (const nameLookupAllowed of [undefined, "false", 0]) {
+    const value = context();
+    Object.assign(value.references.metadata.dimensions[0], {
+      nameLookupAllowed,
+    });
+    expect(() => authoringCompletions(value, scope, catalog)).toThrow(
+      /Invalid/,
+    );
+  }
 });
 it("fences completions by subject, issuer and security-only grant changes", () => {
   const key = authoringContextKey(scope, catalog);
@@ -170,7 +193,64 @@ it("does not materialize hierarchy descriptors into editor suggestions", () => {
   expect(suggestions.some((row) => row.label.startsWith("Reporting ·"))).toBe(
     false,
   );
-  expect(suggestions).toContainEqual(
-    expect.objectContaining({ label: "hierarchy" }),
+  expect(suggestions.map((item) => item.kind)).toEqual(["field"]);
+});
+
+it("suggests only methods present in the selected SDK with its actual signatures", () => {
+  const binding = {
+    environmentId: "pinned",
+    environmentStateToken: "a".repeat(64),
+  };
+  const value = {
+    ...binding,
+    available: true,
+    inventory: {
+      format: "openepm-sdk-authoring-inventory-v1",
+      digest: "b".repeat(64),
+      sourceDigest: "c".repeat(64),
+      classes: {
+        Dimension: {
+          members: {
+            children: {
+              kind: "method",
+              signature: "(parent, *, hierarchy=None)",
+              documentation: "Immediate children.",
+            },
+            id: { kind: "property", documentation: "Dimension identity." },
+          },
+        },
+      },
+    },
+  };
+  expect(environmentAuthoringCompletions(value, binding)).toEqual([
+    {
+      label: "children",
+      insertText: "children",
+      kind: "function",
+      detail: "Dimension.children(parent, *, hierarchy=None)",
+      documentation: "Immediate children.",
+    },
+  ]);
+  expect(
+    environmentAuthoringCompletions(
+      { ...binding, available: false, inventory: null },
+      binding,
+    ),
+  ).toEqual([]);
+  for (const changed of [
+    { ...binding, environmentId: "other" },
+    { ...binding, environmentStateToken: "d".repeat(64) },
+  ])
+    expect(() => environmentAuthoringCompletions(value, changed)).toThrow(
+      /stale/,
+    );
+  expect(() =>
+    environmentAuthoringCompletions({ ...value, inventory: null }, binding),
+  ).toThrow(/Invalid/);
+  value.inventory.classes.Dimension.members.children.signature = "x".repeat(
+    4097,
+  );
+  expect(() => environmentAuthoringCompletions(value, binding)).toThrow(
+    /Invalid/,
   );
 });

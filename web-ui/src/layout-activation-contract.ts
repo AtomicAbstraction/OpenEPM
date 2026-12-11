@@ -60,6 +60,67 @@ export type Outcome = {
   errorCode: string | null;
 };
 
+export type ReplacementExpectation = {
+  planDigest: string;
+  previewDigest: string;
+  coordinateCount: number;
+};
+export type ReplacementProgress = {
+  status: (typeof replacementStatuses)[number];
+  stateVersion: number;
+  stagedCoordinateCount: number;
+  expectedCoordinateCount: number;
+  materializationStatus: string | null;
+  automaticProgressionSupported: boolean;
+  errorCode: string | null;
+};
+
+export function replacementProgress(
+  value: unknown,
+  target: Extract<LayoutActivationTarget, { kind: "replacement" }>,
+  expected?: ReplacementExpectation,
+): ReplacementProgress {
+  const row = record(value);
+  const materialization = record(row.materialization);
+  if (
+    row.requestId !== target.id ||
+    !identifier(row.targetGenerationId) ||
+    (target.generationId && row.targetGenerationId !== target.generationId) ||
+    !digest(row.planDigest) ||
+    !digest(row.previewDigest) ||
+    (expected &&
+      (row.planDigest !== expected.planDigest ||
+        row.previewDigest !== expected.previewDigest ||
+        row.expectedCoordinateCount !== expected.coordinateCount)) ||
+    !replacementStatuses.some((status) => status === row.status) ||
+    !revision(row.stateVersion) ||
+    !revision(row.expectedCoordinateCount) ||
+    !revision(row.stagedCoordinateCount) ||
+    row.stagedCoordinateCount > row.expectedCoordinateCount ||
+    typeof row.automaticProgressionSupported !== "boolean" ||
+    (row.errorCode !== null && typeof row.errorCode !== "string") ||
+    (row.materialization !== null &&
+      !["Ready", "Running", "Complete", "Failed"].includes(
+        String(materialization.status),
+      )) ||
+    (row.certificate !== null &&
+      typeof record(row.certificate).activationEligible !== "boolean")
+  )
+    throw new Error(
+      "The server did not confirm the status of this replacement request.",
+    );
+  return {
+    status: row.status as ReplacementProgress["status"],
+    stateVersion: row.stateVersion,
+    stagedCoordinateCount: row.stagedCoordinateCount,
+    expectedCoordinateCount: row.expectedCoordinateCount,
+    materializationStatus:
+      row.materialization === null ? null : String(materialization.status),
+    automaticProgressionSupported: row.automaticProgressionSupported,
+    errorCode: row.errorCode as string | null,
+  };
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)

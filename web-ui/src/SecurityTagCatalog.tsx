@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import "./metadata-catalogues.css";
 import { readProgram } from "./api";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { usePreservedDraft } from "./unsaved-work";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import { collectAllContinuations } from "./continuation";
 import { useMetadataMutationRecovery } from "./metadata-mutation-recovery";
+import { EditorActions, revealEditorFocus } from "./EditorActions";
 import {
   focusWhenInteractive,
   MetadataReceiptRecovery,
@@ -53,11 +55,10 @@ const tagRefusals = new Set([
   "ACTIVE_DIMENSION_REQUIRED",
 ]);
 
-type ReviewedAction =
-  | { kind: "create" }
+type TagAction =
+  | { kind: "create"; tagId?: string }
   | { kind: "update"; tagId: string }
-  | { kind: "status"; tagId: string; status: "Active" | "Inactive" }
-  | null;
+  | { kind: "status"; tagId: string; status: "Active" | "Inactive" };
 
 export function securityTagListArguments(
   dimension: string,
@@ -133,6 +134,8 @@ type SecurityTagCatalogProps = {
   catalog: ApplicationCatalog | null;
   dimensionId: string;
   metadataRevision: number | null;
+  /** Security revision of the enclosing, current-authorized classification read. */
+  securityRevision?: number;
   onChanged: () => Promise<void>;
 };
 
@@ -153,17 +156,53 @@ function SecurityTagEditor({
   catalog,
   dimensionId,
   metadataRevision,
+  securityRevision,
   onChanged,
 }: SecurityTagCatalogProps) {
   const mutationIntentKey = useStableMutationIntentKey("security-tag-ui");
+  const [selectedTagId, setSelectedTagId] = useState("");
+  const [detailOpen, setDetailOpen] = useState(false);
+  const detailHeading = useRef<HTMLHeadingElement>(null);
+  const catalogueRegion = useRef<HTMLDivElement>(null);
+  const catalogueOrigin = useRef<HTMLButtonElement | null>(null);
+  const focusDestination = useRef<"detail" | "list" | null>(null);
+  useLayoutEffect(() => {
+    const destination = focusDestination.current;
+    focusDestination.current = null;
+    if (destination === "detail") {
+      detailHeading.current?.focus({ preventScroll: true });
+      detailHeading.current?.scrollIntoView?.({ block: "start" });
+    } else if (destination === "list") {
+      const target =
+        catalogueOrigin.current?.isConnected &&
+        !catalogueOrigin.current.disabled
+          ? catalogueOrigin.current
+          : catalogueRegion.current;
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [selectedTagId, detailOpen]);
   const [rows, setRows] = useState<SecurityTagRow[]>([]);
+  const [catalogueQuery, setCatalogueQuery] = useState("");
+  const visibleRows = useMemo(() => {
+    const terms = catalogueQuery
+      .trim()
+      .toLocaleLowerCase()
+      .split(/\s+/)
+      .filter(Boolean);
+    return rows.filter((row) => {
+      const text =
+        `${row.display_name} ${row.tag_id} ${row.short_description}`.toLocaleLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+  }, [rows, catalogueQuery]);
   const [drafts, setDrafts] = useState<
     Record<string, Partial<SecurityTagDraft>>
   >({});
   const [tagId, setTagId] = useState("");
   const [createDraft, setCreateDraft] = useState(emptyDraft);
+  const createDisclosure = useRef<HTMLDetailsElement>(null);
   const [readRevision, setReadRevision] = useState<number | null>(null);
-  const [reviewedAction, setReviewedAction] = useState<ReviewedAction>(null);
   const [reading, setReading] = useState(false);
   const [reload, setReload] = useState(0);
   const [recordedAt, setRecordedAt] = useState(0);
@@ -196,13 +235,15 @@ function SecurityTagEditor({
     owner,
     canRead,
     catalog?.applicationAccess.role,
-    catalog?.revisions.security,
+    // The enclosing classifier may already have read a newer revision than
+    // the periodic catalogue. Catch-up must not cancel that same edit.
+    Math.max(catalog?.revisions.security ?? 0, securityRevision ?? 0),
     catalog?.revisions.capability,
   ]);
   const recovery = useMetadataMutationRecovery<{
     actorId: string;
     metadataRevision: number;
-    action: Exclude<ReviewedAction, null>;
+    action: TagAction;
   }>(
     app,
     catalog,
@@ -220,6 +261,11 @@ function SecurityTagEditor({
       if (action.kind === "create") {
         setTagId("");
         setCreateDraft(emptyDraft);
+        setCatalogueQuery("");
+        setSelectedTagId(action.tagId || "");
+        setDetailOpen(false);
+        createDisclosure.current?.removeAttribute("open");
+        catalogueRegion.current?.focus();
       } else if (action.kind === "update") {
         setDrafts((current) => {
           const next = { ...current };
@@ -227,14 +273,13 @@ function SecurityTagEditor({
           return next;
         });
       }
-      setReviewedAction(null);
       setRecordedAt(previous + 1);
       setReload((current) => current + 1);
       focusReceipt.current = source === "receipt";
       setResult(
         source === "receipt"
           ? "The original Security Tag change was recorded."
-          : "The reviewed security-tag change was applied.",
+          : "The security-tag change was applied.",
       );
       setRefreshError(false);
       void Promise.resolve()
@@ -268,7 +313,6 @@ function SecurityTagEditor({
       setTagId(saved.tagId);
       setCreateDraft(saved.createDraft);
       setDrafts(saved.drafts);
-      setReviewedAction(null);
     },
   );
 
@@ -277,7 +321,6 @@ function SecurityTagEditor({
     const controller = new AbortController();
     const scope = { workspaceId, applicationId };
     setReading(true);
-    setReviewedAction(null);
     setError("");
     void collectSecurityTags(dimensionId, (arguments_) =>
       readProgram(
@@ -329,7 +372,6 @@ function SecurityTagEditor({
   }, [result]);
 
   function invalidate() {
-    setReviewedAction(null);
     setResult("");
   }
 
@@ -350,22 +392,18 @@ function SecurityTagEditor({
   }
 
   async function execute(
-    action: Exclude<ReviewedAction, null>,
+    action: TagAction,
     functionName: (typeof tagWrites)[number],
     args: Record<string, unknown>,
-    confirmation: string,
   ) {
     if (
       !app ||
       !actorId ||
       !canReview ||
       !catalog?.functions[functionName] ||
-      readRevision === null ||
-      JSON.stringify(reviewedAction) !== JSON.stringify(action) ||
-      !window.confirm(confirmation)
+      readRevision === null
     )
       return;
-    setReviewedAction(null);
     setResult("");
     await recovery.submit(
       securityTagMutationBody(
@@ -394,17 +432,12 @@ function SecurityTagEditor({
 
   return (
     <section
-      className="metadata-subsection"
+      className="metadata-subsection metadata-catalogue security-tag-catalogue"
       aria-labelledby="security-tags-heading"
     >
       <div className="metadata-sheet-heading">
         <div>
-          <small>SECURITY TAG CATALOGUE</small>
-          <h2 id="security-tags-heading">Governed Security Strings</h2>
-          <p>
-            Define the exact tag vocabulary for this dimension. Member Security
-            Strings can reference only active catalogue tags.
-          </p>
+          <h2 id="security-tags-heading">Security tags</h2>
         </div>
         <span role="status">
           {reading
@@ -424,7 +457,6 @@ function SecurityTagEditor({
         onClose={() => {
           if (!recovery.closeRecovery()) return;
           setReadRevision(null);
-          setReviewedAction(null);
           setReload((current) => current + 1);
         }}
       />
@@ -439,33 +471,39 @@ function SecurityTagEditor({
           related views.
         </p>
       )}
-      <button
-        type="button"
-        disabled={busy}
-        onClick={() => setReload((current) => current + 1)}
-      >
-        Read current Security Tags
-      </button>
-      <div
-        className="react-grid-scroll metadata-sheet"
-        tabIndex={0}
-        aria-label="Scrollable Security Tag catalogue"
-      >
-        <table className="react-cube-grid security-tag-grid">
-          <thead>
-            <tr>
-              <th>Stable ID</th>
-              <th>Display name</th>
-              <th>Short description</th>
-              <th>Semantic description</th>
-              <th>Status</th>
-              <th>Reviewed action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {canCreate && (
-              <tr className="creation-row">
-                <th>
+      <div className="metadata-tag-tools">
+        <label>
+          Search loaded tags
+          <input
+            type="search"
+            aria-label="Search loaded security tags"
+            value={catalogueQuery}
+            onChange={(event) => setCatalogueQuery(event.target.value)}
+          />
+        </label>
+        <span>
+          {visibleRows.length} of {rows.length} tags
+        </span>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setReload((current) => current + 1)}
+        >
+          Refresh tags
+        </button>
+      </div>
+
+      {canCreate && (
+        <details className="workspace-create-disclosure" ref={createDisclosure}>
+          <summary>New security tag</summary>
+          <div
+            className="security-tag-form editor-action-scope"
+            onFocusCapture={revealEditorFocus}
+          >
+            <dl className="catalog-fields security-tag-fields">
+              <div>
+                <dt>Stable ID</dt>
+                <dd>
                   <input
                     aria-label="New Security Tag stable ID"
                     value={tagId}
@@ -476,8 +514,11 @@ function SecurityTagEditor({
                       invalidate();
                     }}
                   />
-                </th>
-                <td>
+                </dd>
+              </div>
+              <div>
+                <dt>Display name</dt>
+                <dd>
                   <input
                     aria-label="New Security Tag display name"
                     value={createDraft.display_name}
@@ -491,9 +532,13 @@ function SecurityTagEditor({
                       invalidate();
                     }}
                   />
-                </td>
-                <td>
-                  <input
+                </dd>
+              </div>
+              <div>
+                <dt>Short description</dt>
+                <dd>
+                  <textarea
+                    rows={2}
                     aria-label="New Security Tag short description"
                     value={createDraft.short_description}
                     maxLength={500}
@@ -506,9 +551,13 @@ function SecurityTagEditor({
                       invalidate();
                     }}
                   />
-                </td>
-                <td>
-                  <input
+                </dd>
+              </div>
+              <div>
+                <dt>Semantic description</dt>
+                <dd>
+                  <textarea
+                    rows={2}
                     aria-label="New Security Tag semantic description"
                     value={createDraft.semantic_description}
                     maxLength={10000}
@@ -521,104 +570,229 @@ function SecurityTagEditor({
                       invalidate();
                     }}
                   />
-                </td>
-                <td>Active</td>
-                <td>
-                  <label className="review-check compact-review">
-                    <input
-                      type="checkbox"
-                      checked={reviewedAction?.kind === "create"}
-                      disabled={!createValid}
-                      onChange={(event) =>
-                        setReviewedAction(
-                          event.target.checked ? { kind: "create" } : null,
+                </dd>
+              </div>
+            </dl>
+            <EditorActions>
+              <button
+                disabled={!createValid}
+                onClick={() =>
+                  void execute(
+                    { kind: "create", tagId },
+                    "metadata.security-tag.create",
+                    {
+                      dimensionId,
+                      tagId,
+                      displayName: createDraft.display_name,
+                      shortDescription: createDraft.short_description,
+                      semanticDescription: createDraft.semantic_description,
+                      expectedMetadataRevision: readRevision,
+                    },
+                  )
+                }
+              >
+                Create
+              </button>
+              <span className="security-tag-status">
+                Status <span className="status-chip active">Active</span>
+              </span>
+            </EditorActions>
+          </div>
+        </details>
+      )}
+      <div className="catalog-list-detail" data-detail-open={detailOpen}>
+        <div
+          ref={catalogueRegion}
+          className="react-grid-scroll metadata-sheet"
+          role="region"
+          tabIndex={0}
+          aria-label="Security tag catalogue"
+        >
+          <table className="react-cube-grid">
+            <thead>
+              <tr>
+                <th>Security tag</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visibleRows.map((row) => (
+                <tr
+                  key={row.tag_id}
+                  className={
+                    (selectedTagId || rows[0]?.tag_id) === row.tag_id
+                      ? "selected-row"
+                      : undefined
+                  }
+                >
+                  <th scope="row">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      aria-label={
+                        row.display_name === row.tag_id
+                          ? row.display_name
+                          : `${row.display_name} (${row.tag_id})`
+                      }
+                      aria-current={
+                        (selectedTagId || rows[0]?.tag_id) === row.tag_id
+                          ? "true"
+                          : undefined
+                      }
+                      onClick={(event) => {
+                        catalogueOrigin.current = event.currentTarget;
+                        if (detailOpen && selectedTagId === row.tag_id) {
+                          detailHeading.current?.focus({ preventScroll: true });
+                          detailHeading.current?.scrollIntoView?.({
+                            block: "start",
+                          });
+                        } else {
+                          focusDestination.current = "detail";
+                        }
+                        setDetailOpen(true);
+                        setSelectedTagId(row.tag_id);
+                      }}
+                    >
+                      <span>{row.display_name}</span>
+                      {row.display_name !== row.tag_id && (
+                        <small> {row.tag_id}</small>
+                      )}
+                    </button>
+                  </th>
+                  <td>
+                    {row.status}
+                    {drafts[row.tag_id] && <small> · Unsaved</small>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {rows.length > 0 && !visibleRows.length && (
+            <p role="status">No security tags match this search.</p>
+          )}
+        </div>
+        {rows
+          .filter((row) => row.tag_id === (selectedTagId || rows[0]?.tag_id))
+          .map((row) => {
+            const draft = {
+              display_name: row.display_name,
+              short_description: row.short_description,
+              semantic_description: row.semantic_description,
+              ...drafts[row.tag_id],
+            };
+            const changed =
+              draft.display_name !== row.display_name ||
+              draft.short_description !== row.short_description ||
+              draft.semantic_description !== row.semantic_description;
+            const updateAction: TagAction = {
+              kind: "update",
+              tagId: row.tag_id,
+            };
+            const nextStatus = row.status === "Active" ? "Inactive" : "Active";
+            const statusAction: TagAction = {
+              kind: "status",
+              tagId: row.tag_id,
+              status: nextStatus,
+            };
+            return (
+              <article
+                key={row.tag_id}
+                aria-label={`Security tag ${row.tag_id}`}
+                className="catalog-record security-tag-form editor-action-scope"
+                onFocusCapture={revealEditorFocus}
+              >
+                <div className="catalog-record-heading">
+                  <h3 ref={detailHeading} tabIndex={-1}>
+                    {row.display_name}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (detailOpen) {
+                        focusDestination.current = "list";
+                        setDetailOpen(false);
+                      } else {
+                        catalogueRegion.current?.focus();
+                      }
+                    }}
+                  >
+                    All security tags
+                  </button>
+                </div>
+                <dl className="catalog-fields security-tag-fields">
+                  <div>
+                    <dt>Stable ID</dt>
+                    <dd>{row.tag_id}</dd>
+                  </div>
+                  <div>
+                    <dt>Display name</dt>
+                    <dd>
+                      <input
+                        aria-label={`${row.tag_id} display name`}
+                        value={draft.display_name}
+                        maxLength={200}
+                        disabled={!canUpdate || busy}
+                        onChange={(event) =>
+                          edit(row, "display_name", event.target.value)
+                        }
+                      />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Short description</dt>
+                    <dd>
+                      <textarea
+                        rows={2}
+                        aria-label={`${row.tag_id} short description`}
+                        value={draft.short_description}
+                        maxLength={500}
+                        disabled={!canUpdate || busy}
+                        onChange={(event) =>
+                          edit(row, "short_description", event.target.value)
+                        }
+                      />
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Semantic description</dt>
+                    <dd>
+                      <textarea
+                        rows={2}
+                        aria-label={`${row.tag_id} semantic description`}
+                        value={draft.semantic_description}
+                        maxLength={10000}
+                        disabled={!canUpdate || busy}
+                        onChange={(event) =>
+                          edit(row, "semantic_description", event.target.value)
+                        }
+                      />
+                    </dd>
+                  </div>
+                </dl>
+                <EditorActions>
+                  {canUpdate && (
+                    <button
+                      disabled={!changed || !validDraft(draft) || !canReview}
+                      onClick={() =>
+                        void execute(
+                          updateAction,
+                          "metadata.security-tag.update",
+                          {
+                            dimensionId,
+                            tagId: row.tag_id,
+                            displayName: draft.display_name,
+                            shortDescription: draft.short_description,
+                            semanticDescription: draft.semantic_description,
+                            expectedMetadataRevision: readRevision,
+                          },
                         )
                       }
-                    />
-                    Review
-                  </label>
-                  <button
-                    disabled={!createValid || reviewedAction?.kind !== "create"}
-                    onClick={() =>
-                      void execute(
-                        { kind: "create" },
-                        "metadata.security-tag.create",
-                        {
-                          dimensionId,
-                          tagId,
-                          displayName: createDraft.display_name,
-                          shortDescription: createDraft.short_description,
-                          semanticDescription: createDraft.semantic_description,
-                          expectedMetadataRevision: readRevision,
-                        },
-                        `Create Security Tag ${tagId} in ${dimensionId}?`,
-                      )
-                    }
-                  >
-                    Create
-                  </button>
-                </td>
-              </tr>
-            )}
-            {rows.map((row) => {
-              const draft = {
-                display_name: row.display_name,
-                short_description: row.short_description,
-                semantic_description: row.semantic_description,
-                ...drafts[row.tag_id],
-              };
-              const changed =
-                draft.display_name !== row.display_name ||
-                draft.short_description !== row.short_description ||
-                draft.semantic_description !== row.semantic_description;
-              const updateAction: Exclude<ReviewedAction, null> = {
-                kind: "update",
-                tagId: row.tag_id,
-              };
-              const nextStatus =
-                row.status === "Active" ? "Inactive" : "Active";
-              const statusAction: Exclude<ReviewedAction, null> = {
-                kind: "status",
-                tagId: row.tag_id,
-                status: nextStatus,
-              };
-              return (
-                <tr key={row.tag_id}>
-                  <th>{row.tag_id}</th>
-                  <td>
-                    <input
-                      aria-label={`${row.tag_id} display name`}
-                      value={draft.display_name}
-                      maxLength={200}
-                      disabled={!canUpdate || busy}
-                      onChange={(event) =>
-                        edit(row, "display_name", event.target.value)
-                      }
-                    />
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`${row.tag_id} short description`}
-                      value={draft.short_description}
-                      maxLength={500}
-                      disabled={!canUpdate || busy}
-                      onChange={(event) =>
-                        edit(row, "short_description", event.target.value)
-                      }
-                    />
-                  </td>
-                  <td>
-                    <input
-                      aria-label={`${row.tag_id} semantic description`}
-                      value={draft.semantic_description}
-                      maxLength={10000}
-                      disabled={!canUpdate || busy}
-                      onChange={(event) =>
-                        edit(row, "semantic_description", event.target.value)
-                      }
-                    />
-                  </td>
-                  <td>
+                    >
+                      Save
+                    </button>
+                  )}
+                  <span className="security-tag-status">
+                    Status
                     <span className={`status-chip ${row.status.toLowerCase()}`}>
                       {row.status}
                     </span>
@@ -626,98 +800,30 @@ function SecurityTagEditor({
                       <button
                         className="table-link"
                         disabled={!canReview}
-                        onClick={() => setReviewedAction(statusAction)}
+                        onClick={() =>
+                          void execute(
+                            statusAction,
+                            "metadata.security-tag.status.set",
+                            {
+                              dimensionId,
+                              tagId: row.tag_id,
+                              status: nextStatus,
+                              expectedMetadataRevision: readRevision,
+                            },
+                          )
+                        }
                       >
                         {nextStatus === "Active" ? "Reactivate" : "Inactivate"}
                       </button>
                     )}
-                  </td>
-                  <td>
-                    {canUpdate && changed && validDraft(draft) && (
-                      <>
-                        <label className="review-check compact-review">
-                          <input
-                            type="checkbox"
-                            checked={
-                              reviewedAction?.kind === "update" &&
-                              reviewedAction.tagId === row.tag_id
-                            }
-                            disabled={!canReview}
-                            onChange={(event) =>
-                              setReviewedAction(
-                                event.target.checked ? updateAction : null,
-                              )
-                            }
-                          />
-                          Review edit
-                        </label>
-                        <button
-                          disabled={
-                            !canReview ||
-                            reviewedAction?.kind !== "update" ||
-                            reviewedAction.tagId !== row.tag_id
-                          }
-                          onClick={() =>
-                            void execute(
-                              updateAction,
-                              "metadata.security-tag.update",
-                              {
-                                dimensionId,
-                                tagId: row.tag_id,
-                                displayName: draft.display_name,
-                                shortDescription: draft.short_description,
-                                semanticDescription: draft.semantic_description,
-                                expectedMetadataRevision: readRevision,
-                              },
-                              `Save the reviewed descriptions for ${row.tag_id}?`,
-                            )
-                          }
-                        >
-                          Save
-                        </button>
-                      </>
-                    )}
-                    {reviewedAction?.kind === "status" &&
-                      reviewedAction.tagId === row.tag_id && (
-                        <div className="status-review-action">
-                          <span>Review {reviewedAction.status}</span>
-                          <button
-                            disabled={!canReview || !canSetStatus}
-                            onClick={() =>
-                              void execute(
-                                statusAction,
-                                "metadata.security-tag.status.set",
-                                {
-                                  dimensionId,
-                                  tagId: row.tag_id,
-                                  status: nextStatus,
-                                  expectedMetadataRevision: readRevision,
-                                },
-                                `${nextStatus} Security Tag ${row.tag_id}?`,
-                              )
-                            }
-                          >
-                            Confirm
-                          </button>
-                          <button
-                            disabled={busy}
-                            onClick={() => setReviewedAction(null)}
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+                  </span>
+                </EditorActions>
+              </article>
+            );
+          })}
       </div>
       <p className="authority-note">
-        Stable IDs are immutable. Display text is editable. In-use tags cannot
-        be inactivated, and every accepted change advances the authoritative
-        current model and records the governed outcome.
+        Stable IDs cannot be changed. In-use tags cannot be inactivated.
       </p>
     </section>
   );

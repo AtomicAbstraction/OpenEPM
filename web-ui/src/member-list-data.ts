@@ -22,7 +22,7 @@ export type MemberListSummary = {
   dimensionId: string;
   name: string;
   definition: Record<string, unknown> | null;
-  canonicalDigest: string;
+  canonicalDigest: string | null;
   status: string;
   active?: boolean;
   valid?: boolean;
@@ -33,6 +33,59 @@ export type MemberListSummary = {
   currentMetadataRevision?: number;
   policyRevision?: number;
 };
+
+/** Current-ID reads and exact row reads share identity and context checks. */
+export function checkedMemberListDetail(
+  value: unknown,
+  expected: string | MemberListSummary,
+  revisions: { metadata: number; policy: number },
+): MemberListSummary {
+  const record =
+    value && typeof value === "object" && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
+      : null;
+  const listId = typeof expected === "string" ? expected : expected.listId;
+  if (
+    !record ||
+    record.listId !== listId ||
+    (typeof expected !== "string" &&
+      (record.stateToken !== expected.stateToken ||
+        record.canonicalDigest !== expected.canonicalDigest))
+  )
+    throw new Error("The selected member list changed while it was opening.");
+  if (
+    typeof record.stateToken !== "string" ||
+    !/^[0-9a-f]{64}$/.test(record.stateToken) ||
+    !(
+      record.canonicalDigest === null ||
+      (typeof record.canonicalDigest === "string" &&
+        /^[0-9a-f]{64}$/.test(record.canonicalDigest))
+    ) ||
+    typeof record.dimensionId !== "string" ||
+    !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(record.dimensionId) ||
+    typeof record.name !== "string" ||
+    !record.name.trim() ||
+    typeof record.status !== "string" ||
+    !["Active", "Inactive", "Unavailable"].includes(record.status) ||
+    !["active", "valid", "executable", "sourceCurrent"].every(
+      (key) => record[key] === undefined || typeof record[key] === "boolean",
+    ) ||
+    !(
+      record.definition === null ||
+      (typeof record.definition === "object" &&
+        !Array.isArray(record.definition))
+    )
+  )
+    throw new Error("The member-list response is invalid.");
+  if (
+    record.currentMetadataRevision !== revisions.metadata ||
+    record.policyRevision !== revisions.policy
+  )
+    throw new Error(
+      "The application changed while opening this selection. Refresh the application and try again.",
+    );
+  return record as MemberListSummary;
+}
 
 export type MemberListPage = {
   memberLists: MemberListSummary[];

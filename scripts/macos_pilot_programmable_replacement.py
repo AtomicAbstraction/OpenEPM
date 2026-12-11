@@ -1627,6 +1627,46 @@ def development_builder_repair_profile(profile: dict,
     return {"profiles": retained}
 
 
+def _development_authoring_catalog(root, path, profile=None):
+    """Pin an inert image-derived catalog beside the protected release files."""
+    from epm_core.python_authoring_inventory import load_authoring_catalog
+    path = Path(path)
+    if (path.is_symlink() or not path.is_file() or path.parent.resolve() != root.resolve()
+            or any(char in str(path) for char in ('\n', '\r'))):
+        raise ReplacementError("development authoring catalog path differs")
+    try:
+        inventories = load_authoring_catalog(str(path))
+    except ValueError as error:
+        raise ReplacementError("development authoring catalog is invalid") from error
+    if profile is not None and set(inventories) != {row['image'] for row in profile['profiles']}:
+        raise ReplacementError("development authoring catalog must cover exact retained profiles")
+    return {'authoringCatalogFile': str(path.resolve()),
+            'authoringCatalogSha256': owner.file_digest(path)}, inventories
+
+
+def _development_runtime_authoring_catalog(command, environment, target, *, allow_stale=False):
+    if 'authoringCatalogFile' not in target:
+        return {}
+    observed = {}
+    for service in ('web', 'router', 'worker'):
+        container = compose(command, 'ps', '-q', service, environment=environment)
+        if not container or '\n' in container:
+            raise ReplacementError('development authoring catalog consumer unavailable')
+        mounts = json.loads(docker('inspect', '--format', '{{json .Mounts}}', container))
+        catalog = [mount for mount in mounts if mount.get('Destination') == '/run/secrets/python_authoring_catalog']
+        if len(catalog) != 1 or catalog[0].get('RW') is not False:
+            raise ReplacementError('development authoring catalog mount differs')
+        digest = docker('exec', container, 'python', '-c',
+            'import hashlib;print(hashlib.sha256(open("/run/secrets/python_authoring_catalog","rb").read()).hexdigest())').strip()
+        if not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise ReplacementError('development authoring catalog observation differs')
+        verified = digest == target['authoringCatalogSha256']
+        if not verified and not allow_stale:
+            raise ReplacementError('development runtime authoring catalog differs')
+        observed[service] = {'sha256': digest, 'readOnlyMount': True, 'verified': verified}
+    return observed
+
+
 def _development_check_bindings(root, state, target, *, application_images=None) -> None:
     values = parse_env(root / "compose.env")
     images = (target["applicationImage"],) if application_images is None else application_images
@@ -1639,6 +1679,11 @@ def _development_check_bindings(root, state, target, *, application_images=None)
     if (root / "override.yaml").read_text() not in expected:
         raise ReplacementError("development exact override differs")
     profile = json.loads((root / "secrets/epm_python_builder_profiles.json").read_text())
+    if 'authoringCatalogFile' in target:
+        catalog, _ = _development_authoring_catalog(root, target['authoringCatalogFile'], profile)
+        if (any(target.get(key) != value for key, value in catalog.items())
+                or values.get('EPM_PYTHON_AUTHORING_CATALOG_SOURCE_FILE') != catalog['authoringCatalogFile']):
+            raise ReplacementError("development authoring catalog binding differs")
     rows = profile.get("profiles", [])
     if "builderProfilesSha256" in target:
         _development_profile_sequence(root, state, target)
@@ -1796,12 +1841,22 @@ def _development_image_pins(root, state, origin):
                 "applicationImage", "databaseImage", "builderImage",
                 "operationsImage", "expectedSchema"))):
         raise ReplacementError("development image update source binding differs")
-    return {"identityImage": state["identityImage"],
+    pins = {"identityImage": state["identityImage"],
             "identityDatabaseImage": state["identityDatabaseImage"],
             "volumes": state["developmentVolumes"],
             "protectedDigests": {name: owner.file_digest(root / "secrets" / name)
                 for name in ("epm_python_builder_profiles.json", "epm_sandbox_control_key",
                              "sandbox-launcher.pyz")}}
+
+    catalog = parse_env(root / "compose.env").get("EPM_PYTHON_AUTHORING_CATALOG_SOURCE_FILE")
+    if catalog:
+        from scripts.openepm_release_upgrade import authoring_catalog_digest, UpgradeObservationError
+        try:
+            pins["pythonAuthoringCatalogSha256"] = authoring_catalog_digest(
+                {"secrets": {"python_authoring_catalog": {"file": catalog}}})
+        except UpgradeObservationError as error:
+            raise ReplacementError("development SDK authoring catalog is unavailable") from error
+    return pins
 
 
 def _development_image_environment(root, origin, target):
@@ -2049,11 +2104,15 @@ def _upgrade_development_image(root, state, args, new_image):
             owner.write_json(owner.state_path(root), state)
         # Once activation was attempted, new authorized work may exist. Resume
         # that exact target; never demand an empty database or old data state.
+        if _development_image_pins(root, state, origin) != marker["pins"]:
+            raise ReplacementError("development image update protected configuration changed")
         owner.all_up(command, environment)
         browser = start_browser_gateway(command, environment)
         count = application_count(database)
         evidence = owner.verify_generation(command, environment, new_image,
             target["databaseImage"], target["expectedSchema"], count, public=True)
+        if _development_image_pins(root, state, origin) != marker["pins"]:
+            raise ReplacementError("development image update protected configuration changed")
         completed = {**state, "state": "active", "applicationImage": new_image,
                      "developmentTarget": target, "expectedApplications": count, "verified": True,
                      "activationVerification": {**evidence, "browserSession": browser, "launcher": launcher}}
@@ -2196,6 +2255,22 @@ def _development_install_launcher(root, target):
 
 def _development_release_files(root, state, target, profile, launcher):
     value = (root / "compose.env").read_text()
+    if 'authoringCatalogFile' in target:
+        catalog, inventories = _development_authoring_catalog(root, target['authoringCatalogFile'], profile)
+        if any(target.get(key) != item for key, item in catalog.items()):
+            raise ReplacementError("development authoring catalog changed")
+        key = 'EPM_PYTHON_AUTHORING_CATALOG_SOURCE_FILE'
+        existing = re.findall(r'^' + key + r'=(.*)$', value, flags=re.MULTILINE)
+        if len(existing) != 1:
+            raise ReplacementError("development authoring catalog source binding differs")
+        from epm_core.python_authoring_inventory import load_authoring_catalog
+        try:
+            previous = load_authoring_catalog(existing[0])
+        except ValueError as error:
+            raise ReplacementError("development previous authoring catalog is invalid") from error
+        if any(inventories[image] != previous[image] for image in inventories.keys() & previous.keys()):
+            raise ReplacementError("development retained SDK inventory changed")
+        value = re.sub(r'^' + key + r'=.*$', key + '=' + catalog['authoringCatalogFile'], value, flags=re.MULTILINE)
     for key, field in (("EPM_APPLICATION_IMAGE", "applicationImage"),
                        ("EPM_DATABASE_IMAGE", "databaseImage"),
                        ("EPM_OPERATIONS_IMAGE", "operationsImage")):
@@ -2439,18 +2514,44 @@ def upgrade_preserving_development_release(args):
                      colimaProfile=getattr(args, "colima_profile", "default"))
     if type(requested["expectedSchema"]) is not int or requested["expectedSchema"] < 1:
         raise ReplacementError("preserving release requires exact target schema")
-    from scripts.build_openepm_sandbox_launcher import build
-    with tempfile.TemporaryDirectory(prefix="epm-preserving-launcher-") as directory:
-        artifact = Path(directory) / "sandbox-launcher.pyz"
-        build(ROOT, artifact)
-        launcher = artifact.read_bytes()
-    requested["launcherSha256"] = hashlib.sha256(launcher).hexdigest()
+    retain_launcher = getattr(args, 'retain_current_launcher', False)
+    if not retain_launcher:
+        from scripts.build_openepm_sandbox_launcher import build
+        with tempfile.TemporaryDirectory(prefix="epm-preserving-launcher-") as directory:
+            artifact = Path(directory) / "sandbox-launcher.pyz"
+            build(ROOT, artifact)
+            launcher = artifact.read_bytes()
+        requested["launcherSha256"] = hashlib.sha256(launcher).hexdigest()
     with owner.locked(root):
         state = load_state(root)
         marker = state.get("activeUpgrade")
+        if retain_launcher:
+            origin = (marker or {}).get('fromTarget', state.get('developmentTarget', {}))
+            path = root / 'secrets/sandbox-launcher.pyz'
+            if (requested['expectedSchema'] != origin.get('expectedSchema')
+                    or path.is_symlink() or not path.is_file()
+                    or not 0 < path.stat().st_size <= 4 * 1024 * 1024
+                    or owner.file_digest(path) != origin.get('launcherSha256')):
+                raise ReplacementError('retained launcher requires the exact current artifact at the same schema')
+            launcher = path.read_bytes()
+            requested['launcherSha256'] = hashlib.sha256(launcher).hexdigest()
+        catalog_path = getattr(args, 'python_authoring_catalog', None)
+        if catalog_path is not None:
+            catalog, _ = _development_authoring_catalog(root, catalog_path)
+            requested.update(catalog)
+        else:
+            pinned = (marker or {}).get('request', state.get('developmentTarget', {}))
+            if 'authoringCatalogFile' in pinned:
+                requested.update({key: pinned[key] for key in ('authoringCatalogFile', 'authoringCatalogSha256')})
+        catalog_refresh = bool((marker or {}).get('catalogRefresh'))
         if (state.get("state") == "active" and marker is None
                 and all(state.get("developmentTarget", {}).get(key) == value for key, value in requested.items())):
-            return status_unlocked_development(root, state)
+            if catalog_path is not None:
+                command, environment = base(root)
+                observed = _development_runtime_authoring_catalog(command, environment, requested, allow_stale=True)
+                catalog_refresh = any(not value['verified'] for value in observed.values())
+            if not catalog_refresh:
+                return status_unlocked_development(root, state)
         if marker is None:
             if state.get("state") != "active":
                 raise ReplacementError("preserving release requires active source")
@@ -2470,7 +2571,7 @@ def upgrade_preserving_development_release(args):
         builder_changes = requested["builderImage"] != origin.get("builderImage")
         application_changes = requested["applicationImage"] != origin.get("applicationImage")
         operations_changes = requested["operationsImage"] != origin.get("operationsImage")
-        if not any((schema_advances, builder_changes, application_changes, operations_changes)):
+        if not any((schema_advances, builder_changes, application_changes, operations_changes, catalog_refresh)):
             raise ReplacementError("preserving release target does not advance")
         if not schema_advances and requested["launcherSha256"] != origin.get("launcherSha256"):
             raise ReplacementError("same-schema preserving release must retain launcher")
@@ -2549,7 +2650,8 @@ def upgrade_preserving_development_release(args):
                     raise ReplacementError("preserving release protected configuration changed")
         command, environment = base(root)
         if marker is None:
-            status_unlocked_development(root, state, verify_python_secrets=False)
+            status_unlocked_development(root, state, verify_python_secrets=False,
+                verify_authoring_catalog=not catalog_refresh)
             services = _development_fixed_services(command, environment)
             database = compose(command, "ps", "-q", "db", environment=environment)
             try:
@@ -2559,6 +2661,7 @@ def upgrade_preserving_development_release(args):
                 _development_stopped(command, environment, owner.APP_SERVICES)
                 owner.verify_no_active_work(command, environment)
                 marker = {"kind": DEVELOPMENT_RELEASE_UPDATE, "phase": "binding", "request": requested,
+                    "catalogRefresh": catalog_refresh,
                     "fromTarget": origin, "toTarget": target, "fixed": fixed, "services": services,
                     "applications": development_application_inventory(database), "profileTarget": profile,
                     "fromHashes": {name: owner.file_digest(root / name) for name in files}, "toHashes": to_hashes}
@@ -2572,7 +2675,8 @@ def upgrade_preserving_development_release(args):
                     _development_check_bindings(root, unchanged, origin)
                     owner.all_up(command, environment, True)
                     start_browser_gateway(command, environment, True)
-                    status_unlocked_development(root, unchanged, verify_python_secrets=False)
+                    status_unlocked_development(root, unchanged, verify_python_secrets=False,
+                        verify_authoring_catalog=not catalog_refresh)
                 except BaseException:
                     owner.write_json(owner.state_path(root), {**unchanged, "state": "suspended", "verified": False})
                 raise
@@ -2639,8 +2743,14 @@ def upgrade_preserving_development_release(args):
             # Compose dependency traversal can otherwise try to recreate a
             # healthy fixed dependency merely because its historical image
             # object has been pruned from the local image catalogue.
+            if 'authoringCatalogFile' in target:
+                # Compose does not recreate a service merely because a named
+                # secret's host file changed. Refresh only its three consumers.
+                compose(command, 'up', '--no-build', '--no-deps', '--force-recreate',
+                    '-d', 'web', 'router', 'worker', environment=environment)
             owner.all_up(command, environment, True)
             runtime_secrets = _development_runtime_python_secrets(root, command, environment)
+            runtime_catalog = _development_runtime_authoring_catalog(command, environment, target)
             browser = start_browser_gateway(command, environment, True)
             if (_development_fixed_services(command, environment) != marker["services"]
                     or _development_volumes(command, environment) != fixed["volumes"]):
@@ -2652,7 +2762,7 @@ def upgrade_preserving_development_release(args):
                 "applicationImage", "databaseImage", "builderImage", "operationsImage", "expectedSchema")},
                 "state": "active", "verified": True, "developmentTarget": target, "expectedApplications": count,
                 "activationVerification": {**evidence, "browserSession": browser, "launcher": launcher_result,
-                    "pythonSecretBindings": runtime_secrets}}
+                    "pythonSecretBindings": runtime_secrets, "pythonAuthoringCatalog": runtime_catalog}}
             completed.pop("activeUpgrade", None)
             try:
                 owner.write_json(owner.state_path(root), completed)
@@ -2793,7 +2903,7 @@ def upgrade_development_release(args) -> dict:
             raise
 
 
-def status_unlocked_development(root, state, *, verify_python_secrets=True) -> dict:
+def status_unlocked_development(root, state, *, verify_python_secrets=True, verify_authoring_catalog=True) -> dict:
     command, environment = base(root)
     target = state["developmentTarget"]
     _development_check_bindings(root, state, target)
@@ -2803,12 +2913,14 @@ def status_unlocked_development(root, state, *, verify_python_secrets=True) -> d
     launcher = verify_development_launcher(root, state, target, command, environment)
     runtime_secrets = _development_runtime_python_secrets(root, command, environment,
         allow_stale_profile=not verify_python_secrets)
+    runtime_catalog = _development_runtime_authoring_catalog(command, environment, target,
+        allow_stale=not verify_authoring_catalog)
     evidence = owner.verify_generation(command, environment, target["applicationImage"],
         target["databaseImage"], target["expectedSchema"], count, public=True)
-    return {**state, "verified": all(value["verified"] for value in runtime_secrets.values()),
+    return {**state, "verified": all(value["verified"] for value in (*runtime_secrets.values(), *runtime_catalog.values())),
             "observedApplications": count,
             "activationVerification": {**evidence, "identity": identity, "launcher": launcher,
-                "pythonSecretBindings": runtime_secrets}}
+                "pythonSecretBindings": runtime_secrets, "pythonAuthoringCatalog": runtime_catalog}}
 
 
 def upgrade_active_release(args) -> dict:
@@ -3642,6 +3754,10 @@ def main() -> int:
     parser.add_argument("--application-image")
     parser.add_argument("--preserve-applications", action="store_true",
                         help="forward development schema/image upgrade retaining current applications")
+    parser.add_argument("--python-authoring-catalog", type=Path,
+                        help="prepared SDK inventory catalog to bind with a preserving release")
+    parser.add_argument("--retain-current-launcher", action="store_true",
+                        help="retain the exact installed launcher during a same-schema preserving release")
     parser.add_argument("--database-image")
     parser.add_argument("--expected-schema", type=int)
     parser.add_argument("--project", default=PROJECT)
@@ -3657,6 +3773,9 @@ def main() -> int:
     parser.add_argument("--qualification-evidence", type=Path,
                         help="installed evidence required only to reconcile an already-bound exact image")
     arguments = parser.parse_args()
+    if ((arguments.python_authoring_catalog is not None or arguments.retain_current_launcher)
+            and (arguments.command != 'upgrade-active-release' or not arguments.preserve_applications)):
+        parser.error('catalog/launcher options require upgrade-active-release --preserve-applications')
     try:
         if arguments.command == "prepare":
             result = prepare(arguments)

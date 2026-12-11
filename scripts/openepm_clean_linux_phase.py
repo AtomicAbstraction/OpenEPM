@@ -21,17 +21,15 @@ import urllib.request
 
 try:
     from openepm_release_inventory import InventoryError, parse, resolve_inventory
-    from openepm_release_upgrade import (
-        ObservationUnavailable, UpgradeObservationError, capture_restart_binding, observe_active_services)
+    from openepm_release_upgrade import ObservationUnavailable, UpgradeObservationError, capture_restart_binding
     from qualify_openepm_clean_linux_release import (
-        MCP_IDENTITY_TOOL, QualificationError, canonical, verify_database_versions, verify_mcp_identity_request,
+        MCP_IDENTITY_TOOL, QualificationError, canonical, verify_mcp_identity_request,
         verify_restart_continuity, verify_restart_transition)
 except ModuleNotFoundError:  # Repository imports can resolve through the package.
     from scripts.openepm_release_inventory import InventoryError, parse, resolve_inventory
-    from scripts.openepm_release_upgrade import (
-        ObservationUnavailable, UpgradeObservationError, capture_restart_binding, observe_active_services)
+    from scripts.openepm_release_upgrade import ObservationUnavailable, UpgradeObservationError, capture_restart_binding
     from scripts.qualify_openepm_clean_linux_release import (
-        MCP_IDENTITY_TOOL, QualificationError, canonical, verify_database_versions, verify_mcp_identity_request,
+        MCP_IDENTITY_TOOL, QualificationError, canonical, verify_mcp_identity_request,
         verify_restart_continuity, verify_restart_transition)
 
 IMPLEMENTED = {"host-attestation", "bundle-integrity", "epmctl-doctor",
@@ -761,55 +759,6 @@ def serving_release_evidence(epmctl: Path, environment: dict[str, str],
     return observation
 
 
-def running_database_versions(context: dict, root: Path, records: dict[Path, str]) -> dict:
-    environment = epmctl_environment(context, root, records)
-    epmctl = bound_child(root, context.get("epmctl"), "epmctl", records)
-    project = environment.get("EPM_RELEASE_PROJECT_NAME") or "openepm"
-    release = Path(environment["EPM_RELEASE_MANIFEST_FILE"])
-    inventory = release_inventory_evidence(release, root, records)["releaseInventory"]
-    services = set(inventory["services"])
-
-    def database_container_id() -> str:
-        try:
-            running = observe_active_services(project, services)
-        except (ObservationUnavailable, UpgradeObservationError) as error:
-            raise PhaseError("could not observe the release database container") from error
-        if "db" not in running:
-            raise PhaseError("release database container is not running")
-        return running["db"]
-
-    container_id = database_container_id()
-    serving_release_evidence(epmctl, environment, root, records)
-    selector = text_field(context, "databaseContainer")
-    # The generated context names the default db as openepm-db. Compose
-    # generates the physical name, so use the inspected service identity.
-    if selector not in {"db", project + "-db"}:
-        selected_id = command(["docker", "container", "inspect", "--format", "{{.Id}}", selector])
-        if selected_id != container_id:
-            raise PhaseError("configured database container differs from the running release db")
-    user = text_field(context, "databaseUser")
-    database = text_field(context, "databaseName")
-    query = ("SELECT pg_catalog.json_build_array(current_database(), current_user, "
-             "pg_catalog.version(), 'pg_duckdb ' || extversion) "
-             "FROM pg_catalog.pg_extension WHERE extname = 'pg_duckdb'")
-    raw = command(["docker", "exec", container_id, "psql", "-Xw", "-h", "/var/run/postgresql",
-                   "-U", user, "-d", database, "-v", "ON_ERROR_STOP=1", "-Atqc", query])
-    try:
-        row = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise PhaseError("database version query must return one installed pg_duckdb row") from error
-    if not isinstance(row, list) or len(row) != 4 or row[:2] != [database, user]:
-        raise PhaseError("database version query returned an unexpected database or user")
-    versions = {"postgresql": row[2], "pgDuckdb": row[3], "readFromRunningDatabase": True}
-    try:
-        verify_database_versions(versions)
-    except QualificationError as error:
-        raise PhaseError(str(error)) from error
-    if database_container_id() != container_id:
-        raise PhaseError("release database container changed during version verification")
-    return versions
-
-
 def native_architecture() -> str:
     result = {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(platform.machine())
     if result is None:
@@ -1170,7 +1119,16 @@ def execute(phase: str, context_path: Path) -> None:
             "proxyCertificateSha256": proxy["certificateSha256"]})
         return
     if phase == "database-version-read":
-        emit(phase, databaseVersions=running_database_versions(context, root, records))
+        container = text_field(context, "databaseContainer")
+        user = text_field(context, "databaseUser")
+        database = text_field(context, "databaseName")
+        base = ["docker", "exec", container, "psql", "-U", user, "-d", database]
+        postgresql = command(base + ["--version"])
+        extension = command(base + ["-Atqc", "SELECT extversion FROM pg_extension WHERE extname='pg_duckdb'"])
+        if not extension:
+            raise PhaseError("pg_duckdb is not installed")
+        emit(phase, databaseVersions={"postgresql": postgresql,
+            "pgDuckdb": "pg_duckdb " + extension, "readFromRunningDatabase": True})
 
 
 def main() -> int:

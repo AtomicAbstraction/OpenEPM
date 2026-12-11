@@ -64,6 +64,10 @@ def metadata_failure(error: Exception):
     if (error.code, error.kind) == ("AUTHORING_METADATA_CONTEXT_UNAVAILABLE", "context"):
         return (error.code, "The authorized application metadata snapshot is unavailable or stale.",
                 "Refresh the application metadata and start a new validation build.")
+    if (error.code, error.kind) == ("NUMERIC_TRANSFORM_SELECTOR_UNSUPPORTED", "selection"):
+        return (error.code, "This selection method cannot be used by cube.select(...).set(...).",
+                "Select individual members with member(), or use children(), descendants() or leaves() from a built hierarchy. "
+                "Use native or combined selections in member lists, views or calculated members.")
     return None
 
 

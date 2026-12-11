@@ -40,30 +40,6 @@
   "remaining": [],
   "nonAuthoritativeControls": [
     {
-      "file": "EffectiveApplicationAccess.tsx",
-      "reason": "Search and pagination inspect a person's access in one application."
-    },
-    {
-      "file": "ResourceAccessRoster.tsx",
-      "reason": "Resource selection requests an authorized review of people and granting paths."
-    },
-    {
-      "file": "CoordinateAccessExplanation.tsx",
-      "reason": "Subject, action and coordinate select a read-only access explanation."
-    },
-    {
-      "file": "WorkspaceAccessReview.tsx",
-      "reason": "Person search and workspace-administrator filters request authorized reports."
-    },
-    {
-      "file": "SavedViewScopePicker.tsx",
-      "reason": "The picker returns an eligible saved-view reference to the role and scope editor. AuthorizationAssignments owns the reviewed change."
-    },
-    {
-      "file": "StarterRoleTemplates.tsx",
-      "reason": "Selecting a platform template proposes an adoption to the registered authorization editor, which owns the reviewed change and outcome."
-    },
-    {
       "file": "GlobalPanels.tsx",
       "reason": "Global search and task filters do not create a business or configuration draft."
     },
@@ -102,24 +78,33 @@
     {
       "file": "WorkedMemberAttribute.tsx",
       "reason": "The dimension and member selections request a worked read of the current attribute and its source. No attribute value or member definition is drafted or saved."
+    },
+    {
+      "file": "WorkspaceAccessReview.tsx",
+      "reason": "Workspace people and application searches are authorized read-only reviews. Search and paging controls create no business draft or access change."
+    },
+    {
+      "file": "EffectiveApplicationAccess.tsx",
+      "reason": "Search and pagination inspect a person's access in one application."
+    },
+    {
+      "file": "ResourceAccessRoster.tsx",
+      "reason": "Resource selection requests an authorized review of people and granting paths."
+    },
+    {
+      "file": "CoordinateAccessExplanation.tsx",
+      "reason": "Subject, action and coordinate select a read-only access explanation."
+    },
+    {
+      "file": "SavedViewScopePicker.tsx",
+      "reason": "The picker returns an eligible saved-view reference to the role and scope editor. AuthorizationAssignments owns the reviewed change."
+    },
+    {
+      "file": "StarterRoleTemplates.tsx",
+      "reason": "Selecting a platform template proposes an adoption to the registered authorization editor, which owns the reviewed change and outcome."
     }
   ],
   "sharedControls": [
-    {
-      "file": "AuthorizationDefinitions.tsx",
-      "draftOwners": ["AuthorizationAssignments.tsx"],
-      "reason": "Role and scope edits mark the common authorization draft dirty. The parent editor owns review, commit, recovery and the navigation guard."
-    },
-    {
-      "file": "BootstrapGroupPicker.tsx",
-      "draftOwners": ["Applications.tsx"],
-      "reason": "Selects an eligible group from the governed workspace read. The application creator owns and reviews the resulting creation draft."
-    },
-    {
-      "file": "ExactScopeSelector.tsx",
-      "draftOwners": ["BuildSchedules.tsx", "DataExport.tsx", "DataLoad.tsx", "PlanningPolicies.tsx"],
-      "reason": "Shared authorized dimension/member scope editor. Build Schedules, Data Export, Data Load and Planning Policies own the exact submitted scope and register the unsaved workflow; this control only returns a typed scalar member map and never persists or submits independently."
-    },
     {
       "file": "ParameterFields.tsx",
       "draftOwners": [
@@ -134,8 +119,34 @@
     },
     {
       "file": "WorkflowStarter.tsx",
-      "draftOwners": ["GenericWorkflow.tsx"],
+      "draftOwners": [
+        "GenericWorkflow.tsx"
+      ],
       "reason": "Selects a published definition and shows its current review. GenericWorkflow owns confirmation, admission and the registered signed start request, including recovery after interruption."
+    },
+    {
+      "file": "BootstrapGroupPicker.tsx",
+      "draftOwners": [
+        "Applications.tsx"
+      ],
+      "reason": "Selects the initial application administrator group. Applications owns the creation draft, exact reviewed request and recovery; this picker does not submit or persist independently."
+    },
+    {
+      "file": "AuthorizationDefinitions.tsx",
+      "draftOwners": [
+        "AuthorizationAssignments.tsx"
+      ],
+      "reason": "Role and scope edits mark the common authorization draft dirty. The parent editor owns review, commit, recovery and the navigation guard."
+    },
+    {
+      "file": "ExactScopeSelector.tsx",
+      "draftOwners": [
+        "BuildSchedules.tsx",
+        "DataExport.tsx",
+        "DataLoad.tsx",
+        "PlanningPolicies.tsx"
+      ],
+      "reason": "Shared authorized dimension/member scope editor. Build Schedules, Data Export, Data Load and Planning Policies own the exact submitted scope and register the unsaved workflow; this control only returns a typed scalar member map and never persists or submits independently."
     }
   ]
 }

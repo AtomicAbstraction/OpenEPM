@@ -32,6 +32,7 @@ ACTION_SCOPE_KINDS = {
     'rules.test': ('entire_application',),
     'rules.publish': ('entire_application',),
     'rules.run': ('entire_application',),
+    'python.environment.manage': ('entire_application',),
     'planning.policy.draft': ('entire_application',),
     'planning.policy.activate': ('entire_application',),
     'views.read': ('entire_application', 'exact_object'),
@@ -61,13 +62,16 @@ PROGRAM_ACTIONS = {
     'cube.write.policy.activate': 'planning.policy.activate',
     'cube.write.policy.deactivate': 'planning.policy.activate',
     'facts.cube.scan': 'facts.read',
+    'facts.cell.editability.read': 'facts.read',
     'facts.cube.aggregate.request': 'facts.read',
     'facts.cube.aggregate.read': 'facts.read',
     'facts.cube.aggregate.cancel': 'facts.read',
     'metadata.dimension.list': 'metadata.browse',
     'metadata.dimension.resolve': 'metadata.browse',
+    'metadata.authoring.context': 'metadata.browse',
     'metadata.member.list': 'metadata.browse',
     'metadata.member.resolve': 'metadata.browse',
+    'metadata.classification.list': 'metadata.classify',
     'metadata.dimension.create': 'metadata.structure.create',
     'metadata.member.create': 'metadata.structure.create',
     'metadata.security-tag.list': 'metadata.classify',
@@ -89,7 +93,9 @@ PROGRAM_ACTIONS = {
     'python.program.read': 'rules.inspect',
     'python.program.list': 'rules.inspect',
     'python.program.save': 'rules.design',
-    'python.environment.list': 'rules.design',
+    'python.environment.profile.list': 'python.environment.manage',
+    'python.environment.read': 'python.environment.manage',
+    'python.environment.register': 'python.environment.manage',
 }
 
 # Every clause must be satisfied. The actions in one clause are alternatives.
@@ -102,15 +108,18 @@ GROUP_SOURCE_IMPORT_FUNCTIONS = frozenset({
     'facts.source.preview', 'facts.source.publish', 'facts.source.cancel', 'facts.source.staging.read',
 })
 GROUP_EXPORT_FUNCTIONS = frozenset({
+    'facts.line-detail.list',
     'facts.export.page', 'facts.transfer.export.request', 'facts.transfer.export.read',
     'facts.transfer.export.cancel', 'facts.transfer.export.manifest.read',
     'facts.transfer.export.manifest.list', 'facts.transfer.export.payload.page',
 })
 COMPOSITE_ACTIONS = {
+    'python.environment.list': (('rules.design', 'python.environment.manage'),),
+    'python.environment.authoring.read': (('rules.design', 'python.environment.manage'),),
     **dict.fromkeys(('cube.write.policy.read', 'cube.write.policy.list',
                      'application.operation.receipt.read'), _POLICY_MANAGEMENT),
     **dict.fromkeys(('application.rule.list', 'application.rule.read',
-                     'application.rule.run', 'application.rule.run.read'),
+                     'application.rule.run', 'application.rule.run.read', 'application.rule.run.list'),
                     (('rules.run',), ('facts.read',), ('facts.write',))),
     'python.program.test': (('rules.test',), ('facts.read',), ('facts.write',)),
     'python.program.activate': (('rules.test',), ('rules.publish',), ('facts.read',), ('facts.write',)),

@@ -1,4 +1,37 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { csvRejectionTarget } from "./source-csv-diagnostic";
+import {
+  sha256,
+  canonicalJson,
+  object,
+  exampleImportCsv,
+  prepareCsvSource,
+  type CsvSourceSummary,
+  type CsvCorrectionDraft,
+  newCsvCorrection,
+} from "./import-source";
+import {
+  prepareImportFile,
+  prepareImportPlan,
+  correctImportSource,
+  importSourceText,
+  prepareImportSourceEditor,
+} from "./import-preparation";
+export {
+  csvChunks,
+  csvRowCount,
+  stagingCsvChunks,
+  correctedCsvRemainder,
+  prepareCsvSource,
+  exportBundleToCsv,
+} from "./import-source";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ApiError,
   prepareAdmittedProgramEffect,
@@ -13,23 +46,33 @@ import {
   collectCapabilityDimensions,
   type MetadataDimension,
 } from "./metadata-data";
+import { ImportCorrectionEditor } from "./ImportCorrectionEditor";
+import { ImportRecovery, csvCorrectionMessage } from "./ImportRecovery";
+import { ImportDiagnostics } from "./ImportDiagnostics";
+import { ImportExecutionOutcome } from "./ImportExecutionOutcome";
 import { ReceiptInspector } from "./ReceiptInspector";
+import { focusWhenInteractive } from "./MetadataReceiptRecovery";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { usePreservedDraft } from "./unsaved-work";
 import { ExactScopeSelector, serializedExactScope } from "./ExactScopeSelector";
+import { TransferScope } from "./TransferScope";
 import { transferAction } from "./data-transfer-action";
 import {
   ImportChangeReview,
   validateImportReview,
   type ImportReview,
 } from "./ImportChangeReview";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
 import "./data-workspaces.css";
+import "./import-workspace.css";
 
 type PreparedInput = {
-  text: string;
+  text: string | Blob;
   bytes: number;
   digest: string;
   name: string;
+  summary?: CsvSourceSummary;
+  sourceLimitBytes?: number;
   emptyReplacementDimensions?: string[];
   sourceBundle?: {
     artifactId: string;
@@ -38,15 +81,6 @@ type PreparedInput = {
     payloadDigest: string;
     chunkCount: number;
   };
-};
-
-type Diagnostic = {
-  severity: string;
-  code: string;
-  rowIndex?: number | null;
-  field?: string | null;
-  coordinate?: Record<string, string> | null;
-  message: string;
 };
 
 type StagingAttempt = {
@@ -70,11 +104,12 @@ type StagingAttempt = {
   inputRejection?: {
     code: string;
     packet: AdmittedEffectPacket;
-    correctionText: string;
+    correction: CsvCorrectionDraft;
   };
 };
 
 type ImportState = {
+  sourceEdit: CsvCorrectionDraft | null;
   staging: StagingAttempt | null;
   review: ImportReview | null;
   publicationUncertain: boolean;
@@ -91,7 +126,7 @@ type ImportState = {
   warningCount: number;
   requestId: string;
   status: string;
-  retryPending: boolean;
+  executionErrorCode: string | null;
   committedRevision: number | null;
   receiptId: string;
 };
@@ -104,14 +139,15 @@ type ImportIntentKeys = {
 };
 
 const importActivityMessages = {
-  stage: "Staging CSV…",
+  stage: "Validating input…",
   reconcileStage: "Checking the original staging step…",
   correct: "Reviewing corrected CSV…",
+  openSource: "Opening source rows…",
+  prepareSource: "Preparing edited source…",
   preview: "Checking exact import changes…",
-  publish: "Submitting publication request…",
+  publish: "Submitting import…",
   reconcilePublication: "Checking the original publication…",
   status: "Checking publication status…",
-  diagnostics: "Reading validation diagnostics…",
 };
 type StagingControl = "reconcile" | "continue" | "correct";
 
@@ -124,6 +160,7 @@ export function newImportIntentKeys(): ImportIntentKeys {
 }
 
 const EMPTY_STATE: ImportState = {
+  sourceEdit: null,
   staging: null,
   review: null,
   publicationUncertain: false,
@@ -140,7 +177,7 @@ const EMPTY_STATE: ImportState = {
   warningCount: 0,
   requestId: "",
   status: "",
-  retryPending: false,
+  executionErrorCode: null,
   committedRevision: null,
   receiptId: "",
 };
@@ -178,590 +215,8 @@ export const sourceProgramBody = (
   program: { languageVersion: 2, function: functionName, arguments: args },
 });
 
-async function sha256(text: string) {
-  const bytes = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest))
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function compareUnicodeCodePoints(left: string, right: string): number {
-  // Native export identities use Python's Unicode code-point key ordering.
-  // Locale collation and JavaScript's UTF-16 ordering both produce different
-  // hashed bytes for valid dimension IDs; neither may define a checksum.
-  const a = Array.from(left, (character) => character.codePointAt(0)!);
-  const b = Array.from(right, (character) => character.codePointAt(0)!);
-  for (let index = 0; index < Math.min(a.length, b.length); index += 1) {
-    if (a[index] !== b[index]) return a[index] - b[index];
-  }
-  return a.length - b.length;
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  return `{${Object.entries(value as Record<string, unknown>)
-    .sort(([left], [right]) => compareUnicodeCodePoints(left, right))
-    .map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`)
-    .join(",")}}`;
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export async function exportBundleToCsv(text: string): Promise<{
-  csv: string;
-  artifactId: string;
-  bundleDigest: string;
-  manifestDigest: string;
-  payloadDigest: string;
-  chunkCount: number;
-  rowCount: number;
-}> {
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new Error("Export bundle must be valid JSON.");
-  }
-  if (
-    !object(value) ||
-    value.contractVersion !== "openepm-export-download-v1" ||
-    typeof value.artifactId !== "string" ||
-    !/^[0-9a-f]{32}$/.test(value.artifactId) ||
-    !object(value.manifest) ||
-    !Array.isArray(value.chunks) ||
-    !Number.isInteger(value.chunkCount) ||
-    value.chunkCount !== value.chunks.length ||
-    value.chunks.length < 1
-  )
-    throw new Error("Export bundle envelope is incomplete or invalid.");
-  const artifactId = value.artifactId;
-  const manifest = value.manifest;
-  const claimedManifestDigest = manifest.manifestDigest;
-  const unsignedManifest = { ...manifest };
-  delete unsignedManifest.manifestDigest;
-  if (
-    manifest.contractVersion !== "openepm-complete-export-manifest-v2" ||
-    manifest.status !== "complete" ||
-    typeof claimedManifestDigest !== "string" ||
-    !/^[0-9a-f]{64}$/.test(claimedManifestDigest) ||
-    (await sha256(canonicalJson(unsignedManifest))) !== claimedManifestDigest ||
-    !Number.isInteger(manifest.pageCount) ||
-    !Number.isInteger(manifest.totalRowCount) ||
-    !Number.isInteger(manifest.totalRowBytes) ||
-    !object(manifest.scope) ||
-    typeof manifest.scope.workspaceId !== "string" ||
-    typeof manifest.scope.applicationId !== "string" ||
-    !Number.isInteger(manifest.snapshotRevision) ||
-    !Number.isInteger(manifest.metadataRevision) ||
-    !Number.isInteger(manifest.securityRevision) ||
-    !Array.isArray(manifest.pages) ||
-    manifest.pages.length !== manifest.pageCount ||
-    !object(manifest.typeCounts)
-  )
-    throw new Error("Export bundle manifest is incomplete or invalid.");
-  let manifestDigest = "";
-  let payloadDigest = "";
-  let priorSource = "";
-  let expectedPageIndex = 0;
-  let expectedChunkIndex = 0;
-  let pageRows: unknown[] = [];
-  let axes: string[] | null = null;
-  const rows: Array<{
-    members: Record<string, string>;
-    literalType: string;
-    value: string;
-    sourceRef: string;
-  }> = [];
-  for (const [ordinal, wrapper] of value.chunks.entries()) {
-    if (
-      !object(wrapper) ||
-      wrapper.artifactId !== artifactId ||
-      wrapper.ordinal !== ordinal ||
-      wrapper.hasMore !== ordinal < value.chunks.length - 1 ||
-      typeof wrapper.manifestDigest !== "string" ||
-      typeof wrapper.payloadDigest !== "string" ||
-      !/^[0-9a-f]{64}$/.test(wrapper.manifestDigest) ||
-      !/^[0-9a-f]{64}$/.test(wrapper.payloadDigest) ||
-      !object(wrapper.chunk)
-    )
-      throw new Error("Export bundle chunk sequence is invalid.");
-    manifestDigest ||= wrapper.manifestDigest;
-    payloadDigest ||= wrapper.payloadDigest;
-    if (
-      wrapper.manifestDigest !== manifestDigest ||
-      wrapper.payloadDigest !== payloadDigest
-    )
-      throw new Error("Export bundle identity changes between chunks.");
-    const chunk = wrapper.chunk;
-    const claimedDigest = chunk.chunkDigest;
-    const expectedChunkFields = [
-      "artifactId",
-      "chunkDigest",
-      "chunkIndex",
-      "ciphertextRef",
-      "contractVersion",
-      "finalChunkForPage",
-      "firstKey",
-      "lastKey",
-      "manifestDigest",
-      "pageContentDigest",
-      "pageEntryDigest",
-      "pageIndex",
-      "rowBytes",
-      "rowCount",
-      "rows",
-      "typeCounts",
-    ];
-    if (
-      Object.keys(chunk).sort().join("\0") !== expectedChunkFields.join("\0") ||
-      chunk.contractVersion !== "openepm-export-payload-v2" ||
-      chunk.artifactId !== artifactId ||
-      chunk.manifestDigest !== manifestDigest ||
-      chunk.pageIndex !== expectedPageIndex ||
-      chunk.chunkIndex !== expectedChunkIndex ||
-      typeof chunk.finalChunkForPage !== "boolean" ||
-      typeof claimedDigest !== "string" ||
-      !/^[0-9a-f]{64}$/.test(claimedDigest) ||
-      !Array.isArray(chunk.rows) ||
-      chunk.rowCount !== chunk.rows.length
-    )
-      throw new Error("Export bundle payload chunk is invalid.");
-    const unsigned = { ...chunk };
-    delete unsigned.chunkDigest;
-    if ((await sha256(canonicalJson(unsigned))) !== claimedDigest)
-      throw new Error("Export bundle payload digest does not match.");
-    const rowBytes = new TextEncoder().encode(canonicalJson(chunk.rows)).length;
-    const typeCounts = { amount: 0, text: 0, lineDetail: 0 };
-    for (const row of chunk.rows) {
-      const kind = object(row) && object(row.value) ? row.value.type : null;
-      if (kind === "AmountLiteral") typeCounts.amount += 1;
-      else if (kind === "TextLiteral") typeCounts.text += 1;
-      else if (kind === "LineDetailLiteral") typeCounts.lineDetail += 1;
-    }
-    const firstKey = chunk.rows.length
-      ? String((chunk.rows[0] as Record<string, unknown>).sourceRef).slice(7)
-      : null;
-    const lastKey = chunk.rows.length
-      ? String((chunk.rows.at(-1) as Record<string, unknown>).sourceRef).slice(
-          7,
-        )
-      : null;
-    if (
-      chunk.rowBytes !== rowBytes ||
-      canonicalJson(chunk.typeCounts) !== canonicalJson(typeCounts) ||
-      chunk.firstKey !== firstKey ||
-      chunk.lastKey !== lastKey
-    )
-      throw new Error("Export bundle payload completeness check failed.");
-    for (const row of chunk.rows) {
-      if (
-        !object(row) ||
-        !object(row.members) ||
-        !object(row.value) ||
-        typeof row.sourceRef !== "string" ||
-        !/^export:[0-9a-f]{64}$/.test(row.sourceRef) ||
-        row.sourceRef <= priorSource ||
-        Object.keys(row.members).length < 1 ||
-        Object.values(row.members).some(
-          (member) => typeof member !== "string" || !member,
-        )
-      )
-        throw new Error("Export bundle contains an invalid or unordered row.");
-      priorSource = row.sourceRef;
-      const rowAxes = Object.keys(row.members).sort();
-      axes ||= rowAxes;
-      if (rowAxes.join("\0") !== axes.join("\0"))
-        throw new Error("Export bundle row dimensions are inconsistent.");
-      const literal = row.value;
-      let literalValue: string;
-      if (
-        literal.type === "AmountLiteral" &&
-        typeof literal.decimal === "string"
-      )
-        literalValue = literal.decimal;
-      else if (
-        literal.type === "TextLiteral" &&
-        typeof literal.text === "string"
-      )
-        literalValue = literal.text;
-      else if (
-        literal.type === "LineDetailLiteral" &&
-        Array.isArray(literal.items) &&
-        literal.items.every(
-          (item) =>
-            object(item) &&
-            Object.keys(item).sort().join("\0") === "decimal\0description" &&
-            typeof item.description === "string" &&
-            typeof item.decimal === "string",
-        )
-      )
-        literalValue = canonicalJson(literal.items);
-      else throw new Error("Export bundle contains an unsupported literal.");
-      rows.push({
-        members: row.members as Record<string, string>,
-        literalType: String(literal.type),
-        value: literalValue,
-        sourceRef: row.sourceRef,
-      });
-    }
-    pageRows.push(...chunk.rows);
-    if (chunk.finalChunkForPage) {
-      const entry = manifest.pages[expectedPageIndex];
-      const firstPageKey = pageRows.length
-        ? String((pageRows[0] as Record<string, unknown>).sourceRef).slice(7)
-        : null;
-      const lastPageKey = pageRows.length
-        ? String((pageRows.at(-1) as Record<string, unknown>).sourceRef).slice(
-            7,
-          )
-        : null;
-      if (
-        !object(entry) ||
-        entry.pageIndex !== expectedPageIndex ||
-        entry.hasMore !== expectedPageIndex < manifest.pages.length - 1 ||
-        entry.contentDigest !== chunk.pageContentDigest ||
-        (await sha256(canonicalJson(entry))) !== chunk.pageEntryDigest ||
-        entry.rowCount !== pageRows.length ||
-        entry.firstKey !== firstPageKey ||
-        entry.lastKey !== lastPageKey ||
-        entry.rowBytes !==
-          new TextEncoder().encode(canonicalJson(pageRows)).length ||
-        canonicalJson(entry.typeCounts) !==
-          canonicalJson(
-            pageRows.reduce<{
-              amount: number;
-              text: number;
-              lineDetail: number;
-            }>(
-              (counts, item) => {
-                const kind =
-                  object(item) && object(item.value) ? item.value.type : null;
-                if (kind === "AmountLiteral") counts.amount += 1;
-                else if (kind === "TextLiteral") counts.text += 1;
-                else if (kind === "LineDetailLiteral") counts.lineDetail += 1;
-                return counts;
-              },
-              { amount: 0, text: 0, lineDetail: 0 },
-            ),
-          )
-      )
-        throw new Error("Export bundle page does not match its manifest.");
-      pageRows = [];
-      expectedPageIndex += 1;
-      expectedChunkIndex = 0;
-    } else expectedChunkIndex += 1;
-  }
-  if (expectedChunkIndex !== 0)
-    throw new Error("Export bundle ends before its final page chunk.");
-  const observedTypeCounts = { amount: 0, text: 0, lineDetail: 0 };
-  for (const row of rows) {
-    if (row.literalType === "AmountLiteral") observedTypeCounts.amount += 1;
-    else if (row.literalType === "TextLiteral") observedTypeCounts.text += 1;
-    else observedTypeCounts.lineDetail += 1;
-  }
-  if (
-    manifest.manifestDigest !== manifestDigest ||
-    manifest.pageCount !== expectedPageIndex ||
-    manifest.totalRowCount !== rows.length ||
-    manifest.totalRowBytes !==
-      manifest.pages.reduce(
-        (total: number, page: unknown) =>
-          total +
-          (object(page) && Number.isInteger(page.rowBytes)
-            ? Number(page.rowBytes)
-            : Number.NaN),
-        0,
-      ) ||
-    canonicalJson(manifest.typeCounts) !== canonicalJson(observedTypeCounts)
-  )
-    throw new Error("Export bundle does not match its complete manifest.");
-  const reconstructedPayload = {
-    contractVersion: "openepm-export-payload-v2",
-    status: "complete",
-    artifactId,
-    manifestDigest,
-    scope: manifest.scope,
-    snapshotRevision: manifest.snapshotRevision,
-    metadataRevision: manifest.metadataRevision,
-    securityRevision: manifest.securityRevision,
-    chunkCount: value.chunks.length,
-    rowCount: rows.length,
-    rowBytes: manifest.totalRowBytes,
-    typeCounts: observedTypeCounts,
-    chunks: value.chunks.map(
-      (wrapper) => (wrapper as Record<string, unknown>).chunk,
-    ),
-  };
-  if ((await sha256(canonicalJson(reconstructedPayload))) !== payloadDigest)
-    throw new Error("Export bundle aggregate payload digest does not match.");
-  if (!axes || !rows.length)
-    throw new Error("Export bundle contains no re-importable rows.");
-  const header = [
-    ...axes.map((axis) => `axis.${axis}`),
-    "literalType",
-    "value",
-    "sourceRef",
-  ];
-  const csv = [
-    header.map(encodeCsvCell).join(","),
-    ...rows.map((row) =>
-      [
-        ...axes!.map((axis) => row.members[axis]),
-        row.literalType,
-        row.value,
-        row.sourceRef,
-      ]
-        .map(encodeCsvCell)
-        .join(","),
-    ),
-  ].join("\n");
-  return {
-    csv,
-    artifactId,
-    bundleDigest: await sha256(text),
-    manifestDigest,
-    payloadDigest,
-    chunkCount: value.chunks.length,
-    rowCount: rows.length,
-  };
-}
-
-const MAX_CSV_ROWS_PER_CHUNK = 500;
-const MAX_CSV_CHUNK_BYTES = 4_000_000;
-type CsvChunkEncoding = "raw" | "json";
 const BATCH_ID = /^[0-9a-f]{32}$/;
 const CONTENT_DIGEST = /^[0-9a-f]{64}$/;
-
-function exampleImportCsv(dimensions: string[], numericOnly: boolean): string {
-  const header = [
-    ...dimensions.map((dimension) => `axis.${dimension}`),
-    "literalType",
-    "value",
-    "sourceRef",
-  ]
-    .map(encodeCsvCell)
-    .join(",");
-  const examples = [
-    ["AmountLiteral", "100.00000000", "example-amount"],
-    ["AmountLiteral", "0.00000000", "example-zero"],
-    ...(numericOnly ? [] : [["TextLiteral", "", "example-empty-text"]]),
-  ];
-  return [
-    header,
-    ...examples.map(([kind, value, source], index) =>
-      [
-        ...dimensions.map(() => `ExampleMember${index + 1}`),
-        kind,
-        value,
-        source,
-      ]
-        .map((cell) => (cell === "" ? '\"\"' : encodeCsvCell(cell)))
-        .join(","),
-    ),
-  ].join("\n");
-}
-
-function encodeCsvCell(value: string) {
-  return /[",\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value;
-}
-
-function encodeCsvRecord(record: string[]): string {
-  return record.map(encodeCsvCell).join(",");
-}
-
-function parseCsvRecords(text: string): string[][] {
-  const records: string[][] = [];
-  let record: string[] = [];
-  let field = "";
-  let quoted = false;
-  let afterQuote = false;
-  const pushRecord = () => {
-    record.push(field);
-    records.push(record);
-    record = [];
-    field = "";
-    afterQuote = false;
-  };
-  for (let index = 0; index < text.length; index += 1) {
-    const value = text[index];
-    if (quoted) {
-      if (value === '"') {
-        if (text[index + 1] === '"') {
-          field += '"';
-          index += 1;
-        } else {
-          quoted = false;
-          afterQuote = true;
-        }
-      } else field += value;
-      continue;
-    }
-    if (afterQuote && value !== "," && value !== "\n" && value !== "\r")
-      throw new Error("CSV has characters after a closing quote.");
-    if (value === '"') {
-      if (field) throw new Error("CSV quote must begin a field.");
-      quoted = true;
-    } else if (value === ",") {
-      record.push(field);
-      field = "";
-      afterQuote = false;
-    } else if (value === "\n" || value === "\r") {
-      if (value === "\r" && text[index + 1] === "\n") index += 1;
-      pushRecord();
-    } else field += value;
-  }
-  if (quoted) throw new Error("CSV has an unterminated quoted field.");
-  if (field || record.length) pushRecord();
-  while (records.length && records.at(-1)?.every((value) => value === ""))
-    records.pop();
-  if (records.length < 2)
-    throw new Error("CSV needs a header and at least one data row.");
-  const [header, ...rows] = records;
-  if (rows.some((row) => row.length !== header.length))
-    throw new Error(
-      "Every CSV row must have the same number of columns as the header.",
-    );
-  return records;
-}
-
-export function csvRowCount(text: string): number {
-  return parseCsvRecords(text).length - 1;
-}
-
-export function csvChunks(text: string): string[] {
-  const [header, ...rows] = parseCsvRecords(text);
-  return planCsvChunks(header, rows, "json");
-}
-
-function planCsvChunks(
-  header: string[],
-  rows: string[][],
-  encoding: CsvChunkEncoding,
-): string[] {
-  const encoder = new TextEncoder();
-  const lineBytes = (line: string) =>
-    encoding === "raw"
-      ? encoder.encode(line).length
-      : encoder.encode(JSON.stringify(line)).length - 2;
-  const separatorBytes = encoding === "raw" ? 1 : 2;
-  const headerLine = encodeCsvRecord(header);
-  // Leave room for the program and its recovery reference outside the CSV string.
-  const headerBytes = lineBytes(headerLine);
-  const chunks: string[] = [];
-  let current: string[] = [];
-  let currentBytes = headerBytes;
-  for (const row of rows) {
-    const encoded = encodeCsvRecord(row);
-    const rowBytes = separatorBytes + lineBytes(encoded);
-    if (headerBytes + rowBytes > MAX_CSV_CHUNK_BYTES)
-      throw new Error(
-        "A single CSV record is too large for the bounded upload envelope.",
-      );
-    if (
-      current.length &&
-      (current.length >= MAX_CSV_ROWS_PER_CHUNK ||
-        currentBytes + rowBytes > MAX_CSV_CHUNK_BYTES)
-    ) {
-      chunks.push([headerLine, ...current].join("\n"));
-      current = [];
-      currentBytes = headerBytes;
-    }
-    current.push(encoded);
-    currentBytes += rowBytes;
-  }
-  if (current.length) chunks.push([headerLine, ...current].join("\n"));
-  return chunks;
-}
-
-/** Retain the acknowledged prefix exactly; only unsubmitted rows may change. */
-export function correctedCsvRemainder(
-  original: string,
-  nextChunk: number,
-  correction: string,
-  acknowledgedChunkRows?: number[],
-  encoding: CsvChunkEncoding = "json",
-): { text: string; acknowledgedChunkRows: number[] } {
-  const chunks = stagingCsvChunks(original, acknowledgedChunkRows, encoding);
-  if (
-    !Number.isSafeInteger(nextChunk) ||
-    nextChunk < 0 ||
-    nextChunk >= chunks.length ||
-    (acknowledgedChunkRows !== undefined &&
-      acknowledgedChunkRows.length !== nextChunk)
-  )
-    throw new Error("The original CSV correction boundary is unavailable.");
-  const [header, ...originalRows] = parseCsvRecords(original);
-  const [correctedHeader, ...remaining] = parseCsvRecords(correction);
-  if (nextChunk > 0 && canonicalJson(header) !== canonicalJson(correctedHeader))
-    throw new Error("Keep the original CSV header and coordinate columns.");
-  const prefix = chunks
-    .slice(0, nextChunk)
-    .flatMap((chunk) => parseCsvRecords(chunk).slice(1));
-  const text = [
-    nextChunk === 0 ? correctedHeader : header,
-    ...prefix,
-    ...remaining,
-  ]
-    .map(encodeCsvRecord)
-    .join("\n");
-  if (prefix.length + remaining.length > 100_000)
-    throw new Error("Corrected CSV exceeds the 100,000-row import limit.");
-  if (new TextEncoder().encode(text).length > 8_000_000)
-    throw new Error("Corrected UTF-8 CSV content is limited to 8 MB.");
-  const boundaries = chunks.slice(0, nextChunk).map(csvRowCount);
-  const revised = stagingCsvChunks(text, boundaries);
-  if (
-    chunks.slice(0, nextChunk).some((chunk, index) => revised[index] !== chunk)
-  )
-    throw new Error("Correction must preserve every acknowledged CSV chunk.");
-  if (text === [header, ...originalRows].map(encodeCsvRecord).join("\n"))
-    throw new Error(
-      "Correct the rejected input before reviewing a new request.",
-    );
-  return { text, acknowledgedChunkRows: boundaries };
-}
-
-export function stagingCsvChunks(
-  text: string,
-  acknowledgedChunkRows: number[] = [],
-  encoding: CsvChunkEncoding = "json",
-): string[] {
-  const [header, ...rows] = parseCsvRecords(text);
-  let offset = 0;
-  const chunks: string[] = [];
-  for (const count of acknowledgedChunkRows) {
-    if (
-      !Number.isSafeInteger(count) ||
-      count < 1 ||
-      count > MAX_CSV_ROWS_PER_CHUNK ||
-      offset + count > rows.length
-    )
-      throw new Error("The acknowledged CSV chunk boundaries are unavailable.");
-    const chunk = [header, ...rows.slice(offset, offset + count)]
-      .map(encodeCsvRecord)
-      .join("\n");
-    if (new TextEncoder().encode(chunk).length > MAX_CSV_CHUNK_BYTES)
-      throw new Error(
-        "An acknowledged CSV chunk exceeds the original upload bound.",
-      );
-    chunks.push(chunk);
-    offset += count;
-  }
-  if (offset < rows.length)
-    chunks.push(...planCsvChunks(header, rows.slice(offset), encoding));
-  return chunks;
-}
-
-function csvRemainder(chunks: string[], nextChunk: number): string {
-  const remaining = chunks
-    .slice(nextChunk)
-    .flatMap((chunk, index) => parseCsvRecords(chunk).slice(index ? 1 : 0));
-  return remaining.map(encodeCsvRecord).join("\n");
-}
 
 function csvInputRejected(
   reason: unknown,
@@ -894,37 +349,16 @@ const IMPORT_STATUSES = new Set([
   "Cancelled",
 ]);
 
-type CompletionIdentity = {
-  batchId: string;
-  contentDigest: string;
-  mode: string;
-  setCount: number;
-  clearCount: number;
-  committedRevision?: number | null;
-};
-
-function exactImportReceipt(result: unknown, expected: CompletionIdentity) {
-  if (
-    !object(result) ||
-    result.batchId !== expected.batchId ||
-    result.contentDigest !== expected.contentDigest ||
-    result.mode !== expected.mode ||
-    result.setCount !== expected.setCount ||
-    result.clearCount !== expected.clearCount ||
-    result.changedCount !== expected.setCount + expected.clearCount ||
-    !Number.isSafeInteger(result.committedRevision) ||
-    Number(result.committedRevision) < 1 ||
-    (expected.committedRevision != null &&
-      result.committedRevision !== expected.committedRevision)
-  )
-    throw new Error("INVALID_IMPORT_COMPLETION_RESPONSE");
-  return result;
-}
-
 export function exactImportExecution(
   value: unknown,
-  expected: CompletionIdentity & {
+  expected: {
     requestId?: string;
+    batchId: string;
+    contentDigest: string;
+    mode: string;
+    setCount: number;
+    clearCount: number;
+    committedRevision?: number | null;
     terminalStatus?: string;
   },
 ): ImportExecution {
@@ -941,7 +375,10 @@ export function exactImportExecution(
     Number(value.claimGeneration) < 0 ||
     typeof value.cancelRequested !== "boolean" ||
     (value.duplicate !== undefined && typeof value.duplicate !== "boolean") ||
-    !(value.errorCode === null || typeof value.errorCode === "string")
+    !(
+      value.errorCode === null ||
+      (typeof value.errorCode === "string" && value.errorCode.length <= 200)
+    )
   )
     throw new Error("INVALID_IMPORT_EXECUTION_RESPONSE");
 
@@ -964,8 +401,21 @@ export function exactImportExecution(
     throw new Error("INVALID_IMPORT_EXECUTION_RESPONSE");
 
   if (value.status === "Completed") {
-    exactImportReceipt(value.result, expected);
-    if (value.errorCode !== null)
+    const result = value.result;
+    if (
+      !object(result) ||
+      result.batchId !== expected.batchId ||
+      result.contentDigest !== expected.contentDigest ||
+      result.mode !== expected.mode ||
+      result.setCount !== expected.setCount ||
+      result.clearCount !== expected.clearCount ||
+      result.changedCount !== expected.setCount + expected.clearCount ||
+      !Number.isSafeInteger(result.committedRevision) ||
+      Number(result.committedRevision) < 1 ||
+      (expected.committedRevision != null &&
+        result.committedRevision !== expected.committedRevision) ||
+      value.errorCode !== null
+    )
       throw new Error("INVALID_IMPORT_COMPLETION_RESPONSE");
   } else if (terminal) {
     if (value.result !== null)
@@ -1009,32 +459,98 @@ export function DataLoad({
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
 }) {
-  const grouped =
-    catalog?.applicationAccess.authorizationModel === "group_assignments";
+  const filePreparation = useRef<AbortController | null>(null);
+  const cancelFilePreparation = () => {
+    filePreparation.current?.abort();
+    filePreparation.current = null;
+  };
+  useEffect(
+    () => () => {
+      filePreparation.current?.abort();
+    },
+    [],
+  );
   const [csv, setCsv] = useState("");
   const [prepared, setPrepared] = useState<PreparedInput | null>(null);
-  const [selectedMode, setMode] = useState("merge");
-  const [selectedScopeText, setScopeText] = useState("");
-  const [selectedScopeAll, setScopeAll] = useState(false);
-  const [selectedWarnings, setAllowWarnings] = useState(false);
-  const mode = grouped ? "merge" : selectedMode;
-  const scopeText = grouped ? "" : selectedScopeText;
-  const scopeAll = grouped || selectedScopeAll;
-  const allowWarnings = !grouped && selectedWarnings;
-  const [reviewedStage, setReviewedStage] = useState(false);
-  const [reviewedPublish, setReviewedPublish] = useState(false);
+  const [sourcePreparing, setSourcePreparing] = useState<
+    "file" | "paste" | null
+  >(null);
+  const [mode, setMode] = useState("merge");
+  const [scopeText, setScopeText] = useState("");
+  const [scopeAll, setScopeAll] = useState(false);
+  const [allowWarnings, setAllowWarnings] = useState(false);
+
   const [state, setState] = useState(EMPTY_STATE);
-  const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
   const [intentKeys, setIntentKeys] = useState(newImportIntentKeys);
-  const [activity, setActivity] = useState<
+  const [activity, setActivityState] = useState<
     keyof typeof importActivityMessages | null
   >(null);
+  const activeActivity = useRef<keyof typeof importActivityMessages | null>(
+    null,
+  );
+  const setActivity = useCallback(
+    (next: keyof typeof importActivityMessages | null) => {
+      activeActivity.current = next;
+      setActivityState(next);
+    },
+    [],
+  );
   const busy = activity !== null;
   const [focusedStagingControl, setFocusedStagingControl] =
     useState<StagingControl | null>(null);
+  const stagingFocus = useRef<{
+    pointer: boolean;
+    control: StagingControl | null;
+  }>({
+    pointer: false,
+    control: null,
+  });
+  function rememberStagingFocus(control: StagingControl | null) {
+    stagingFocus.current.control = control;
+    // Focus moves on pointer-down. Retiring the old control now would move
+    // the pressed button before pointer-up and prevent its click.
+    if (!stagingFocus.current.pointer) setFocusedStagingControl(control);
+  }
+  function settleStagingFocus() {
+    stagingFocus.current.pointer = false;
+    setFocusedStagingControl(stagingFocus.current.control);
+  }
+  function clearStagingFocus() {
+    stagingFocus.current = { pointer: false, control: null };
+    setFocusedStagingControl(null);
+  }
   const rejectionDescriptionId = useId();
+  const sourceInput = useRef<HTMLTextAreaElement>(null);
+  const publicationOrigin = useRef<HTMLButtonElement | null>(null);
+  const publicationStatus = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    const origin = publicationOrigin.current;
+    if (!origin || busy || !state.requestId) return;
+    publicationOrigin.current = null;
+    if (
+      document.activeElement === origin ||
+      (!origin.isConnected && document.activeElement === document.body)
+    )
+      return focusWhenInteractive(publicationStatus.current);
+  }, [state.requestId, busy]);
+  const preparationHeading = useRef<HTMLHeadingElement>(null);
+  const focusPreparation = useRef(false);
+  useEffect(() => {
+    if (focusPreparation.current && !state.requestId) {
+      focusPreparation.current = false;
+      preparationHeading.current?.focus();
+    }
+  }, [state.requestId]);
+  const rejectionRequest =
+    state.staging?.inputRejection?.packet.body.idempotencyKey;
   const stageRunning = useRef(false);
+  const automaticPreview = useRef("");
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
+  const stagingContinuation = useRef<HTMLButtonElement>(null);
+  const reviewFocusOrigin = useRef<Element | null>(null);
   const [error, setError] = useState("");
+  const [fileError, setFileError] = useState("");
+  const fileErrorId = useId();
   const [inspectReceipt, setInspectReceipt] = useState(false);
   const [missingStage, setMissingStage] = useState<string | null>(null);
   const [missingPublication, setMissingPublication] = useState<string | null>(
@@ -1045,7 +561,6 @@ export function DataLoad({
     app?.applicationId,
     catalog?.applicationAccess.issuer,
     catalog?.applicationAccess.subjectId,
-    ...(grouped ? ["numeric_merge"] : []),
   ]);
   const appendOperation = catalog?.functions["facts.source.csv.append"];
   const context = JSON.stringify([
@@ -1073,15 +588,16 @@ export function DataLoad({
       priorIdentity.current = identity;
       setCsv("");
       setPrepared(null);
+      setFileError("");
       setMode("merge");
       setScopeText("");
       setScopeAll(false);
       setAllowWarnings(false);
       setInspectReceipt(false);
-      setFocusedStagingControl(null);
+      clearStagingFocus();
+      publicationOrigin.current = null;
       setState(EMPTY_STATE);
       setIntentKeys(newImportIntentKeys());
-      setReviewedStage(false);
     } else {
       setState((current) =>
         current.reviewContext && current.reviewContext !== context
@@ -1096,9 +612,10 @@ export function DataLoad({
           : current,
       );
     }
-    setReviewedPublish(false);
-    setDiagnostics([]);
+
     setError("");
+    cancelFilePreparation();
+    setSourcePreparing(null);
     setActivity(null);
     setMissingPublication(null);
     setMissingStage(null);
@@ -1117,33 +634,56 @@ export function DataLoad({
   ) {
     return {
       ...transferAction(blocked, run),
-      onFocus: () => setFocusedStagingControl(control),
-      onBlur: () => setFocusedStagingControl(null),
+      onFocus: () => rememberStagingFocus(control),
+      onBlur: () => rememberStagingFocus(null),
     };
   }
   const reviewCurrent = state.reviewContext === context;
   const showReview = reviewCurrent && state.review !== null;
+  useEffect(() => {
+    const origin = reviewFocusOrigin.current;
+    if (!origin || busy || !showReview) return;
+    reviewFocusOrigin.current = null;
+    // Enter the completed comparison only while the initiating control still
+    // owns focus. A user who moved elsewhere keeps their position.
+    if (document.activeElement === origin)
+      return focusWhenInteractive(reviewHeading.current);
+  }, [busy, showReview, state.review]);
   const showCounts =
-    showReview ||
-    (!grouped && (state.publicationUncertain || !!state.requestId)) ||
-    (reviewCurrent && !!state.receiptId);
+    showReview || state.publicationUncertain || !!state.requestId;
 
   const sourceGrain = useMemo(() => {
     if (!prepared) return null;
     if (prepared.emptyReplacementDimensions)
       return { dimensions: prepared.emptyReplacementDimensions, types: [] };
-    const [header, ...rows] = parseCsvRecords(prepared.text);
-    const typeColumn = header.indexOf("literalType");
-    const types = new Map<string, number>();
-    for (const row of rows) {
-      const kind = row[typeColumn] || "Missing type";
-      types.set(kind, (types.get(kind) || 0) + 1);
-    }
-    return {
-      dimensions: header
-        .filter((name) => name.startsWith("axis."))
-        .map((name) => name.slice(5)),
-      types: [...types.entries()],
+    return prepared.summary ?? null;
+  }, [prepared]);
+
+  useEffect(() => {
+    // Retained drafts from before summaries were cached still use the same
+    // source; deriving presentation must not synchronously parse during render.
+    if (!prepared || prepared.summary || prepared.emptyReplacementDimensions)
+      return;
+    let current = true;
+    const controller = new AbortController();
+    void prepareImportPlan(prepared.text, [], "json", controller.signal)
+      .then((plan) => {
+        if (current)
+          setPrepared((value) =>
+            value === prepared ? { ...prepared, summary: plan.summary } : value,
+          );
+      })
+      .catch((reason) => {
+        if (current)
+          setError(
+            reason instanceof Error
+              ? reason.message
+              : "Unable to read the prepared input.",
+          );
+      });
+    return () => {
+      current = false;
+      controller.abort();
     };
   }, [prepared]);
 
@@ -1170,7 +710,6 @@ export function DataLoad({
     catalog?.revisions.metadata,
     catalog?.revisions.security,
     canReadDimensions,
-    grouped,
   ]);
   useEffect(() => {
     setScopeDimensions([]);
@@ -1194,7 +733,7 @@ export function DataLoad({
         const dimensions = active.map((row) => row.dimension_id);
         if (!dimensions.length)
           throw new Error("No active fact dimensions are available.");
-        setExample({ context, csv: exampleImportCsv(dimensions, grouped) });
+        setExample({ context, csv: exampleImportCsv(dimensions) });
       })
       .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
@@ -1209,21 +748,10 @@ export function DataLoad({
         });
       });
     return () => controller.abort();
-  }, [
-    exampleContext,
-    app?.workspaceId,
-    app?.applicationId,
-    canReadDimensions,
-    grouped,
-  ]);
+  }, [exampleContext, app?.workspaceId, app?.applicationId, canReadDimensions]);
   const currentExample = example?.context === exampleContext ? example : null;
 
   const functions = catalog?.functions || {};
-  const beginSpec = functions["facts.source.begin"];
-  const numericProfile =
-    object(beginSpec) && beginSpec.sourceImportProfile === "numeric_merge";
-  const supportedInput =
-    !grouped || sourceGrain?.types.every(([kind]) => kind === "AmountLiteral");
   const emptyReplacementDimensions = prepared?.emptyReplacementDimensions;
   const emptyReplacement = Boolean(emptyReplacementDimensions);
   const canStage =
@@ -1231,23 +759,13 @@ export function DataLoad({
       Object.hasOwn(functions, name),
     ) &&
     (emptyReplacement ||
-      (Object.hasOwn(functions, "facts.source.csv.append") &&
-        (grouped
-          ? numericProfile
-          : Object.hasOwn(functions, "facts.source.manifest.attach"))));
+      ["facts.source.csv.append", "facts.source.manifest.attach"].every(
+        (name) => Object.hasOwn(functions, name),
+      ));
   const canPreview = Object.hasOwn(functions, "facts.source.preview");
-  const canPublish = Object.hasOwn(
-    functions,
-    grouped ? "facts.source.publish" : "facts.transfer.import.request",
-  );
+  const canPublish = Object.hasOwn(functions, "facts.transfer.import.request");
   const canRead = Object.hasOwn(functions, "facts.transfer.import.read");
   const canCheckStage = Object.hasOwn(functions, "facts.source.staging.read");
-  const stagingRead = functions["facts.source.staging.read"];
-  const canRecoverOriginal =
-    grouped &&
-    state.publicationUncertain &&
-    object(stagingRead) &&
-    stagingRead.publicationRecovery === "facts.source.publish";
   const stagingPacket = state.staging?.packet;
   const stagingMayHaveRun = Boolean(
     stagingPacket && state.staging?.packetDispatched !== false,
@@ -1259,6 +777,15 @@ export function DataLoad({
   const canReadDiagnostics = Object.hasOwn(
     functions,
     "facts.transfer.import.diagnostics.read",
+  );
+  const diagnosticsBody = useMemo(
+    () =>
+      app
+        ? sourceProgramBody(app, "facts.transfer.import.diagnostics.read", {
+            artifactId: state.artifactId,
+          })
+        : null,
+    [app?.workspaceId, app?.applicationId, state.artifactId],
   );
   const scope = useMemo(() => {
     try {
@@ -1292,47 +819,33 @@ export function DataLoad({
   const unresolvedPublication =
     state.publicationUncertain ||
     Boolean(state.requestId && !terminalPublication);
-  const retainedStaging = Boolean(
-    state.staging && !state.requestId && !state.receiptId,
-  );
+  const retainedStaging = Boolean(state.staging && !state.requestId);
   const inputLocked = busy || unresolvedPublication || retainedStaging;
   const stageReady = Boolean(
-    app &&
-      prepared &&
-      supportedInput &&
-      scopeReady &&
-      canStage &&
-      reviewedStage &&
-      !state.staging,
+    app && prepared && scopeReady && canStage && !state.staging,
   );
   const publishReady = Boolean(
-    (canPublish || canRecoverOriginal) &&
+    !state.sourceEdit &&
+      canPublish &&
       !state.requestId &&
-      !state.receiptId &&
       state.batchId &&
       (state.publicationUncertain
-        ? grouped
-          ? !!state.publicationPacket
-          : missingPublication &&
-            missingPublication === state.publicationPacket?.body.idempotencyKey
+        ? missingPublication &&
+          missingPublication === state.publicationPacket?.body.idempotencyKey
         : reviewCurrent &&
           state.previewToken &&
           state.review &&
           !state.errorCount &&
-          (!state.warningCount || allowWarnings) &&
-          reviewedPublish),
+          (!state.warningCount || allowWarnings)),
   );
   const hasUnpublishedInput = Boolean(
     !state.requestId &&
-      !state.receiptId &&
       (csv ||
         prepared ||
         mode !== "merge" ||
         scopeText ||
-        (selectedScopeAll && !grouped) ||
+        scopeAll ||
         allowWarnings ||
-        reviewedStage ||
-        reviewedPublish ||
         state.batchId ||
         state.previewToken),
   );
@@ -1343,10 +856,8 @@ export function DataLoad({
     scopeText,
     scopeAll,
     allowWarnings,
-    reviewedStage,
-    reviewedPublish,
+
     state,
-    diagnostics,
     intentKeys,
     identity,
   };
@@ -1366,10 +877,10 @@ export function DataLoad({
       setScopeText(draft.scopeText);
       setScopeAll(draft.scopeAll);
       setAllowWarnings(draft.allowWarnings);
-      setReviewedStage(draft.reviewedStage);
+
       // The server preview may expire while away even if cached revisions
       // are unchanged. Restore input, never an unsubmitted approval.
-      setReviewedPublish(false);
+
       setState({
         ...draft.state,
         review: null,
@@ -1378,31 +889,58 @@ export function DataLoad({
           ? draft.state.previewToken
           : "",
       });
-      setDiagnostics([]);
       setIntentKeys(draft.intentKeys);
     },
   );
 
   function resetAfterDraftChange() {
     if (unresolvedPublication || retainedStaging) return;
+    cancelFilePreparation();
     live.current.generation += 1;
     setIntentKeys(newImportIntentKeys());
     setPrepared(null);
-    setReviewedStage(false);
-    setReviewedPublish(false);
+    setFileError("");
+    setSourcePreparing(null);
+
     setState(EMPTY_STATE);
-    setDiagnostics([]);
+  }
+
+  function prepareAnotherImport() {
+    // Only a verified terminal result permits a new intent. Keep the exact
+    // prepared source (including bundle provenance or empty replacement),
+    // but never carry the prior preview, admission or warning choice forward.
+    if (
+      busy ||
+      !canStage ||
+      !prepared ||
+      !state.requestId ||
+      !terminalPublication ||
+      unresolvedPublication ||
+      recovery.lease
+    )
+      return;
+    live.current.generation += 1;
+    statusObserver.stop();
+    setState(EMPTY_STATE);
+    setIntentKeys(newImportIntentKeys());
+    setAllowWarnings(false);
+    setError("");
+    setMissingPublication(null);
+    setMissingStage(null);
+    setInspectReceipt(false);
+    clearStagingFocus();
+    focusPreparation.current = true;
   }
 
   function invalidateTarget() {
     if (unresolvedPublication || retainedStaging) return;
+    cancelFilePreparation();
     live.current.generation += 1;
+    setSourcePreparing(null);
     if (emptyReplacement) setPrepared(null);
     setIntentKeys(newImportIntentKeys());
-    setReviewedStage(false);
-    setReviewedPublish(false);
+
     setState(EMPTY_STATE);
-    setDiagnostics([]);
   }
 
   async function prepareEmptyReplacement() {
@@ -1434,29 +972,28 @@ export function DataLoad({
 
   async function prepare() {
     if (retainedStaging || unresolvedPublication) return;
+    cancelFilePreparation();
     const current = ticket();
     setError("");
-    const bytes = new TextEncoder().encode(csv).length;
-    if (!bytes) return setError("Paste UTF-8 CSV text first.");
-    if (bytes > 8_000_000)
-      return setError("UTF-8 CSV content is limited to 8 MB.");
+    setFileError("");
+    setSourcePreparing("paste");
     try {
-      csvChunks(csv);
-    } catch (reason) {
-      return setError(
-        reason instanceof Error ? reason.message : "CSV is invalid.",
-      );
-    }
-    try {
+      const bytes = new TextEncoder().encode(csv).length;
+      if (!bytes) throw new Error("Paste UTF-8 CSV text first.");
+      if (bytes > 8_000_000)
+        throw new Error("UTF-8 CSV content is limited to 8 MB.");
+      const { summary } = await prepareCsvSource(csv, [], "json", current);
+      if (!current()) return;
       const digest = await sha256(csv);
       if (!current()) return;
-      setPrepared({ text: csv, bytes, digest, name: "pasted.csv" });
-      setReviewedStage(false);
+      setPrepared({ text: csv, bytes, digest, name: "pasted.csv", summary });
     } catch (reason) {
       if (current())
         setError(
           reason instanceof Error ? reason.message : "Unable to prepare CSV",
         );
+    } finally {
+      if (current()) setSourcePreparing(null);
     }
   }
 
@@ -1464,78 +1001,26 @@ export function DataLoad({
     if (!file || retainedStaging || unresolvedPublication) return;
     resetAfterDraftChange();
     const current = ticket();
+    const controller = new AbortController();
+    filePreparation.current = controller;
     setError("");
+    setSourcePreparing("file");
     try {
-      const isBundle =
-        file.name.toLowerCase().endsWith(".json") ||
-        file.type === "application/json";
-      if (grouped && isBundle)
-        return setError("Choose a CSV containing numeric amounts.");
-      const limit = isBundle ? 128 * 1024 * 1024 : 8_000_000;
-      if (file.size > limit)
-        return setError(
-          isBundle
-            ? "Export bundles are limited to 128 MiB in the browser re-import journey."
-            : "CSV files are limited to 8 MB.",
-        );
-      const original = await file.text();
-      if (!current()) return;
-      if (new TextEncoder().encode(original).length > limit)
-        return setError("The UTF-8 source exceeds the browser import limit.");
-      let text = original;
-      let sourceBundle: PreparedInput["sourceBundle"];
-      if (isBundle) {
-        try {
-          const converted = await exportBundleToCsv(original);
-          if (!current()) return;
-          if (converted.rowCount > 100_000)
-            return setError(
-              "Export bundle exceeds the 100,000-row import limit.",
-            );
-          text = converted.csv;
-          sourceBundle = {
-            artifactId: converted.artifactId,
-            bundleDigest: converted.bundleDigest,
-            manifestDigest: converted.manifestDigest,
-            payloadDigest: converted.payloadDigest,
-            chunkCount: converted.chunkCount,
-          };
-        } catch (reason) {
-          if (!current()) return;
-          return setError(
-            reason instanceof Error
-              ? reason.message
-              : "Export bundle is invalid.",
-          );
-        }
-      }
-      const bytes = new TextEncoder().encode(text).length;
-      try {
-        csvChunks(text);
-      } catch (reason) {
-        return setError(
-          reason instanceof Error ? reason.message : "CSV is invalid.",
-        );
-      }
-      const digest = await sha256(text);
+      const input = await prepareImportFile(file, controller.signal);
       if (!current()) return;
       setCsv("");
-      setPrepared({
-        text,
-        bytes,
-        digest,
-        name:
-          file.name.replace(/[\u0000-\u001f\u007f]/g, "_").slice(0, 1000) ||
-          "upload.csv",
-        sourceBundle,
-      });
+      setPrepared(input);
     } catch (reason) {
       if (current())
-        setError(
+        setFileError(
           reason instanceof Error
             ? reason.message
             : "Unable to read source file",
         );
+    } finally {
+      if (filePreparation.current === controller)
+        filePreparation.current = null;
+      if (current()) setSourcePreparing(null);
     }
   }
 
@@ -1546,7 +1031,8 @@ export function DataLoad({
       !scope ||
       busy ||
       stageRunning.current ||
-      unresolvedPublication
+      unresolvedPublication ||
+      state.sourceEdit
     )
       return;
     const original = state.staging;
@@ -1569,6 +1055,8 @@ export function DataLoad({
       return;
     if (action === "inspect" && (!canCheckStage || !original?.packet)) return;
     const isCurrent = ticket();
+    const controller = new AbortController();
+    filePreparation.current = controller;
     const sameIdentity = () =>
       live.current.mounted && live.current.identity === identity;
     stageRunning.current = true;
@@ -1577,6 +1065,7 @@ export function DataLoad({
     setError("");
     let lease = recovery.lease;
     let work = original ? structuredClone(original) : null;
+    let presentedInputRefusal: ApiError | null = null;
     const baseState = {
       ...state,
       review: null,
@@ -1598,15 +1087,11 @@ export function DataLoad({
         {
           ...draftValue,
           state: next,
-          reviewedStage: false,
-          reviewedPublish: false,
         },
         lease,
       );
       if (sameIdentity()) {
         setState(next);
-        setReviewedStage(false);
-        setReviewedPublish(false);
       }
     };
     try {
@@ -1620,18 +1105,6 @@ export function DataLoad({
           applicationId: app.applicationId,
         });
         if (!isCurrent()) return;
-        const activeBegin = current.functions?.["facts.source.begin"];
-        if (
-          (current.applicationAccess?.authorizationModel ===
-            "group_assignments") !==
-            grouped ||
-          (grouped &&
-            (!object(activeBegin) ||
-              activeBegin.sourceImportProfile !== "numeric_merge"))
-        )
-          throw new Error(
-            "Import access changed. Refresh the application before staging.",
-          );
         if (
           ![current.revisions.metadata, current.revisions.data].every(
             (value) => Number.isSafeInteger(value) && value >= 0,
@@ -1661,18 +1134,23 @@ export function DataLoad({
           batch: null,
           packet: null,
         };
-        persist(); // Reserve the reviewed input and original revisions before admission.
+        persist(); // Reserve the input and original revisions before admission.
       }
-      const chunks = emptyReplacement
-        ? []
-        : stagingCsvChunks(
+      const sourcePlan = emptyReplacement
+        ? { chunks: [], rowCounts: [], correctionLayout: undefined }
+        : await prepareImportPlan(
             prepared.text,
             work.acknowledgedChunkRows,
             work.chunkEncoding ?? "raw",
+            controller.signal,
           );
+      if (!isCurrent()) return;
+      if (!emptyReplacement && !sourcePlan.correctionLayout)
+        throw new Error("The CSV correction layout is unavailable.");
+      const chunks = sourcePlan.chunks;
       let cumulativeRows = 0;
-      const expectedRowsByChunk = chunks.map((chunk) => {
-        cumulativeRows += csvRowCount(chunk);
+      const expectedRowsByChunk = sourcePlan.rowCounts.map((count) => {
+        cumulativeRows += count;
         return cumulativeRows;
       });
       const schemaVersion = prepared.sourceBundle
@@ -1705,7 +1183,7 @@ export function DataLoad({
             args = {
               batchId: work.batch!.batchId,
               chunkIndex: work.nextChunk,
-              csvText: chunks[work.nextChunk],
+              csvText: await importSourceText(chunks[work.nextChunk]),
             };
           } else if (work.step === "seal") {
             fn = "facts.source.seal";
@@ -1734,6 +1212,7 @@ export function DataLoad({
               contentDigest: work.batch!.contentDigest,
             };
           }
+          if (!isCurrent()) return;
           const packet = await prepareAdmittedProgramEffect(
             "/api/source-load",
             sourceProgramBody(app, fn, args, true),
@@ -1798,14 +1277,27 @@ export function DataLoad({
             work.step === "append" &&
             csvInputRejected(reason, functions["facts.source.csv.append"])
           ) {
+            // The layout was computed before dispatch. A declared refusal can
+            // be retained immediately without reading or duplicating its source.
             work.inputRejection = {
               code: reason.code,
               packet: work.packet,
-              correctionText: csvRemainder(chunks, work.nextChunk),
+              correction: newCsvCorrection(
+                sourcePlan.correctionLayout!,
+                work.nextChunk,
+                csvRejectionTarget(
+                  reason,
+                  work.nextChunk,
+                  sourcePlan.correctionLayout!,
+                ),
+              ),
             };
             work.packet = null;
             work.packetDispatched = false;
             persist();
+            // The retained correction workspace presents this refusal once.
+            // A retention failure must still use the ordinary error path.
+            presentedInputRefusal = reason;
           }
           throw reason;
         }
@@ -1838,9 +1330,10 @@ export function DataLoad({
             if (progress.rowCount !== expectedRowsByChunk[work.nextChunk])
               throw new Error("INVALID_SOURCE_BATCH_PROGRESS");
             work.nextChunk += 1;
-            work.acknowledgedChunkRows = chunks
-              .slice(0, work.nextChunk)
-              .map(csvRowCount);
+            work.acknowledgedChunkRows = sourcePlan.rowCounts.slice(
+              0,
+              work.nextChunk,
+            );
             if (work.nextChunk === chunks.length) work.step = "seal";
           } else {
             if (
@@ -1849,7 +1342,7 @@ export function DataLoad({
               progress.contentDigest !== work.batch!.contentDigest
             )
               throw new Error("INVALID_SOURCE_SEAL_RESPONSE");
-            work.step = grouped || emptyReplacement ? "ready" : "manifest";
+            work.step = emptyReplacement ? "ready" : "manifest";
           }
           work.batch = progress;
         }
@@ -1859,17 +1352,22 @@ export function DataLoad({
         if (action === "inspect" || canRetryStage || !isCurrent()) return;
       }
     } catch (reason) {
-      if (sameIdentity())
+      if (
+        sameIdentity() &&
+        (presentedInputRefusal === null || reason !== presentedInputRefusal)
+      )
         setError(
           reason instanceof Error ? reason.message : "Unable to stage CSV",
         );
     } finally {
+      if (filePreparation.current === controller)
+        filePreparation.current = null;
       stageRunning.current = false;
       if (sameIdentity()) setActivity(null);
     }
   }
 
-  function editRejectedRemainder(text: string) {
+  function editRejectedRemainder(value: CsvCorrectionDraft): boolean {
     const work = state.staging;
     if (
       busy ||
@@ -1879,7 +1377,7 @@ export function DataLoad({
       work.context !== context ||
       !recovery.lease
     )
-      return;
+      return false;
     try {
       const next = {
         ...state,
@@ -1887,7 +1385,7 @@ export function DataLoad({
           ...work,
           inputRejection: {
             ...work.inputRejection,
-            correctionText: text,
+            correction: value,
           },
         },
       };
@@ -1895,8 +1393,10 @@ export function DataLoad({
       live.current.generation += 1;
       setState(next);
       setError("");
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
+      return false;
     }
   }
 
@@ -1915,6 +1415,8 @@ export function DataLoad({
       return;
     const current = ticket();
     const lease = recovery.lease;
+    const controller = new AbortController();
+    filePreparation.current = controller;
     setActivity("correct");
     setError("");
     try {
@@ -1922,19 +1424,26 @@ export function DataLoad({
         throw new Error(
           "The acknowledged CSV correction boundary is unavailable.",
         );
-      const corrected = correctedCsvRemainder(
+      const corrected = await correctImportSource(
         prepared.text,
         work.nextChunk,
-        work.inputRejection.correctionText,
+        work.inputRejection.correction,
         work.acknowledgedChunkRows,
         work.chunkEncoding ?? "raw",
+        prepared.sourceLimitBytes ??
+          (prepared.sourceBundle ? 128 * 1024 * 1024 : 8_000_000),
+        controller.signal,
       );
-      const digest = await sha256(corrected.text);
       if (!current()) return;
+      const digest = corrected.digest;
       const nextPrepared: PreparedInput = {
         text: corrected.text,
         digest,
-        bytes: new TextEncoder().encode(corrected.text).length,
+        bytes: corrected.bytes,
+        summary: corrected.summary,
+        sourceLimitBytes:
+          prepared.sourceLimitBytes ??
+          (prepared.sourceBundle ? 128 * 1024 * 1024 : 8_000_000),
         name: prepared.name,
       }; // Edited rows no longer claim the original export-bundle provenance.
       const { inputRejection: _rejected, ...accepted } = work;
@@ -1962,9 +1471,6 @@ export function DataLoad({
           prepared: nextPrepared,
           state: next,
           intentKeys: keys,
-          reviewedStage: false,
-          reviewedPublish: false,
-          diagnostics: [],
         },
         lease,
       );
@@ -1972,14 +1478,165 @@ export function DataLoad({
       setPrepared(nextPrepared);
       setState(next);
       setIntentKeys(keys);
-      setReviewedStage(false);
-      setReviewedPublish(false);
-      setDiagnostics([]);
     } catch (reason) {
       if (current())
         setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
+      if (filePreparation.current === controller)
+        filePreparation.current = null;
       if (current()) setActivity(null);
+    }
+  }
+
+  const preparedSourceEditable = Boolean(
+    prepared &&
+      canStage &&
+      !unresolvedPublication &&
+      !state.requestId &&
+      state.staging?.step === "ready" &&
+      state.staging.identity === identity &&
+      state.staging.context === context &&
+      !state.staging.packet &&
+      recovery.lease,
+  );
+  function canEditPreparedSource() {
+    return !activeActivity.current && preparedSourceEditable;
+  }
+
+  async function returnPreparedToEditor() {
+    if (!canEditPreparedSource() || !prepared || state.sourceEdit) return;
+    const current = ticket();
+    const lease = recovery.lease!;
+    const controller = new AbortController();
+    filePreparation.current = controller;
+    setActivity("openSource");
+    setError("");
+    try {
+      const { source, layout } = await prepareImportSourceEditor(
+        prepared.text,
+        controller.signal,
+      );
+      if (!current()) return;
+      const next = {
+        ...state,
+        sourceEdit: newCsvCorrection(layout, 0),
+        review: null,
+        reviewContext: "",
+        previewToken: "",
+      };
+      const nextPrepared = { ...prepared, text: source };
+      recovery.retain(
+        { ...draftValue, csv: "", prepared: nextPrepared, state: next },
+        lease,
+      );
+      setCsv("");
+      setPrepared(nextPrepared);
+      setState(next);
+    } catch (reason) {
+      if (current())
+        setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (filePreparation.current === controller)
+        filePreparation.current = null;
+      if (current()) setActivity(null);
+    }
+  }
+
+  function editPreparedSource(value: CsvCorrectionDraft): boolean {
+    if (!canEditPreparedSource() || !state.sourceEdit) return false;
+    try {
+      const next = { ...state, sourceEdit: value };
+      recovery.retain({ ...draftValue, state: next }, recovery.lease!);
+      live.current.generation += 1;
+      setState(next);
+      setError("");
+      return true;
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      return false;
+    }
+  }
+
+  async function prepareEditedSource() {
+    if (!canEditPreparedSource() || !prepared || !state.sourceEdit) return;
+    const current = ticket();
+    const lease = recovery.lease!;
+    const controller = new AbortController();
+    filePreparation.current = controller;
+    setActivity("prepareSource");
+    setError("");
+    try {
+      const limit =
+        prepared.sourceLimitBytes ??
+        (prepared.sourceBundle ? 128 * 1024 * 1024 : 8_000_000);
+      const corrected = await correctImportSource(
+        prepared.text,
+        0,
+        state.sourceEdit,
+        [],
+        "json",
+        limit,
+        controller.signal,
+      );
+      if (!current()) return;
+      const nextPrepared: PreparedInput = {
+        text: corrected.text,
+        bytes: corrected.bytes,
+        digest: corrected.digest,
+        summary: corrected.summary,
+        name: prepared.name,
+        sourceLimitBytes: limit,
+      };
+      const keys = newImportIntentKeys();
+      // Release the old sealed batch only after the replacement is valid and
+      // retained. The next explicit validation starts a new batch.
+      recovery.release(
+        lease,
+        {
+          ...draftValue,
+          csv: "",
+          prepared: nextPrepared,
+          state: EMPTY_STATE,
+          intentKeys: keys,
+          allowWarnings: false,
+        },
+        true,
+      );
+      setCsv("");
+      setPrepared(nextPrepared);
+      setState(EMPTY_STATE);
+      setIntentKeys(keys);
+      setAllowWarnings(false);
+      setMissingStage(null);
+      clearStagingFocus();
+    } catch (reason) {
+      if (current())
+        setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      if (filePreparation.current === controller)
+        filePreparation.current = null;
+      if (current()) setActivity(null);
+    }
+  }
+
+  function keepOriginalSource() {
+    // This is also the exit when the application context changes while editing.
+    if (activeActivity.current || !state.sourceEdit || !recovery.lease) return;
+    try {
+      const next = {
+        ...state,
+        sourceEdit: null,
+        review: null,
+        reviewContext: "",
+        previewToken: "",
+      };
+      recovery.retain({ ...draftValue, state: next }, recovery.lease);
+      live.current.generation += 1;
+      automaticPreview.current = "";
+      setState(next);
+      setError("");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
     }
   }
 
@@ -1993,7 +1650,7 @@ export function DataLoad({
       state.requestId ||
       !recovery.lease
     )
-      return;
+      return false;
     const nextKeys = newImportIntentKeys();
     try {
       recovery.release(
@@ -2002,37 +1659,43 @@ export function DataLoad({
           ...draftValue,
           state: EMPTY_STATE,
           intentKeys: nextKeys,
-          reviewedStage: false,
-          reviewedPublish: false,
         },
         true,
       );
       setState(EMPTY_STATE);
       setIntentKeys(nextKeys);
-      setReviewedStage(false);
-      setReviewedPublish(false);
-      setDiagnostics([]);
+
       setError("");
+      return true;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
+      return false;
     }
   }
 
-  async function preview() {
+  async function preview(automatic = false) {
     if (
       !app ||
       !state.batchId ||
+      state.sourceEdit ||
+      state.requestId ||
       !canPreview ||
       unresolvedPublication ||
-      state.receiptId ||
       busy
     )
       return;
+    const active = document.activeElement;
+    const origin =
+      automatic &&
+      (active?.matches(".import-stage-button") ||
+        active === stagingContinuation.current)
+        ? active
+        : null;
+    reviewFocusOrigin.current = null;
     const isCurrent = ticket();
     setActivity("preview");
     setError("");
-    setReviewedPublish(false);
-    setDiagnostics([]);
+
     setState((current) => ({ ...current, previewToken: "", review: null }));
     try {
       const staged = state.staging;
@@ -2064,6 +1727,7 @@ export function DataLoad({
         throw new Error(
           "The replacement preview would clear more than the selected cell.",
         );
+      reviewFocusOrigin.current = origin;
       setState((current) => ({
         ...current,
         review: result.review,
@@ -2075,7 +1739,6 @@ export function DataLoad({
         errorCount: result.diagnostics?.errorCount || 0,
         warningCount: result.diagnostics?.warningCount || 0,
       }));
-      setReviewedPublish(false);
     } catch (reason) {
       if (!isCurrent()) return;
       setError(
@@ -2086,7 +1749,45 @@ export function DataLoad({
     }
   }
 
-  async function publish(checkOriginal = false) {
+  // Preparing the input includes reading its exact changes. This is never an
+  // automatic publication or an automatic retry of a failed preview.
+  useEffect(() => {
+    if (
+      busy ||
+      !canPreview ||
+      unresolvedPublication ||
+      state.requestId ||
+      state.sourceEdit ||
+      !state.batchId ||
+      state.staging?.step !== "ready" ||
+      state.staging.context !== context ||
+      state.staging.inputDigest !== prepared?.digest
+    )
+      return;
+    const key = JSON.stringify([
+      context,
+      state.batchId,
+      prepared.digest,
+      allowWarnings,
+    ]);
+    if (automaticPreview.current === key) return;
+    automaticPreview.current = key;
+    if (!showReview) void preview(true);
+  }, [
+    busy,
+    canPreview,
+    unresolvedPublication,
+    state.requestId,
+    state.sourceEdit,
+    context,
+    state.batchId,
+    state.staging?.step,
+    state.staging?.context,
+    prepared?.digest,
+    allowWarnings,
+  ]);
+
+  async function publish(checkOriginal = false, origin?: HTMLButtonElement) {
     const original = state.publicationPacket;
     if (!app || busy || (checkOriginal ? !canRead || !original : !publishReady))
       return;
@@ -2102,12 +1803,12 @@ export function DataLoad({
       const packet =
         original ||
         (await prepareAdmittedProgramEffect(
-          grouped ? "/api/source-action" : "/api/source-load",
+          "/api/source-load",
           sourceProgramBody(
             app,
-            grouped ? "facts.source.publish" : "facts.transfer.import.request",
+            "facts.transfer.import.request",
             {
-              ...(grouped ? {} : { idempotencyKey: intentKeys.publish }),
+              idempotencyKey: intentKeys.publish,
               batchId: state.batchId,
               previewToken: state.previewToken,
             },
@@ -2140,7 +1841,7 @@ export function DataLoad({
         response = await replayAdmittedEffect(packet);
       }
       if (!isCurrent()) return;
-      const expected = {
+      const execution = exactImportExecution(response.result, {
         batchId: state.batchId,
         contentDigest: state.contentDigest,
         mode,
@@ -2152,36 +1853,29 @@ export function DataLoad({
         )
           ? state.status
           : undefined,
-      };
-      const execution = grouped
-        ? null
-        : exactImportExecution(response.result, expected);
-      const completion = grouped
-        ? exactImportReceipt(response.result, expected)
-        : execution?.status === "Completed"
-          ? execution.result
-          : null;
+      });
+      const completion =
+        execution.status === "Completed" ? execution.result : null;
       const next = {
         ...state,
         publicationUncertain: false,
         publicationPacket: null,
         previewToken: "",
-        requestId: execution?.requestId ?? "",
-        reviewContext: grouped ? context : state.reviewContext,
-        status: execution?.status ?? "Completed",
-        retryPending:
-          execution?.status === "Accepted" && execution.errorCode !== null,
+        requestId: execution.requestId,
+        status: execution.status,
+        executionErrorCode: execution.errorCode,
         committedRevision: completion
           ? Number(completion.committedRevision)
           : null,
         receiptId: completion ? state.batchId : "",
       };
-      const nextDraft = { ...draftValue, state: next, reviewedPublish: false };
-      if (["Completed", "Failed", "Cancelled"].includes(next.status))
+      const nextDraft = { ...draftValue, state: next };
+      if (["Completed", "Failed", "Cancelled"].includes(execution.status))
         recovery.release(lease, nextDraft);
       else lease = recovery.retain(nextDraft, lease);
+      if (origin && document.activeElement === origin)
+        publicationOrigin.current = origin;
       setState(next);
-      setReviewedPublish(false);
     } catch (reason) {
       if (!isCurrent()) return;
       if (
@@ -2224,7 +1918,6 @@ export function DataLoad({
           const nextDraft = {
             ...draftValue,
             state: next,
-            reviewedPublish: false,
           };
           try {
             if (state.staging) lease = recovery.retain(nextDraft, lease);
@@ -2237,7 +1930,6 @@ export function DataLoad({
           }
         }
         setState(next);
-        setReviewedPublish(false);
       }
       setError(
         reason instanceof Error ? reason.message : "Unable to publish CSV",
@@ -2247,20 +1939,32 @@ export function DataLoad({
     }
   }
 
-  async function readStatus() {
-    if (!app || !state.requestId || !canRead || busy) return;
-    const isCurrent = ticket();
+  async function readStatus(
+    background = false,
+    signal?: AbortSignal,
+  ): Promise<"pending" | "done" | "failed"> {
+    if (background && activeActivity.current !== null) return "pending";
+    if (!app || !state.requestId || !canRead || busy) return "failed";
+    const generation = live.current.generation;
+    const isCurrent = background
+      ? () =>
+          live.current.mounted &&
+          live.current.context === context &&
+          live.current.generation === generation
+      : ticket();
     let lease = recovery.lease;
-    setActivity("status");
-    setError("");
+    if (!background) setActivity("status");
+    if (!background) setError("");
     try {
       const response = await request<{ result: unknown }>(
         "/api/source-load",
         sourceProgramBody(app, "facts.transfer.import.read", {
           requestId: state.requestId,
         }),
+        signal,
       );
-      if (!isCurrent()) return;
+      if (signal?.aborted) return "failed";
+      if (!isCurrent()) return background ? "pending" : "failed";
       const execution = exactImportExecution(response.result, {
         requestId: state.requestId,
         batchId: state.batchId,
@@ -2280,8 +1984,7 @@ export function DataLoad({
       const next = {
         ...state,
         status: execution.status,
-        retryPending:
-          execution.status === "Accepted" && execution.errorCode !== null,
+        executionErrorCode: execution.errorCode,
         committedRevision: completion
           ? Number(completion.committedRevision)
           : null,
@@ -2294,55 +1997,47 @@ export function DataLoad({
         else lease = recovery.retain(nextDraft, lease);
       }
       setState(next);
+      return ["Completed", "Failed", "Cancelled"].includes(execution.status)
+        ? "done"
+        : "pending";
     } catch (reason) {
-      if (!isCurrent()) return;
+      if (signal?.aborted) return "failed";
+      if (!isCurrent()) return background ? "pending" : "failed";
       setError(
         reason instanceof Error ? reason.message : "Unable to read import",
       );
+      return "failed";
     } finally {
-      if (isCurrent()) setActivity(null);
+      if (!background && isCurrent()) setActivity(null);
     }
   }
 
-  async function readDiagnostics() {
-    if (!app || !showReview || !state.artifactId || !canReadDiagnostics || busy)
-      return;
-    const isCurrent = ticket();
-    setActivity("diagnostics");
-    setError("");
-    try {
-      const response = await request<{
-        result: { artifact: { diagnostics: Diagnostic[] } };
-      }>(
-        "/api/source-load",
-        sourceProgramBody(app, "facts.transfer.import.diagnostics.read", {
-          artifactId: state.artifactId,
-        }),
-      );
-      if (!isCurrent()) return;
-      setDiagnostics(response.result.artifact.diagnostics || []);
-    } catch (reason) {
-      if (!isCurrent()) return;
-      setError(
-        reason instanceof Error ? reason.message : "Unable to read diagnostics",
-      );
-    } finally {
-      if (isCurrent()) setActivity(null);
-    }
-  }
+  const statusObserver = useTransferStatusObserver({
+    contextKey: JSON.stringify([context, state.requestId]),
+    enabled: Boolean(
+      canRead &&
+        state.requestId &&
+        !terminalPublication &&
+        !state.publicationUncertain,
+    ),
+    paused: busy,
+    read: async (signal) => (await readStatus(true, signal)) === "pending",
+  });
 
   const progress = [
-    { label: "Source", complete: Boolean(prepared) },
-    { label: "Stage", complete: Boolean(state.batchId) },
     {
-      label: "Validate",
-      complete: Boolean(
-        state.previewToken || state.requestId || state.receiptId,
-      ),
+      label: "Source and destination",
+      shortLabel: "Input",
+      complete: Boolean(state.batchId) && !state.sourceEdit,
     },
-    { label: "Submit", complete: Boolean(state.requestId || state.receiptId) },
     {
-      label: "Receipt",
+      label: "Review changes",
+      shortLabel: "Review",
+      complete: Boolean(state.requestId),
+    },
+    {
+      label: "Import result",
+      shortLabel: "Result",
       complete:
         state.status === "Completed" &&
         state.committedRevision !== null &&
@@ -2350,210 +2045,275 @@ export function DataLoad({
     },
   ];
   const currentStep = progress.findIndex((step) => !step.complete);
+  const editingSource = Boolean(
+    state.sourceEdit || state.staging?.inputRejection,
+  );
   const statusMessage = activity
     ? importActivityMessages[activity]
-    : state.publicationUncertain
-      ? "Publication outcome unknown"
-      : state.status
-        ? state.retryPending
-          ? "Import retry pending"
-          : `Import ${state.status.toLowerCase()}`
-        : state.staging?.inputRejection
-          ? "CSV correction required"
-          : state.staging?.packet
-            ? "Staging outcome unknown"
-            : reviewCurrent && state.review
-              ? state.errorCount
-                ? `Preview has ${state.errorCount} validation errors`
-                : "Exact changes ready for review"
-              : state.staging?.step === "ready"
-                ? "Staging complete"
-                : state.staging
-                  ? "Staging ready to continue"
-                  : "No change before Publish";
+    : state.sourceEdit
+      ? "Editing source"
+      : state.publicationUncertain
+        ? "Publication outcome unknown"
+        : state.status
+          ? state.status === "Accepted" && state.executionErrorCode
+            ? "Import retry pending"
+            : `Import ${state.status.toLowerCase()}`
+          : state.staging?.inputRejection
+            ? "CSV correction required"
+            : state.staging?.packet
+              ? "Staging outcome unknown"
+              : reviewCurrent && state.review
+                ? state.errorCount
+                  ? `Preview has ${state.errorCount} validation errors`
+                  : "Exact changes ready for review"
+                : state.staging?.step === "ready"
+                  ? "Staging complete"
+                  : state.staging
+                    ? "Staging ready to continue"
+                    : "Choose your source and destination";
 
   return (
     <section
-      className="panel data-load-journey"
+      className={`panel data-load-journey${editingSource ? " import-editing" : ""}`}
       aria-labelledby="data-load-heading"
+      onPointerDownCapture={() => {
+        stagingFocus.current.pointer = true;
+      }}
+      onPointerUpCapture={() => {
+        stagingFocus.current.pointer = false;
+      }}
+      onPointerCancelCapture={settleStagingFocus}
+      onClickCapture={settleStagingFocus}
+      onKeyDownCapture={settleStagingFocus}
     >
-      <div className="section-heading-row">
-        <div>
-          <small>IMPORT WORKSPACE</small>
-          <h2 id="data-load-heading" tabIndex={-1}>
-            Load governed CSV data
-          </h2>
-          <p>Prepare a file, review its target and changes, then publish.</p>
-        </div>
-        <span
-          className={`task-state ${state.status === "Completed" ? "active" : "neutral"}`}
-          role="status"
-        >
-          {statusMessage}
-        </span>
-      </div>
-      <ol className="journey-steps" aria-label="CSV load progress">
-        {progress.map(({ label, complete }, index) => (
-          <li
-            className={
-              complete ? "complete" : index === currentStep ? "current" : ""
-            }
-            key={label}
-            aria-current={index === currentStep ? "step" : undefined}
-            aria-label={`${label}: ${complete ? "complete" : index === currentStep ? "current" : "pending"}`}
+      <div className="import-journey-heading">
+        <div className="section-heading-row">
+          <div>
+            <h2 id="data-load-heading" tabIndex={-1}>
+              Import CSV data
+            </h2>
+            {!editingSource && (
+              <p>Choose the input, compare the changes, then import.</p>
+            )}
+          </div>
+          <span
+            className={`task-state ${state.status === "Completed" ? "active" : "neutral"}`}
+            role="status"
           >
-            <span aria-hidden="true">{complete ? "✓" : index + 1}</span>
-            {label}
-          </li>
-        ))}
-      </ol>
+            {statusMessage}
+          </span>
+        </div>
+        <ol className="journey-steps" aria-label="CSV load progress">
+          {progress.map(({ label, shortLabel, complete }, index) => (
+            <li
+              className={
+                complete ? "complete" : index === currentStep ? "current" : ""
+              }
+              key={label}
+              aria-current={index === currentStep ? "step" : undefined}
+              aria-label={`${label}: ${complete ? "complete" : index === currentStep ? "current" : "pending"}`}
+            >
+              <span aria-hidden="true">{complete ? "✓" : index + 1}</span>
+              {shortLabel}
+            </li>
+          ))}
+        </ol>
+      </div>
       {!canStage && catalog && (
         <div className="inline-error" role="status">
-          CSV staging is not available in the current application context.
+          Import preparation is not available in the current application
+          context.
         </div>
       )}
-      <div
-        className="data-load-layout"
-        role="group"
-        aria-busy={busy}
-        aria-label="Import input and target"
-      >
-        <div className="data-load-form">
-          <div className="data-section-heading">
-            <span>01</span>
-            <div>
-              <h3>Prepare your source</h3>
-              <p>
-                {grouped
-                  ? "Upload or paste a CSV of numeric amounts."
-                  : "Upload a CSV or a complete Open EPM export bundle."}
-              </p>
-            </div>
-          </div>
-          <label>
-            {grouped
-              ? "Choose numeric CSV"
-              : "Choose CSV or governed export bundle"}
-            <input
-              type="file"
-              disabled={inputLocked}
-              accept={
-                grouped
-                  ? ".csv,text/csv"
-                  : ".csv,.json,text/csv,application/json"
-              }
-              onChange={(event) =>
-                void prepareFile(event.currentTarget.files?.[0])
-              }
-            />
-          </label>
-          <div className="data-load-separator" aria-hidden="true">
-            or paste
-          </div>
-          <label>
-            UTF-8 CSV text
-            <textarea
-              rows={7}
-              spellCheck={false}
-              disabled={inputLocked}
-              value={csv}
-              placeholder="axis.Account,axis.Department,…,literalType,value,sourceRef"
-              onChange={(event) => {
-                setCsv(event.target.value);
-                resetAfterDraftChange();
-              }}
-            />
-          </label>
-          <button {...transferAction(inputLocked || !csv, prepare)}>
-            Prepare pasted CSV
-          </button>
-          {emptyReplacement ? (
-            <p role="status">
-              Prepared an empty source. The reviewed replacement can clear the
-              selected cell.
-            </p>
-          ) : (
-            prepared && (
-              <p role="status">
-                Prepared {prepared.bytes} bytes for governed validation.
-              </p>
-            )
-          )}
-          {sourceGrain && (
-            <div aria-label="Prepared input mapping">
-              <p>
-                Dimension columns (exact IDs):{" "}
-                {sourceGrain.dimensions.join(", ") || "none"}.
-              </p>
-              {sourceGrain.types.length > 0 && (
-                <p>
-                  Value types:{" "}
-                  {sourceGrain.types
-                    .slice(0, 10)
-                    .map(([kind, count]) => `${kind}: ${count} rows`)
-                    .join("; ")}
-                  {sourceGrain.types.length > 10
-                    ? "; additional types require correction during validation"
-                    : ""}
-                  .
-                </p>
-              )}
-              <p>
-                {grouped && !supportedInput
-                  ? "Each input row must use AmountLiteral for this import."
-                  : "Staging validates members and declared value rules before publication."}
-              </p>
-            </div>
-          )}
-          <details>
-            <summary>Required columns</summary>
-            <p>
-              One <code>axis.&lt;dimensionId&gt;</code> column per active
-              dimension, followed by <code>literalType</code>,{" "}
-              <code>value</code> and <code>sourceRef</code>.
-            </p>
-            <p>
-              {grouped
-                ? "The example includes a numeric amount and an explicit zero."
-                : "The example demonstrates an amount, an explicit numeric zero and an explicit empty text value."}{" "}
-              Its columns use this application's active fact dimensions. Replace
-              every example member ID with the exact IDs shown in Metadata
-              before staging.
-            </p>
-            {currentExample?.csv ? (
-              <a
-                href={`data:text/csv;charset=utf-8,${encodeURIComponent(currentExample.csv)}`}
-                download="openepm-import-example.csv"
+      <div className="import-inspection">
+        <details
+          className={`transfer-setup${prepared && state.staging ? " import-context-disclosure" : ""}`}
+          open={
+            !state.sourceEdit &&
+            (!reviewCurrent || !state.review) &&
+            !state.staging?.inputRejection
+          }
+        >
+          <summary>
+            {prepared && state.staging ? (
+              <span
+                className="import-context"
+                role="group"
+                aria-label="Current import"
               >
-                Download example CSV
-              </a>
+                <span className="import-context-source">
+                  <span className="import-context-label">Source</span>
+                  <span className="import-context-value">
+                    {prepared.name || "Pasted CSV"}
+                  </span>
+                </span>
+                <span className="import-context-target">
+                  <span className="import-context-label">Destination</span>
+                  <span className="import-context-value">
+                    {app?.name || app?.applicationId}
+                    <span>
+                      {scopeAll
+                        ? "Whole application"
+                        : Object.entries(scope || {})
+                            .map(([axis, member]) => `${axis}: ${member}`)
+                            .join("; ") || "Choose a data selection"}
+                    </span>
+                  </span>
+                </span>
+                <span className="import-context-handling">
+                  <span className="import-context-label">Handling</span>
+                  <span className="import-context-value">
+                    {mode === "replace"
+                      ? "Replace selected data"
+                      : "Merge supplied cells"}
+                    <span>
+                      {mode === "replace"
+                        ? "Omitted values may be cleared"
+                        : "Other cells stay unchanged"}
+                    </span>
+                  </span>
+                </span>
+              </span>
+            ) : state.batchId ? (
+              "Inspect source and destination"
             ) : (
-              <p role="status">
-                {!app
-                  ? "Choose an application to prepare an example CSV."
-                  : !canReadDimensions
-                    ? "Current metadata read access is required for an example CSV."
-                    : currentExample?.error ||
-                      "Reading the current dimensions for the example CSV…"}
-              </p>
+              "Source and destination"
             )}
-          </details>
-        </div>
-        <div className="data-load-form">
-          <div className="data-section-heading">
-            <span>02</span>
-            <div>
-              <h3>Choose the target</h3>
-              <p>Define which cells this import is allowed to change.</p>
+          </summary>
+          <div
+            className="data-load-layout"
+            role="group"
+            aria-busy={busy}
+            aria-label="Import input and target"
+          >
+            <div className="data-load-form">
+              <div className="data-section-heading">
+                <span>01</span>
+                <div>
+                  <h3 ref={preparationHeading} tabIndex={-1}>
+                    Prepare your source
+                  </h3>
+                  <p>Upload a CSV or a complete Open EPM export bundle.</p>
+                </div>
+              </div>
+              <label>
+                Choose CSV or Open EPM export bundle
+                <input
+                  type="file"
+                  disabled={inputLocked}
+                  aria-invalid={fileError ? true : undefined}
+                  aria-describedby={fileError ? fileErrorId : undefined}
+                  accept=".csv,.json,text/csv,application/json"
+                  onChange={(event) =>
+                    void prepareFile(event.currentTarget.files?.[0])
+                  }
+                />
+              </label>
+              {fileError && (
+                <div id={fileErrorId} className="inline-error" role="alert">
+                  {fileError}
+                </div>
+              )}
+              {sourcePreparing === "file" && (
+                <p role="status">Preparing input…</p>
+              )}
+              <div className="data-load-separator" aria-hidden="true">
+                or paste
+              </div>
+              <label>
+                UTF-8 CSV text
+                <textarea
+                  ref={sourceInput}
+                  rows={5}
+                  spellCheck={false}
+                  disabled={inputLocked}
+                  value={csv}
+                  placeholder="axis.Account,axis.Department,…,literalType,value,sourceRef"
+                  onChange={(event) => {
+                    setCsv(event.target.value);
+                    resetAfterDraftChange();
+                  }}
+                />
+              </label>
+              <button {...transferAction(inputLocked || !csv, prepare)}>
+                Prepare pasted CSV
+              </button>
+              {sourcePreparing === "paste" && (
+                <p role="status">Preparing input…</p>
+              )}
+              {emptyReplacement ? (
+                <p role="status">
+                  Prepared an empty source. The replacement can clear the
+                  selected cell.
+                </p>
+              ) : (
+                prepared && (
+                  <p role="status">
+                    Prepared {prepared.bytes} bytes for validation.
+                  </p>
+                )
+              )}
+              {sourceGrain && (
+                <div aria-label="Prepared input mapping">
+                  <p>
+                    Dimension columns (exact IDs):{" "}
+                    {sourceGrain.dimensions.join(", ") || "none"}.
+                  </p>
+                  {sourceGrain.types.length > 0 && (
+                    <p>
+                      Value types:{" "}
+                      {sourceGrain.types
+                        .slice(0, 10)
+                        .map(([kind, count]) => `${kind}: ${count} rows`)
+                        .join("; ")}
+                      {sourceGrain.types.length > 10
+                        ? "; additional types require correction during validation"
+                        : ""}
+                      .
+                    </p>
+                  )}
+                </div>
+              )}
+              <details>
+                <summary>Required columns</summary>
+                <p>
+                  One <code>axis.&lt;dimensionId&gt;</code> column per active
+                  dimension, followed by <code>literalType</code>,{" "}
+                  <code>value</code> and <code>sourceRef</code>.
+                </p>
+                <p>
+                  The example demonstrates an amount, an explicit numeric zero
+                  and an explicit empty text value. Its columns use this
+                  application's active fact dimensions. Replace every example
+                  member ID with the exact IDs shown in Metadata before staging.
+                </p>
+                {currentExample?.csv ? (
+                  <a
+                    href={`data:text/csv;charset=utf-8,${encodeURIComponent(currentExample.csv)}`}
+                    download="openepm-import-example.csv"
+                  >
+                    Download example CSV
+                  </a>
+                ) : (
+                  <p role="status">
+                    {!app
+                      ? "Choose an application to prepare an example CSV."
+                      : !canReadDimensions
+                        ? "Current metadata read access is required for an example CSV."
+                        : currentExample?.error ||
+                          "Reading the current dimensions for the example CSV…"}
+                  </p>
+                )}
+              </details>
             </div>
-          </div>
-          {grouped ? (
-            <p>
-              Only the numeric cells listed in your CSV can change. Every
-              destination requires current read and write access.
-            </p>
-          ) : (
-            <>
+            <div className="data-load-form">
+              <div className="data-section-heading">
+                <span>02</span>
+                <div>
+                  <h3>Choose the target</h3>
+                  <p>Define which cells this import is allowed to change.</p>
+                </div>
+              </div>
               <label>
                 Target handling
                 <select
@@ -2568,208 +2328,344 @@ export function DataLoad({
                   <option value="replace">Replace exact selected scope</option>
                 </select>
               </label>
-              <ExactScopeSelector
-                app={app}
-                catalog={catalog}
-                value={scope || {}}
-                dimensions={scopeDimensions}
-                metadataRevision={scopeMetadataRevision}
-                disabled={inputLocked || scopeAll}
-                onChange={(next) => {
-                  setScopeText(serializedExactScope(next));
+              <TransferScope
+                wholeApplication={scopeAll}
+                wholeLabel="Whole application scope"
+                disabled={inputLocked}
+                onChange={(wholeApplication) => {
+                  setScopeAll(wholeApplication);
                   invalidateTarget();
                 }}
-              />
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={scopeAll}
-                  disabled={inputLocked}
-                  onChange={(event) => {
-                    setScopeAll(event.target.checked);
+              >
+                <ExactScopeSelector
+                  app={app}
+                  catalog={catalog}
+                  value={scope || {}}
+                  dimensions={scopeDimensions}
+                  metadataRevision={scopeMetadataRevision}
+                  disabled={inputLocked || scopeAll}
+                  onChange={(next) => {
+                    setScopeText(serializedExactScope(next));
                     invalidateTarget();
                   }}
                 />
-                Whole application scope
-              </label>
+              </TransferScope>
               <p className="data-field-help">
                 {mode === "replace"
                   ? "Replace can clear values inside this scope that are absent from the source. Review the clear count before publishing."
                   : "Merge updates the supplied cells. Other cells in the selected scope remain unchanged."}
               </p>
-            </>
-          )}
-          {mode === "replace" && !scopeAll && (
-            <>
+              {mode === "replace" && !scopeAll && (
+                <>
+                  <button
+                    {...transferAction(
+                      inputLocked || !exactReplacementReady,
+                      prepareEmptyReplacement,
+                    )}
+                  >
+                    Prepare empty replacement
+                  </button>
+                  <p className="data-field-help">
+                    Choose one member for every fact dimension to review
+                    clearing that cell.
+                  </p>
+                </>
+              )}
+
               <button
-                {...transferAction(
-                  inputLocked || !exactReplacementReady,
-                  prepareEmptyReplacement,
-                )}
+                className="import-stage-button primary"
+                {...transferAction(inputLocked || !stageReady, () => stage())}
               >
-                Prepare empty replacement
+                {emptyReplacement
+                  ? "Validate empty replacement"
+                  : "Validate input"}
               </button>
-              <p className="data-field-help">
-                Choose one member for every fact dimension to review clearing
-                that cell.
-              </p>
-            </>
-          )}
-          <label className="review-check">
-            <input
-              type="checkbox"
-              checked={reviewedStage}
-              disabled={
-                inputLocked ||
-                !prepared ||
-                !supportedInput ||
-                !scopeReady ||
-                !canStage
-              }
-              onChange={(event) => setReviewedStage(event.target.checked)}
-            />
-            I reviewed the exact input and target scope
-          </label>
-          <button
-            {...transferAction(inputLocked || !stageReady, () => stage())}
-          >
-            {emptyReplacement
-              ? "Stage empty replacement"
-              : "Stage and validate CSV"}
-          </button>
-        </div>
-      </div>
-      {retainedStaging && state.staging && (
-        <section aria-label="Original CSV staging recovery">
-          <h3>Original staged input</h3>
-          <p
-            id={
-              state.staging.inputRejection ? rejectionDescriptionId : undefined
-            }
-          >
-            {state.staging.inputRejection
-              ? `The original chunk was rejected before staging: ${state.staging.inputRejection.code}. No rows from that chunk were accepted.`
-              : state.staging.packet && !busy
-                ? `The ${state.staging.step} response is unconfirmed. This tab retains its exact request.`
-                : state.staging.step === "ready"
-                  ? grouped
-                    ? "The sealed numeric batch is ready for review."
-                    : "The original batch and manifest are ready for review."
-                  : busy
-                    ? "The original staging request is retained in this tab."
-                    : `Acknowledged staging is retained; the next step is ${state.staging.step}.`}
-          </p>
-          {state.staging.batch && (
-            <p>Original batch: {state.staging.batch.batchId}</p>
-          )}
-          {state.staging.inputRejection && (
-            <fieldset
-              disabled={busy || state.staging.context !== context || !canStage}
-            >
-              <legend>Correct rejected input</legend>
-              <p>
-                {state.staging.batch?.rowCount || 0} acknowledged rows remain
-                unchanged in the original batch. Edit only the rejected and
-                remaining rows below.
-                {state.staging.nextChunk === 0
-                  ? " No rows are acknowledged, so you may also correct the header."
-                  : " Keep the exact original header and coordinate columns."}{" "}
-                Review creates a new input intent; continuing staging requests a
-                fresh admission and never resends acknowledged chunks.
-              </p>
-              <label>
-                Rejected and remaining CSV
-                <textarea
-                  value={state.staging.inputRejection.correctionText}
-                  aria-describedby={rejectionDescriptionId}
-                  onChange={(event) =>
-                    editRejectedRemainder(event.target.value)
-                  }
-                />
-              </label>
-            </fieldset>
-          )}
-          {(state.staging.inputRejection ||
-            focusedStagingControl === "correct") && (
-            <button
-              {...stagingAction(
-                "correct",
-                busy ||
-                  !state.staging.inputRejection ||
-                  state.staging.context !== context ||
-                  !canStage,
-                reviewRejectedRemainder,
-              )}
-            >
-              Review corrected remainder
-            </button>
-          )}
-          {state.staging.context !== context &&
-            state.staging.step !== "ready" && (
-              <p>
-                The application context changed. No later staging step will
-                start automatically.
-                {state.staging.packet
-                  ? " Check the original request before leaving this input unpublished."
-                  : " This acknowledged input may be left unpublished; continuing requires its original context."}
-              </p>
-            )}
-          {(state.staging.packet || focusedStagingControl === "reconcile") && (
-            <button
-              {...stagingAction(
-                "reconcile",
-                busy || !state.staging.packet || !canCheckStage,
-                () => stage("inspect"),
-              )}
-            >
-              Check original staging status
-            </button>
-          )}
-          {((state.staging.step !== "ready" && !state.staging.inputRejection) ||
-            focusedStagingControl === "continue") && (
-            <button
-              {...stagingAction(
-                "continue",
-                busy ||
-                  !canStage ||
-                  (stagingMayHaveRun && !canRetryStage) ||
-                  state.staging.context !== context ||
-                  state.staging.step === "ready" ||
-                  Boolean(state.staging.inputRejection),
-                () => stage(),
-              )}
-            >
-              {canRetryStage
-                ? "Retry original staging step"
-                : "Continue original staging"}
-            </button>
-          )}
-          {!state.staging.packet && (
-            <>
-              <p>
-                Leaving this input unpublished clears this tab's staging intent.
-                Any native batch remains recorded under its existing lifecycle;
-                this action does not cancel it or publish data.
-              </p>
-              <button disabled={busy} onClick={leaveStagingUnpublished}>
-                Leave staged input unpublished
-              </button>
-            </>
-          )}
-        </section>
-      )}
-      {state.batchId && (
-        <div className="data-load-review">
-          <div className="data-section-heading">
-            <span>03</span>
-            <div>
-              <h3>Review and publish</h3>
-              <p>
-                Check every set, clear and validation finding before submitting.
-              </p>
             </div>
           </div>
-          <div className="kpi-strip compact">
+        </details>
+        {state.sourceEdit && prepared && (
+          <section
+            className="import-recovery import-correction-workspace"
+            aria-label="Edit prepared source"
+          >
+            <h3>Edit source</h3>
+            <p id={rejectionDescriptionId}>
+              Edit the source rows, then prepare and validate the changed input.
+            </p>
+            <fieldset
+              disabled={busy || state.staging?.context !== context || !canStage}
+            >
+              <legend className="sr-only">Source rows</legend>
+              <ImportCorrectionEditor
+                key={`source:${context}`}
+                purpose="source"
+                source={prepared.text}
+                correction={state.sourceEdit}
+                descriptionId={rejectionDescriptionId}
+                onChange={editPreparedSource}
+              />
+              <button
+                className="primary"
+                disabled={
+                  state.sourceEdit.replacement === undefined &&
+                  !Object.keys(state.sourceEdit.edits).length
+                }
+                onClick={() => void prepareEditedSource()}
+              >
+                Prepare edited source
+              </button>
+            </fieldset>
+            {state.staging?.context !== context && (
+              <p>
+                The application context changed. Keep the original source to
+                leave this edit.
+              </p>
+            )}
+            <button disabled={busy} onClick={keepOriginalSource}>
+              Keep original source
+            </button>
+          </section>
+        )}
+        {retainedStaging && state.staging && !state.sourceEdit && (
+          <ImportRecovery
+            correcting={Boolean(state.staging.inputRejection)}
+            open={
+              state.staging.step !== "ready" ||
+              Boolean(
+                state.staging.packet ||
+                  state.staging.inputRejection ||
+                  focusedStagingControl,
+              )
+            }
+            summary={
+              state.staging.step === "ready"
+                ? "Prepared input and recovery"
+                : "Resume this import"
+            }
+          >
+            <section aria-label="Original CSV staging recovery">
+              <h3>
+                {state.staging.inputRejection
+                  ? "Correct source data"
+                  : state.staging.step === "ready"
+                    ? "Prepared input"
+                    : "Continue from the last confirmed step"}
+              </h3>
+              <p
+                role={state.staging.inputRejection ? "alert" : undefined}
+                id={
+                  state.staging.inputRejection
+                    ? rejectionDescriptionId
+                    : undefined
+                }
+              >
+                {state.staging.inputRejection
+                  ? csvCorrectionMessage(state.staging.inputRejection.code)
+                  : state.staging.packet && !busy
+                    ? "The current staging step has no confirmed result. Check its status before continuing."
+                    : state.staging.step === "ready"
+                      ? "The staged input is ready to review."
+                      : busy
+                        ? "Preparing the input…"
+                        : "Continue preparing this import from the last completed step."}
+              </p>
+              {state.staging.inputRejection && (
+                <fieldset
+                  disabled={
+                    busy || state.staging.context !== context || !canStage
+                  }
+                >
+                  <legend className="sr-only">Correct rejected input</legend>
+                  {state.staging.nextChunk > 0 && (
+                    <p className="import-prefix-context">
+                      {state.staging.batch?.rowCount || 0} earlier rows are
+                      retained. Edit only the remaining rows; keep the header
+                      and coordinate columns.
+                    </p>
+                  )}
+                  {prepared && (
+                    <ImportCorrectionEditor
+                      key={`${rejectionRequest}:${context}`}
+                      source={prepared.text}
+                      correction={state.staging.inputRejection.correction}
+                      descriptionId={rejectionDescriptionId}
+                      onChange={editRejectedRemainder}
+                    />
+                  )}
+                </fieldset>
+              )}
+              <div className="import-recovery-actions">
+                {(state.staging.inputRejection ||
+                  focusedStagingControl === "correct") && (
+                  <button
+                    className="primary"
+                    {...stagingAction(
+                      "correct",
+                      busy ||
+                        !state.staging.inputRejection ||
+                        state.staging.context !== context ||
+                        !canStage,
+                      reviewRejectedRemainder,
+                    )}
+                  >
+                    Review corrected remainder
+                  </button>
+                )}
+                {state.staging.context !== context &&
+                  state.staging.step !== "ready" && (
+                    <p>
+                      The application context changed. No later staging step
+                      will start automatically.
+                      {state.staging.packet
+                        ? " Check the original request before leaving this input unpublished."
+                        : " Leave this input unpublished, or restore its original context to continue."}
+                    </p>
+                  )}
+                {(state.staging.packet ||
+                  focusedStagingControl === "reconcile") && (
+                  <button
+                    {...stagingAction(
+                      "reconcile",
+                      busy || !state.staging.packet || !canCheckStage,
+                      () => stage("inspect"),
+                    )}
+                  >
+                    Check original staging status
+                  </button>
+                )}
+                {((state.staging.step !== "ready" &&
+                  !state.staging.inputRejection) ||
+                  focusedStagingControl === "continue") && (
+                  <button
+                    ref={stagingContinuation}
+                    {...stagingAction(
+                      "continue",
+                      busy ||
+                        !canStage ||
+                        (stagingMayHaveRun && !canRetryStage) ||
+                        state.staging.context !== context ||
+                        state.staging.step === "ready" ||
+                        Boolean(state.staging.inputRejection),
+                      () => stage(),
+                    )}
+                  >
+                    {canRetryStage
+                      ? "Retry original staging step"
+                      : "Continue original staging"}
+                  </button>
+                )}
+                {!state.staging.packet && (
+                  <>
+                    <button disabled={busy} onClick={leaveStagingUnpublished}>
+                      Leave staged input unpublished
+                    </button>
+                  </>
+                )}
+              </div>
+              {state.staging.batch && (
+                <details className="import-technical-details">
+                  <summary>Technical details</summary>
+                  <dl>
+                    <div>
+                      <dt>Original batch</dt>
+                      <dd>{state.staging.batch.batchId}</dd>
+                    </div>
+                    {state.staging.inputRejection && (
+                      <div>
+                        <dt>Diagnostic code</dt>
+                        <dd>{state.staging.inputRejection.code}</dd>
+                      </div>
+                    )}
+                  </dl>
+                </details>
+              )}
+            </section>
+          </ImportRecovery>
+        )}
+      </div>
+      {state.batchId && !state.sourceEdit && (
+        <div className="data-load-review">
+          <div className="data-section-heading import-review-heading">
+            <span>03</span>
+            <div>
+              <h3 ref={reviewHeading} tabIndex={-1}>
+                {state.requestId
+                  ? "Import result"
+                  : showReview && state.errorCount > 0
+                    ? "Resolve validation problems"
+                    : "Review changes"}
+              </h3>
+              <p>
+                {state.requestId
+                  ? "Check the outcome of this import."
+                  : showReview && state.errorCount > 0
+                    ? "Correct the source and validate it again before importing."
+                    : "Compare the existing and incoming values before importing."}
+              </p>
+            </div>
+            {preparedSourceEditable && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void returnPreparedToEditor()}
+              >
+                Edit source
+              </button>
+            )}
+          </div>
+          <dl className="receipt-facts" hidden={!state.requestId}>
+            <dt>Import</dt>
+            <dd>{state.requestId ? "Submitted" : "Prepared"}</dd>
+            {state.requestId && (
+              <>
+                {!terminalPublication && (
+                  <>
+                    <dt>Updates</dt>
+                    <dd>
+                      {statusObserver.phase === "watching"
+                        ? "Checking for completion automatically"
+                        : "Automatic checks paused. Check status to continue."}
+                    </dd>
+                  </>
+                )}
+                <dt>Status</dt>
+                <dd>
+                  {state.status || "Accepted"}{" "}
+                  <button
+                    ref={publicationStatus}
+                    {...transferAction(busy || !canRead, async () => {
+                      statusObserver.stop();
+                      if ((await readStatus()) !== "failed")
+                        statusObserver.resume();
+                    })}
+                  >
+                    Check status
+                  </button>
+                </dd>
+                {state.committedRevision !== null && (
+                  <>
+                    <dt>Publication outcome</dt>
+                    <dd>
+                      <button onClick={() => setInspectReceipt(true)}>
+                        View publication outcome
+                      </button>
+                    </dd>
+                  </>
+                )}
+              </>
+            )}
+          </dl>
+          {state.requestId && (
+            <ImportExecutionOutcome
+              status={state.status}
+              errorCode={state.executionErrorCode ?? null}
+              canPrepare={
+                !busy && canStage && Boolean(prepared) && !recovery.lease
+              }
+              prepare={prepareAnotherImport}
+            />
+          )}
+          <div className="kpi-strip compact" aria-label="Import counts">
             <article>
               <span>Rows</span>
               <strong>{state.rowCount}</strong>
@@ -2791,20 +2687,33 @@ export function DataLoad({
               <strong>{showReview ? state.warningCount : "—"}</strong>
             </article>
           </div>
-          <ImportChangeReview review={reviewCurrent ? state.review : null} />
+          {showReview &&
+            canReadDiagnostics &&
+            state.artifactId &&
+            diagnosticsBody && (
+              <ImportDiagnostics
+                key={JSON.stringify([context, state.artifactId])}
+                requestBody={diagnosticsBody}
+                artifactId={state.artifactId}
+                automatic={state.errorCount > 0 || state.warningCount > 0}
+              />
+            )}
+          <ImportChangeReview
+            review={reviewCurrent ? state.review : null}
+            showTarget={false}
+          />
           {state.publicationUncertain && !busy && (
             <p>
-              {grouped
-                ? "The publication outcome is unconfirmed. Retry the same reviewed publication to receive its original receipt or complete it once."
-                : "The publication outcome is unconfirmed. Check the original publication before retrying."}
+              The publication outcome is unconfirmed. Check the original
+              publication before retrying.
             </p>
           )}
-          <div
-            className="reviewed-inline-action data-review-actions"
-            role="group"
-            aria-label="Import review and publication"
-          >
-            {!grouped && (
+          {!state.requestId && (
+            <div
+              className="reviewed-inline-action data-review-actions"
+              role="group"
+              aria-label="Import review and publication"
+            >
               <label className="review-check">
                 <input
                   type="checkbox"
@@ -2812,7 +2721,7 @@ export function DataLoad({
                   disabled={busy || state.publicationUncertain}
                   onChange={(event) => {
                     setAllowWarnings(event.target.checked);
-                    setReviewedPublish(false);
+
                     setState((current) => ({
                       ...current,
                       previewToken: "",
@@ -2820,136 +2729,37 @@ export function DataLoad({
                     }));
                   }}
                 />
-                Permit reviewed warnings
+                Allow import warnings
               </label>
-            )}
-            <button
-              {...transferAction(
-                busy ||
-                  !canPreview ||
-                  unresolvedPublication ||
-                  !!state.receiptId,
-                preview,
-              )}
-            >
-              Preview exact changes
-            </button>
-            <label className="review-check">
-              <input
-                type="checkbox"
-                checked={reviewedPublish}
-                disabled={
-                  busy ||
-                  !reviewCurrent ||
-                  !state.previewToken ||
-                  Boolean(state.errorCount) ||
-                  state.publicationUncertain ||
-                  Boolean(state.warningCount && !allowWarnings)
-                }
-                onChange={(event) => setReviewedPublish(event.target.checked)}
-              />
-              I reviewed the exact set and clear counts
-            </label>
-            <button
-              {...transferAction(
-                busy ||
-                  (state.publicationUncertain && !grouped
-                    ? !canRead
-                    : !publishReady),
-                () => publish(state.publicationUncertain && !grouped),
-              )}
-            >
-              {grouped
-                ? state.publicationUncertain
-                  ? "Retry the same reviewed publication"
-                  : "Publish reviewed numeric rows"
-                : state.publicationUncertain && activity !== "publish"
-                  ? "Check original publication status"
-                  : "Start durable publication"}
-            </button>
-            {!grouped && state.publicationUncertain && publishReady && (
-              <button {...transferAction(busy, () => publish())}>
-                Retry original publication
-              </button>
-            )}
-          </div>
-          <dl className="receipt-facts">
-            <dt>Publication</dt>
-            <dd>
-              {state.receiptId
-                ? "Published"
-                : state.requestId
-                  ? "Submitted"
-                  : "Prepared"}
-            </dd>
-            {grouped && reviewCurrent && state.receiptId && (
-              <>
-                <dt>Publication receipt</dt>
-                <dd>{state.receiptId}</dd>
-                <dt>Committed revision</dt>
-                <dd>{state.committedRevision}</dd>
-              </>
-            )}
-            {state.requestId && (
-              <>
-                <dt>Durable status</dt>
-                <dd>
-                  {state.status || "Accepted"}{" "}
-                  <button {...transferAction(busy || !canRead, readStatus)}>
-                    Refresh
-                  </button>
-                </dd>
-                {state.committedRevision !== null && (
-                  <>
-                    <dt>Publication outcome</dt>
-                    <dd>
-                      <button onClick={() => setInspectReceipt(true)}>
-                        View publication outcome
-                      </button>
-                    </dd>
-                  </>
+              <button
+                {...transferAction(
+                  busy || !canPreview || unresolvedPublication,
+                  () => preview(),
                 )}
-              </>
-            )}
-          </dl>
-          {showReview && state.artifactId && (
-            <button
-              {...transferAction(busy || !canReadDiagnostics, readDiagnostics)}
-            >
-              Read validation diagnostics
-            </button>
+              >
+                Preview exact changes
+              </button>
+
+              <button
+                {...transferAction(
+                  busy ||
+                    (state.publicationUncertain ? !canRead : !publishReady),
+                  (origin) => publish(state.publicationUncertain, origin),
+                )}
+              >
+                {state.publicationUncertain && activity !== "publish"
+                  ? "Check original publication status"
+                  : "Import changes"}
+              </button>
+              {state.publicationUncertain && publishReady && (
+                <button
+                  {...transferAction(busy, (origin) => publish(false, origin))}
+                >
+                  Retry original publication
+                </button>
+              )}
+            </div>
           )}
-        </div>
-      )}
-      {showReview && canReadDiagnostics && diagnostics.length > 0 && (
-        <div className="react-grid-scroll">
-          <table className="react-cube-grid">
-            <caption>CSV validation diagnostics</caption>
-            <thead>
-              <tr>
-                <th scope="col">Severity</th>
-                <th scope="col">Code</th>
-                <th scope="col">Row</th>
-                <th scope="col">Field</th>
-                <th scope="col">Coordinate</th>
-                <th scope="col">Message</th>
-              </tr>
-            </thead>
-            <tbody>
-              {diagnostics.map((item, index) => (
-                <tr key={`${item.code}-${index}`}>
-                  <td>{item.severity}</td>
-                  <td>{item.code}</td>
-                  <td>{item.rowIndex ?? "—"}</td>
-                  <td>{item.field || "—"}</td>
-                  <td>
-                    {item.coordinate ? JSON.stringify(item.coordinate) : "—"}
-                  </td>
-                  <td>{item.message}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
         </div>
       )}
       {inspectReceipt && app && state.receiptId && (
@@ -2968,11 +2778,6 @@ export function DataLoad({
           {error}
         </div>
       )}
-      <p className="authority-note">
-        {grouped
-          ? "A successful publication returns the batch receipt and committed revision."
-          : "Submitting starts publication. Wait for Completed and view the outcome to confirm the committed result."}
-      </p>
     </section>
   );
 }

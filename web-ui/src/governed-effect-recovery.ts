@@ -49,6 +49,7 @@ type Protocol<Details, Result> = {
 };
 
 const receiptFunction = "application.operation.receipt.read";
+export type GovernedEffectActivity = "submitting" | "retrying" | "checking";
 
 export function useGovernedEffectRecovery<Details, Result>(
   scope: Scope | undefined,
@@ -58,8 +59,10 @@ export function useGovernedEffectRecovery<Details, Result>(
   onRecorded: (details: Details, result: Result) => void,
 ) {
   const [saved, setSaved] = useState<OriginalChange<Details> | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [activity, setActivity] = useState<GovernedEffectActivity | null>(null);
+  const busy = activity !== null;
   const [message, setMessage] = useState("");
+  const [refusalCode, setRefusalCode] = useState<string | null>(null);
   const [receiptMissing, setReceiptMissing] = useState(false);
   const [admissionExpired, setAdmissionExpired] = useState(false);
   const active = useRef<AbortController | null>(null);
@@ -94,6 +97,30 @@ export function useGovernedEffectRecovery<Details, Result>(
         : protocol.receiptResult && catalog?.functions[receiptFunction]),
   );
   const useReadRecovery = Boolean(protocol.receiptResult || protocol.stateRead);
+  function supportsExpiredLookup(packet: AdmittedEffectPacket) {
+    const contract = catalog?.operationContracts?.[
+      String(packet.body.program.function)
+    ] as
+      | {
+          replay?: {
+            expiredAdmission?: {
+              supported?: boolean;
+              strategy?: string;
+              transports?: { browserPath?: string };
+            };
+          };
+        }
+      | undefined;
+    const replay = contract?.replay?.expiredAdmission;
+    return (
+      replay?.supported === true &&
+      replay.strategy === "lookup_original_accepted_intent_only" &&
+      replay.transports?.browserPath === protocol.path
+    );
+  }
+  const expiredLookupSupported = Boolean(
+    original && supportsExpiredLookup(original.packet),
+  );
   const retryReady =
     canRetry &&
     Boolean(recovery.lease) &&
@@ -102,6 +129,7 @@ export function useGovernedEffectRecovery<Details, Result>(
     canRetry &&
     Boolean(recovery.lease) &&
     receiptMissing &&
+    expiredLookupSupported &&
     (!useReadRecovery || admissionExpired);
   const accessKey = [
     ...protocol.functions,
@@ -113,18 +141,20 @@ export function useGovernedEffectRecovery<Details, Result>(
 
   useLayoutEffect(() => {
     setMessage("");
+    setRefusalCode(null);
     setReceiptMissing(false);
     return () => active.current?.abort();
   }, [context, owner, accessKey]);
 
   useLayoutEffect(() => setAdmissionExpired(false), [owner]);
 
-  function start() {
+  function start(activity: GovernedEffectActivity) {
     if (active.current) return null;
     const controller = new AbortController();
     active.current = controller;
-    setBusy(true);
+    setActivity(activity);
     setMessage("");
+    setRefusalCode(null);
     setReceiptMissing(false);
     return controller;
   }
@@ -132,7 +162,7 @@ export function useGovernedEffectRecovery<Details, Result>(
   function finish(controller: AbortController) {
     if (active.current !== controller) return;
     active.current = null;
-    setBusy(false);
+    setActivity(null);
   }
 
   function record(
@@ -176,6 +206,7 @@ export function useGovernedEffectRecovery<Details, Result>(
       if (first && protocol.initialRefusal(reason)) {
         recovery.release(lease, null);
         setSaved(null);
+        setRefusalCode(reason instanceof ApiError ? reason.code : null);
         setMessage(
           reason instanceof Error ? reason.message : "Change rejected.",
         );
@@ -190,10 +221,14 @@ export function useGovernedEffectRecovery<Details, Result>(
               ? "The original admission expired. Check the current state again."
               : "The original admission expired. Check its receipt again.",
           );
-        } else {
+        } else if (supportsExpiredLookup(attempt.packet)) {
           setReceiptMissing(true);
           setMessage(
             "The original request expired, and the server found no receipt.",
+          );
+        } else {
+          setMessage(
+            "The original request expired. Its outcome is still unconfirmed.",
           );
         }
       } else {
@@ -209,7 +244,7 @@ export function useGovernedEffectRecovery<Details, Result>(
       !catalog?.functions[String(body.program.function)]
     )
       return;
-    const controller = start();
+    const controller = start("submitting");
     if (!controller) return;
     try {
       const packet = protocol.stateRead
@@ -227,12 +262,20 @@ export function useGovernedEffectRecovery<Details, Result>(
       setSaved(attempt);
       await send(attempt, lease, controller, true);
     } catch (reason) {
-      if (!controller.signal.aborted)
+      if (!controller.signal.aborted) {
+        // Admission failed before an effect was dispatched. Never use this
+        // classification for a replay of an earlier unknown outcome.
+        setRefusalCode(
+          protocol.initialRefusal(reason) && reason instanceof ApiError
+            ? reason.code
+            : null,
+        );
         setMessage(
           reason instanceof Error
             ? reason.message
             : `Unable to submit the ${protocol.subject}.`,
         );
+      }
     } finally {
       finish(controller);
     }
@@ -240,7 +283,7 @@ export function useGovernedEffectRecovery<Details, Result>(
 
   async function retry() {
     if (!original || !retryReady || !recovery.lease) return;
-    const controller = start();
+    const controller = start("retrying");
     if (!controller) return;
     try {
       const lease = recovery.retain(original, recovery.lease);
@@ -256,7 +299,7 @@ export function useGovernedEffectRecovery<Details, Result>(
   async function checkReceipt() {
     const lease = recovery.lease;
     if (!original || !lease || !canCheckReceipt) return;
-    const controller = start();
+    const controller = start("checking");
     if (!controller) return;
     try {
       const body = original.packet.body;
@@ -386,7 +429,14 @@ export function useGovernedEffectRecovery<Details, Result>(
     setReceiptMissing(false);
     setAdmissionExpired(false);
     setMessage("");
+    setRefusalCode(null);
     return original.details;
+  }
+
+  function clearRefusal() {
+    if (original || active.current) return;
+    setMessage("");
+    setRefusalCode(null);
   }
 
   return {
@@ -397,10 +447,14 @@ export function useGovernedEffectRecovery<Details, Result>(
     review: canRetry && original ? original.details : null,
     reviewedProgram: canRetry && original ? original.packet.body.program : null,
     retryReady,
+    supportsReceiptCheck: useReadRecovery,
     canCheckReceipt: canCheckReceipt && Boolean(recovery.lease),
     canCloseRecovery,
     busy,
+    activity,
     message,
+    refusalCode,
+    clearRefusal,
     submit,
     retry,
     checkReceipt,

@@ -1,0 +1,60 @@
+.capability-heading-actions {
+  display: flex;
+  align-items: start;
+  justify-content: flex-end;
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-left: auto;
+}
+.workspace-guidance {
+  min-width: 0;
+  max-width: min(360px, 100%);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.workspace-guidance > summary {
+  width: fit-content;
+  margin-left: auto;
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 6px 10px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.workspace-guidance[open] {
+  padding-bottom: 10px;
+}
+.workspace-guidance > p {
+  margin: 8px 0;
+  max-width: 360px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.workspace-guidance > button {
+  min-height: 32px;
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+  padding: 6px 10px;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+}
+.workspace-guidance > button[aria-current="page"] {
+  color: var(--accent);
+  border-color: currentColor;
+}
+.capability-page > .capability-heading {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.capability-page > .capability-heading > div {
+  width: auto;
+}
+.capability-page > .capability-heading:has(.workspace-guidance[open]) {
+  align-items: flex-start;
+}

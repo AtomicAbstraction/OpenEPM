@@ -127,10 +127,15 @@ export function authorizedAuthoringContext(
       !dimension ||
       typeof dimension.dimensionId !== "string" ||
       typeof dimension.name !== "string" ||
+      typeof dimension.nameLookupAllowed !== "boolean" ||
       dimension.referenceMode !== "symbolic"
     )
       throw new Error("Invalid authorized metadata context.");
-    return { dimensionId: dimension.dimensionId, name: dimension.name };
+    return {
+      dimensionId: dimension.dimensionId,
+      name: dimension.name,
+      nameLookupAllowed: dimension.nameLookupAllowed,
+    };
   });
   return {
     dimensions,
@@ -156,27 +161,11 @@ export function authoringCompletions(
     "/documentation/architecture/python-authoring/";
   if (typeof reference !== "string")
     throw new Error("Invalid authorized authoring contract.");
-  for (const method of [
-    "member",
-    "member_list",
-    "hierarchy",
-    "children",
-    "descendants",
-    "ancestors",
-    "siblings",
-    "leaves",
-    "attribute",
-  ])
-    completions.push({
-      label: method,
-      insertText: method,
-      kind: "function",
-      detail: "Open EPM selection primitive",
-      documentation: `Compose a typed ${method} selection against authorized application metadata.`,
-      referenceUrl: reference,
-    });
   for (const dimension of dimensions) {
-    const expression = `context.app.dimension(${JSON.stringify(dimension.name)})`;
+    const lookup = dimension.nameLookupAllowed
+      ? dimension.name
+      : dimension.dimensionId;
+    const expression = `context.app.dimension(${JSON.stringify(lookup)})`;
     completions.push({
       label: dimension.name,
       insertText: expression,
@@ -188,8 +177,91 @@ export function authoringCompletions(
   return completions;
 }
 
+export type PythonEnvironmentBinding = {
+  environmentId: string;
+  environmentStateToken: string;
+};
+
+/** Method availability comes from the selected immutable SDK, never metadata. */
+export function environmentAuthoringCompletions(
+  value: unknown,
+  binding: PythonEnvironmentBinding,
+): PythonCompletionDescriptor[] {
+  const envelope = record(value);
+  if (
+    !envelope ||
+    envelope.environmentId !== binding.environmentId ||
+    envelope.environmentStateToken !== binding.environmentStateToken
+  )
+    throw new Error("Python environment suggestions are stale.");
+  if (envelope.available === false && envelope.inventory === null) return [];
+  const inventory = record(envelope.inventory);
+  const classes = record(inventory?.classes);
+  const dimension = record(classes?.Dimension);
+  const members = record(dimension?.members);
+  if (
+    envelope.available !== true ||
+    inventory?.format !== "openepm-sdk-authoring-inventory-v1" ||
+    typeof inventory.digest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(inventory.digest) ||
+    typeof inventory.sourceDigest !== "string" ||
+    !/^[a-f0-9]{64}$/.test(inventory.sourceDigest) ||
+    !classes ||
+    Object.keys(classes).length > 128 ||
+    !members ||
+    Object.keys(members).length > 128
+  )
+    throw new Error("Invalid Python environment suggestions.");
+  const result: PythonCompletionDescriptor[] = [];
+  for (const [name, value] of Object.entries(members)) {
+    const member = record(value);
+    if (
+      !/^[A-Za-z][A-Za-z0-9_]{0,99}$/.test(name) ||
+      !member ||
+      !["method", "class", "static", "property"].includes(
+        String(member.kind),
+      ) ||
+      typeof member.documentation !== "string" ||
+      member.documentation.length > 512 ||
+      (member.kind !== "property" &&
+        (typeof member.signature !== "string" ||
+          member.signature.length > 4096))
+    )
+      throw new Error("Invalid Python environment suggestions.");
+    if (member.kind === "property") continue;
+    result.push({
+      label: name,
+      insertText: name,
+      kind: "function",
+      detail: `Dimension.${name}${member.signature}`,
+      documentation: member.documentation,
+    });
+  }
+  return result;
+}
+
 export function buildIsPending(build: PythonBuildStatus) {
   return ["accepted", "ready", "running", "cancel_requested"].includes(
     build.status,
   );
+}
+
+/** Presentation only. Build state, currentness and activation authority remain separate. */
+export function pythonBuildStatusLabel(build: PythonBuildStatus): string {
+  switch (build.status) {
+    case "accepted":
+    case "ready":
+      return "queued";
+    case "sealed":
+      return build.purpose === "Validation" ? "passed" : "complete";
+    case "cancel_requested":
+      return "cancellation requested";
+    case "running":
+    case "failed":
+    case "cancelled":
+    case "expired":
+      return build.status;
+    default:
+      return "status unavailable";
+  }
 }

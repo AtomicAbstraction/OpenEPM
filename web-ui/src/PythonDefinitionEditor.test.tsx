@@ -5,10 +5,14 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { PythonDefinitionEditor } from "./PythonDefinitionEditor";
 import { PythonSourceValidation } from "./PythonSourceValidation";
-import { installOperationAdmissionFixture } from "./test-setup";
+import {
+  installOperationAdmissionFixture,
+  operationAdmissionResponse,
+} from "./test-setup";
 import type { PythonDefinitionKind } from "./PythonDefinitionEditor";
 import type { ApplicationCatalog } from "./types";
 import {
@@ -106,6 +110,517 @@ const source = {
 };
 const response = (result: unknown) => new Response(JSON.stringify({ result }));
 
+it.each([
+  ["ApplicationRule", true],
+  ["ApplicationRule", false],
+  ["MemberList", true],
+  ["MemberList", false],
+  ["CalculatedMember", true],
+  ["CalculatedMember", false],
+] as const)(
+  "keeps authoring guidance idle while inspecting %s with write permission=%s",
+  async (kind, writable) => {
+    const functions: ApplicationCatalog["functions"] = {
+      ...catalog.functions,
+      "metadata.authoring.context": {},
+      "python.environment.authoring.read": {},
+    };
+    if (!writable) delete functions["python.program.save"];
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const name = JSON.parse(init.body).program.function;
+        calls.push(name);
+        if (name === "python.program.read") return response(source);
+        if (name === "metadata.authoring.context") return response({});
+        if (name === "python.environment.authoring.read")
+          return response({ available: false });
+        throw new Error(`Unexpected ${name}`);
+      }),
+    );
+    render(
+      <PythonDefinitionEditor
+        app={app}
+        catalog={{ ...catalog, functions }}
+        kind={kind}
+        binding={binding}
+      />,
+    );
+    const editor = await screen.findByLabelText(`${kind} Python source editor`);
+    await waitFor(() => expect(editor).toHaveValue(source.sourceText));
+    expect(editor).toHaveAttribute("readonly");
+    expect(editor).toHaveAttribute("data-completions", "[]");
+    expect(calls).toEqual(["python.program.read"]);
+  },
+);
+
+it("opens a saved source reference in inspection mode without transient authoring reads", async () => {
+  const calls: string[] = [];
+  let finish!: (value: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const name = JSON.parse(init.body).program.function;
+      calls.push(name);
+      if (name === "python.program.read")
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      if (name === "metadata.authoring.context") return response({});
+      if (name === "python.environment.list")
+        return response(approvedEnvironments);
+      throw new Error(`Unexpected ${name}`);
+    }),
+  );
+  render(
+    <PythonDefinitionEditor
+      app={app}
+      catalog={{
+        ...catalog,
+        functions: { ...catalog.functions, "metadata.authoring.context": {} },
+      }}
+      kind="ApplicationRule"
+      sourceReference={{
+        programId: source.programId,
+        sourceToken: source.sourceToken,
+        sourceDigest: source.sourceDigest,
+      }}
+    />,
+  );
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  expect(calls).toEqual(["python.program.read"]);
+  await act(async () => finish(response(source)));
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveValue(source.sourceText);
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveAttribute("readonly");
+  expect(calls).toEqual(["python.program.read"]);
+});
+
+it("aborts pending guidance when write permission ends even if metadata reading remains granted", async () => {
+  let finish!: (value: Response) => void;
+  let signal: AbortSignal | undefined;
+  let reads = 0;
+  const authorizedCatalog = {
+    ...catalog,
+    applicationAccess: {
+      ...catalog.applicationAccess,
+      issuer: "issuer",
+      subjectId: "author",
+    },
+  };
+  const metadata = {
+    ...app,
+    metadataRevision: 4,
+    policyRevision: 2,
+    securityRevision: 1,
+    schemaEpoch: 1,
+    authority: { issuer: "issuer", subjectId: "author" },
+    references: {
+      metadata: {
+        ...app,
+        metadataRevision: 4,
+        authorizationScopeDigest: "a".repeat(64),
+        dimensions: [
+          {
+            dimensionId: "Account",
+            name: "Account",
+            referenceMode: "symbolic",
+            nameLookupAllowed: true,
+          },
+        ],
+      },
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const name = JSON.parse(init.body).program.function;
+      if (name === "python.environment.list")
+        return response(approvedEnvironments);
+      if (name === "metadata.authoring.context") {
+        reads += 1;
+        signal = init.signal;
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      }
+      throw new Error(`Unexpected ${name}`);
+    }),
+  );
+  const functions = { ...catalog.functions, "metadata.authoring.context": {} };
+  const content = (writable: boolean) => (
+    <PythonDefinitionEditor
+      app={app}
+      catalog={{
+        ...authorizedCatalog,
+        functions: writable ? functions : { "metadata.authoring.context": {} },
+      }}
+      kind="ApplicationRule"
+      template={source.sourceText}
+    />
+  );
+  const rendered = render(content(true));
+  await waitFor(() => expect(finish).toBeTypeOf("function"));
+  rendered.rerender(content(false));
+  expect(signal?.aborted).toBe(true);
+  await act(async () => finish(response(metadata)));
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveAttribute("data-completions", "[]");
+  rendered.rerender(content(true));
+  await waitFor(() => expect(reads).toBe(2));
+  await act(async () => finish(response(metadata)));
+  await waitFor(() =>
+    expect(
+      screen
+        .getByLabelText("ApplicationRule Python source editor")
+        .getAttribute("data-completions"),
+    ).toContain("Account"),
+  );
+});
+
+it.each([false, true])(
+  "keeps saved-source SDK guidance when editing with environment discovery=%s",
+  async (canChoose) => {
+    const functions = { ...catalog.functions };
+    if (!canChoose) delete functions["python.environment.list"];
+    const saved = {
+      ...source,
+      environmentAuthoring: {
+        environmentId: source.environmentId,
+        environmentStateToken: source.environmentStateToken,
+        available: true,
+        inventory: {
+          format: "openepm-sdk-authoring-inventory-v1",
+          digest: "f".repeat(64),
+          sourceDigest: "e".repeat(64),
+          classes: {
+            Dimension: {
+              members: {
+                children: {
+                  kind: "method",
+                  signature: "(parent)",
+                  documentation: "Immediate children.",
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body.program.function);
+        if (body.program.function === "python.environment.list")
+          return response({
+            environments: [
+              {
+                environment_id: source.environmentId,
+                state_token: source.environmentStateToken,
+                status: "Active",
+              },
+            ],
+            nextAfterEnvironmentId: null,
+          });
+        expect(body.program.function).toBe("python.program.read");
+        return response(saved);
+      }),
+    );
+    const view = render(
+      <PythonDefinitionEditor
+        app={app}
+        catalog={{ ...catalog, functions }}
+        kind="ApplicationRule"
+        binding={binding}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("ApplicationRule Python source editor"),
+      ).toHaveValue(source.sourceText),
+    );
+    expect(
+      screen.getByLabelText("ApplicationRule Python source editor"),
+    ).toHaveAttribute("data-completions", "[]");
+    expect(calls).toEqual(["python.program.read"]);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit current source" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("ApplicationRule Python source editor"),
+      ).not.toHaveAttribute("readonly"),
+    );
+    await waitFor(() =>
+      expect(
+        screen
+          .getByLabelText("ApplicationRule Python source editor")
+          .getAttribute("data-completions"),
+      ).toContain("Dimension.children(parent)"),
+    );
+    expect(calls).toEqual(
+      canChoose
+        ? [
+            "python.program.read",
+            "python.program.read",
+            "python.environment.list",
+          ]
+        : ["python.program.read", "python.program.read"],
+    );
+    view.unmount();
+  },
+);
+
+it("refreshes committed source policy before admitting the next private test", async () => {
+  let saved = false;
+  let finishRefresh!: () => void;
+  const refreshed = new Promise<void>((resolve) => {
+    finishRefresh = resolve;
+  });
+  const changed = vi.fn();
+  const tests: any[] = [];
+  const descriptor = {
+    kind: "ApplicationRule",
+    definitionId: "definition",
+    parameters: [],
+  };
+  const validation = {
+    buildId: "1".repeat(32),
+    purpose: "Validation",
+    status: "sealed",
+    current: true,
+    ownedByCaller: true,
+    definition: descriptor,
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const fn = body.program?.function;
+      if (fn === "python.environment.list")
+        return response({
+          environments: [
+            {
+              environment_id: "approved",
+              state_token: "d".repeat(64),
+              status: "Active",
+            },
+          ],
+          nextAfterEnvironmentId: null,
+        });
+      if (fn === "python.program.read")
+        return response({
+          ...source,
+          declaredOutput: {
+            kind: "ApplicationRule",
+            definitionId: "definition",
+          },
+          ...(saved
+            ? {
+                stateToken: "f".repeat(64),
+                sourceToken: "e".repeat(64),
+                status: "Inactive",
+                active: false,
+                valid: false,
+                executable: false,
+                reason: "validation_required",
+                validation,
+              }
+            : {}),
+        });
+      if (fn === "python.program.save") {
+        saved = true;
+        return response({
+          stateToken: "f".repeat(64),
+          sourceToken: "e".repeat(64),
+          sourceDigest: digest,
+          status: "Inactive",
+          metadataRevision: 4,
+          policyRevision: 3,
+          schemaEpoch: 1,
+          validation,
+        });
+      }
+      if (fn === "python.program.test") {
+        tests.push(body.program.arguments);
+        return response({
+          buildId: "2".repeat(32),
+          purpose: "ImpactTest",
+          status: "failed",
+          current: true,
+        });
+      }
+      throw new Error(`Unexpected ${JSON.stringify(body)}`);
+    }),
+  );
+  installOperationAdmissionFixture("9");
+  function Workspace() {
+    const [current, setCurrent] = useState({
+      ...catalog,
+      functions: { ...catalog.functions, "python.program.test": {} },
+    });
+    return (
+      <PythonDefinitionEditor
+        app={app}
+        catalog={current}
+        kind="ApplicationRule"
+        binding={binding}
+        definitionId="definition"
+        onChanged={changed}
+        onRefreshCatalog={async () => {
+          await refreshed;
+          const next = {
+            ...current,
+            revisions: { ...current.revisions, policy: 3 },
+          };
+          setCurrent(next);
+          return next;
+        }}
+      />
+    );
+  }
+  render(<Workspace />);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Edit current source" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByLabelText("ApplicationRule Python source editor"),
+    ).not.toHaveAttribute("readonly"),
+  );
+  fireEvent.change(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+    { target: { value: source.sourceText + "# Changed source\n" } },
+  );
+  const save = screen.getByRole("button", { name: "Save and validate source" });
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  await screen.findByText("Source saved.");
+  expect(changed).toHaveBeenCalledWith({
+    kind: "ApplicationRule",
+    definitionId: "definition",
+  });
+  expect(screen.getByRole("button", { name: "Test source" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Test source" }));
+  expect(tests).toEqual([]);
+  await act(async () => finishRefresh());
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Test source" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Test source" }));
+  await waitFor(() => expect(tests).toHaveLength(1));
+  expect(tests[0]).toMatchObject({
+    programSourceToken: "e".repeat(64),
+    expectedMetadataRevision: 4,
+    expectedPolicyRevision: 3,
+    expectedSchemaEpoch: 1,
+  });
+});
+
+it("preserves external input focus while source arrives, then focuses the editable source", async () => {
+  setDraftIdentity("designer");
+  let finish!: (response: Response) => void;
+  const read = vi.fn<typeof fetch>(async () =>
+    response({ ...source, validation: null }),
+  );
+  read.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  vi.stubGlobal("fetch", read);
+  render(
+    <>
+      <input aria-label="Runtime amount" />
+      <PythonDefinitionEditor
+        app={app}
+        catalog={{
+          ...catalog,
+          functions: { "python.program.read": {}, "python.program.save": {} },
+        }}
+        kind="ApplicationRule"
+        definitionId="forecast"
+        binding={binding}
+        sourceHeading="h3"
+      />
+    </>,
+  );
+  const input = screen.getByLabelText("Runtime amount");
+  input.focus();
+  fireEvent.change(input, { target: { value: "125000.00" } });
+  await act(async () => finish(response({ ...source, validation: null })));
+  await screen.findByRole("button", { name: "Edit current source" });
+  expect(screen.getByLabelText("Runtime amount")).toBe(input);
+  expect(input).toHaveValue("125000.00");
+  expect(input).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "Edit current source" }));
+  await waitFor(() =>
+    expect(screen.getByRole("heading", { name: "Source draft" })).toHaveFocus(),
+  );
+  fireEvent.change(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+    { target: { value: "# Unsaved draft\n" + source.sourceText } },
+  );
+  expect(
+    screen.getByLabelText("Current definition availability"),
+  ).toHaveTextContent("Saved source: Active · Executable");
+  expect(screen.getByLabelText("Runtime amount")).toBe(input);
+  expect(input).toHaveValue("125000.00");
+  expect(
+    read.mock.calls.map(
+      ([, init]) => JSON.parse(String(init?.body)).program.function,
+    ),
+  ).toEqual(["python.program.read", "python.program.read"]);
+});
+
+it("leaves external input focus unchanged when source inspection is refused", async () => {
+  let finish!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve;
+        }),
+    ),
+  );
+  const currentness = vi.fn();
+  render(
+    <>
+      <input aria-label="Runtime amount" />
+      <PythonDefinitionEditor
+        app={app}
+        catalog={{ ...catalog, functions: { "python.program.read": {} } }}
+        kind="ApplicationRule"
+        binding={binding}
+        onSourceCurrentness={currentness}
+      />
+    </>,
+  );
+  const input = screen.getByLabelText("Runtime amount");
+  input.focus();
+  await act(async () =>
+    finish(
+      new Response(JSON.stringify({ error: "ACCESS_DENIED" }), { status: 403 }),
+    ),
+  );
+  await screen.findByRole("button", { name: "Retry bound source" });
+  expect(screen.getByLabelText("Runtime amount")).toBe(input);
+  expect(input).toHaveFocus();
+  expect(currentness).toHaveBeenLastCalledWith("unavailable");
+  expect(
+    screen.queryByLabelText("ApplicationRule Python source editor"),
+  ).not.toBeInTheDocument();
+});
+
 it.each(["current", "changed source", "changed environment"] as const)(
   "lets a design-only user edit the bound source while preserving its exact state (%s)",
   async (caseName) => {
@@ -170,7 +685,7 @@ it.each(["current", "changed source", "changed environment"] as const)(
     );
     await waitFor(() => expect(editor).not.toHaveAttribute("readonly"));
     expect(
-      screen.getByText("Approved environment: approved"),
+      screen.getByText("Python environment: approved"),
     ).toBeInTheDocument();
     expect(
       screen.queryByLabelText("ApplicationRule source environment"),
@@ -434,13 +949,11 @@ it.each([
     );
     expect(screen.getByText(/Validation: expired/)).toBeInTheDocument();
     expect(
-      screen.getByText(/An expired build does not itself deactivate/),
-    ).toHaveTextContent(
-      "current actor authority, approved environment, dependencies and execution fences",
-    );
+      screen.getByText(/An expired validation result does not deactivate/),
+    ).toHaveTextContent("an already active definition");
     expect(
-      screen.getByRole("button", { name: "Activate source" }),
-    ).toBeDisabled();
+      screen.queryByRole("button", { name: "Activate source" }),
+    ).not.toBeInTheDocument();
     const revoked = {
       ...catalog,
       functions: {},
@@ -688,8 +1201,8 @@ it("rejects a Validation that compiles a different definition and keeps its sour
   );
   await screen.findByLabelText("ApplicationRule Python source editor");
   expect(
-    screen.getByRole("button", { name: "Activate source" }),
-  ).toBeDisabled();
+    screen.queryByRole("button", { name: "Activate source" }),
+  ).not.toBeInTheDocument();
 });
 it("ignores a late bound-source read after an application change", async () => {
   let finish: (value: Response) => void = () => undefined;
@@ -887,6 +1400,84 @@ const approvedEnvironments = {
   nextAfterEnvironmentId: null,
 };
 
+it.each([
+  "current",
+  "stale",
+  "other-owner",
+  "different-source",
+  "different-purpose",
+])(
+  "retains only exact current validation diagnostics when editing (%s)",
+  async (mode) => {
+    const details = {
+      ...diagnostic,
+      sourceDigest: mode === "different-source" ? "f".repeat(64) : digest,
+    };
+    const saved = {
+      ...source,
+      status: "Inactive",
+      active: false,
+      executable: false,
+      valid: false,
+      reason: "validation_required",
+      validation: {
+        buildId: "failed-build",
+        purpose: mode === "different-purpose" ? "ImpactTest" : "Validation",
+        status: "failed",
+        current: mode !== "stale",
+        ownedByCaller: mode !== "other-owner",
+        diagnostics: details,
+      },
+    };
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        calls.push(body.program.function);
+        if (body.program.function === "python.environment.list")
+          return response(approvedEnvironments);
+        expect(body.program.function).toBe("python.program.read");
+        return response(saved);
+      }),
+    );
+    render(
+      <PythonDefinitionEditor
+        app={app}
+        catalog={catalog}
+        kind="ApplicationRule"
+        binding={{ ...binding, active: false }}
+        template="starter"
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Edit current source" }),
+    );
+    const editor = screen.getByLabelText(
+      "ApplicationRule Python source editor",
+    );
+    await waitFor(() => expect(editor).not.toHaveAttribute("readonly"));
+    expect(editor).toHaveValue(source.sourceText);
+    expect(editor).toHaveAttribute(
+      "data-diagnostics",
+      mode === "current" ? JSON.stringify(diagnostic) : "",
+    );
+    expect(
+      screen.getByRole("button", { name: "Activate source" }),
+    ).toBeDisabled();
+    fireEvent.change(editor, {
+      target: { value: source.sourceText + "# correction\n" },
+    });
+    expect(editor).toHaveAttribute("data-diagnostics", "");
+    expect(
+      calls.every(
+        (name) =>
+          name === "python.program.read" || name === "python.environment.list",
+      ),
+    ).toBe(true);
+  },
+);
+
 it.each(["worker", "synchronous"] as const)(
   "preserves authored source and binds exact %s diagnostics to the typed editor",
   async (delivery) => {
@@ -1022,6 +1613,7 @@ it("immediately removes metadata suggestions on security revocation and rejects 
             dimensionId: "account",
             name: "Account",
             referenceMode: "symbolic",
+            nameLookupAllowed: true,
           },
         ],
       },
@@ -1070,91 +1662,135 @@ it("immediately removes metadata suggestions on security revocation and rejects 
   expect(editor).toHaveAttribute("data-completions", "[]");
 });
 
-it("reopens current source and activates only its exact current typed impact Test without confirmation", async () => {
-  const definition = {
-    kind: "ApplicationRule",
-    definitionId: "definition",
-  };
-  const testedSource = {
-    ...source,
-    status: "Inactive",
-    active: false,
-    executable: false,
-    reason: "inactive",
-    latestImpactTest: {
-      buildId: "exact-impact",
-      purpose: "ImpactTest",
-      status: "sealed",
-      current: true,
-      definition,
-    },
-  };
-  const calls: any[] = [];
-  let activated = false;
-  vi.stubGlobal("confirm", vi.fn());
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_url, init) => {
-      const body = JSON.parse(init.body);
-      calls.push(body);
-      if (body.program?.function === "python.program.read")
-        return response({
-          ...testedSource,
-          status: activated ? "Active" : "Inactive",
-          active: activated,
-          executable: activated,
-          reason: activated ? null : "inactive",
-        });
-      if (body.program?.function === "python.program.activate") {
-        activated = true;
-        return response({});
-      }
-      throw new Error(`Unexpected ${JSON.stringify(body)}`);
-    }),
-  );
-  const changed = vi.fn();
-  const element = (context = catalog) => (
-    <PythonDefinitionEditor
-      app={app}
-      catalog={{
-        ...context,
-        functions: { ...context.functions, "python.program.test": {} },
-      }}
-      kind="ApplicationRule"
-      binding={binding}
-      definitionId="definition"
-      onChanged={changed}
-      onRefreshCatalog={async () => {
-        const refreshed = {
+it.each(["activate", "deactivate"] as const)(
+  "changes current source status directly through %s with exact state and activation validation",
+  async (action) => {
+    const definition = {
+      kind: "ApplicationRule",
+      definitionId: "definition",
+    };
+    const testedSource = {
+      ...source,
+      declaredOutput: definition,
+      status: "Inactive",
+      active: false,
+      executable: false,
+      reason: "inactive",
+      latestImpactTest: {
+        buildId: "exact-impact",
+        purpose: "ImpactTest",
+        status: "sealed",
+        current: true,
+        definition,
+      },
+    };
+    const calls: any[] = [];
+    let activated = action === "deactivate";
+    vi.stubGlobal("confirm", vi.fn());
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        if (body.action === "artifact") {
+          if (action === "deactivate")
+            return new Response(
+              JSON.stringify({ code: "PYTHON_BUILD_ARTIFACT_UNAVAILABLE" }),
+              { status: 409 },
+            );
+          const text = JSON.stringify({
+            format: "openepm-python-impact-v1",
+            status: "complete",
+            sourceDigest: source.sourceDigest,
+            businessDataChanged: false,
+            parameters: {},
+            definitionParameters: {},
+            baseline: { data_revision: 1 },
+            rows: [],
+            counts: {},
+          });
+          const bytes = new TextEncoder().encode(text);
+          return response({
+            buildId: "exact-impact",
+            section: "Impact",
+            encoding: "base64",
+            sourceDigest: source.sourceDigest,
+            sectionDigest: "e".repeat(64),
+            planDigest: "f".repeat(64),
+            offset: 0,
+            totalBytes: bytes.length,
+            chunkBase64: btoa(String.fromCharCode(...bytes)),
+            nextCursor: null,
+          });
+        }
+        if (body.program?.function === "python.program.read")
+          return response({
+            ...testedSource,
+            status: activated ? "Active" : "Inactive",
+            active: activated,
+            executable: activated,
+            reason: activated ? null : "inactive",
+          });
+        if (body.program?.function === `python.program.${action}`) {
+          activated = action === "activate";
+          return response({});
+        }
+        throw new Error(`Unexpected ${JSON.stringify(body)}`);
+      }),
+    );
+    const changed = vi.fn();
+    const element = (context = catalog) => (
+      <PythonDefinitionEditor
+        app={app}
+        catalog={{
           ...context,
-          revisions: { ...context.revisions, metadata: 5 },
-        };
-        view.rerender(element(refreshed));
-        return refreshed;
-      }}
-    />
-  );
-  installOperationAdmissionFixture("f");
-  const view = render(element());
-  const activate = await screen.findByRole("button", {
-    name: "Activate source",
-  });
-  await waitFor(() => expect(activate).toBeEnabled());
-  const editor = screen.getByLabelText("ApplicationRule Python source editor");
-  expect(editor).toHaveValue(source.sourceText);
-  expect(editor).toHaveAttribute("readonly");
-  fireEvent.click(activate);
-  await waitFor(() => expect(changed).toHaveBeenCalledWith(definition));
-  expect(
-    calls.find((body) => body.program?.function === "python.program.activate")
-      .program.arguments,
-  ).toMatchObject({
-    programId: "source",
-    expectedStateToken: source.stateToken,
-    validationBuildId: "exact-impact",
-  });
-  expect(window.confirm).not.toHaveBeenCalled();
-});
+          functions: { ...context.functions, "python.program.test": {} },
+        }}
+        kind="ApplicationRule"
+        binding={binding}
+        definitionId="definition"
+        onChanged={changed}
+        onRefreshCatalog={async () => {
+          const refreshed = {
+            ...context,
+            revisions: { ...context.revisions, metadata: 5 },
+          };
+          view.rerender(element(refreshed));
+          return refreshed;
+        }}
+      />
+    );
+    installOperationAdmissionFixture("f");
+    const view = render(element());
+    const activate = await screen.findByRole("button", {
+      name: action === "activate" ? "Activate source" : "Deactivate source",
+    });
+    await waitFor(() => expect(activate).toBeEnabled());
+    const editor = screen.getByLabelText(
+      "ApplicationRule Python source editor",
+    );
+    expect(editor).toHaveValue(source.sourceText);
+    expect(editor).toHaveAttribute("readonly");
+    fireEvent.click(activate);
+    await waitFor(() => expect(changed).toHaveBeenCalledWith(definition));
+    expect(
+      calls.find(
+        (body) => body.program?.function === `python.program.${action}`,
+      ).program.arguments,
+    ).toMatchObject({
+      programId: "source",
+      expectedStateToken: source.stateToken,
+      ...(action === "activate" ? { validationBuildId: "exact-impact" } : {}),
+    });
+    if (action === "deactivate")
+      expect(
+        calls.find(
+          (body) => body.program?.function === "python.program.deactivate",
+        ).program.arguments,
+      ).not.toHaveProperty("validationBuildId");
+    expect(window.confirm).not.toHaveBeenCalled();
+  },
+);
 
 it.each(["issuer", "subjectId"] as const)(
   "clears an open bound source on a same-application %s switch and rejects its late response",
@@ -1404,12 +2040,63 @@ it("keeps Save unavailable when its selected environment is no longer approved",
   view.rerender(element(2));
   await waitFor(() => expect(requests).toHaveLength(2));
   expect(save).toBeDisabled();
+  expect(
+    screen.getByLabelText("ApplicationRule source environment"),
+  ).toBeDisabled();
+  expect(
+    await screen.findByText(/No active Python environment is configured/),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Activate source" })).toBeNull();
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveValue(source.sourceText);
   fireEvent.click(save);
   expect(
     requests.every(
       (body) => body.program.function === "python.environment.list",
     ),
   ).toBe(true);
+  available = true;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check for environments" }),
+  );
+  await waitFor(() => expect(save).toBeEnabled());
+  expect(screen.getByLabelText("ApplicationRule source ID")).toHaveValue(
+    "source",
+  );
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveValue(source.sourceText);
+});
+
+it("distinguishes a failed environment read from missing application setup", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => {
+      throw new Error("Environment read failed");
+    }),
+  );
+  render(
+    <PythonDefinitionEditor
+      app={app}
+      catalog={catalog}
+      kind="ApplicationRule"
+      template="draft"
+    />,
+  );
+  await screen.findByText("Environment read failed");
+  expect(
+    screen.getByRole("option", { name: "Unable to load environments" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByText(/No active Python environment is configured/),
+  ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Check for environments" }),
+  ).toBeEnabled();
+  expect(
+    screen.getByLabelText("ApplicationRule Python source editor"),
+  ).toHaveValue("draft");
 });
 
 it("reloads current validation after a restored draft is saved with a new source digest", async () => {
@@ -1501,69 +2188,84 @@ it("reloads current validation after a restored draft is saved with a new source
   expect(
     screen.getByLabelText("ApplicationRule Python source editor"),
   ).toHaveAttribute("readonly");
-  expect(screen.getByText("Validation: sealed")).toBeInTheDocument();
+  expect(screen.getByText("Validation: passed")).toBeInTheDocument();
 });
 
-it("saves a declared group-owned rule and observes the author's validation through source inspection", async () => {
-  const calls: Array<{
-    url: string;
-    program?: { function: string; arguments: Record<string, unknown> };
-  }> = [];
-  const validation = {
-    buildId: "a".repeat(32),
-    purpose: "Validation",
-    status: "accepted",
-  };
-  const functions = Object.fromEntries(
-    [
-      "python.program.save",
-      "python.program.read",
-      "python.environment.list",
-    ].map((name) => [name, {}]),
-  );
-  vi.stubGlobal(
-    "fetch",
-    vi.fn<typeof fetch>(async (url, init) => {
-      const body = JSON.parse(String(init?.body));
-      calls.push({ url: String(url), program: body.program });
-      if (body.program?.function === "python.environment.list")
-        return response({
-          environments: [
-            {
-              environment_id: "approved",
-              state_token: digest,
-              status: "Active",
+it.each([false, true])(
+  "keeps a newly saved group rule and its validation with context refresh=%s",
+  async (refreshContext) => {
+    const saved = vi.fn(() => {
+      expect(unsavedWorkSnapshot()).toEqual([]);
+    });
+    const calls: Array<{
+      url: string;
+      program?: { function: string; arguments: Record<string, unknown> };
+    }> = [];
+    const validation = {
+      buildId: "a".repeat(32),
+      purpose: "Validation",
+      status: "accepted",
+    };
+    const functions = Object.fromEntries(
+      [
+        "python.program.save",
+        "python.program.read",
+        "python.environment.list",
+      ].map((name) => [name, {}]),
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(async (url, init) => {
+        const body = JSON.parse(String(init?.body));
+        calls.push({ url: String(url), program: body.program });
+        if (body.program?.function === "python.environment.list")
+          return response({
+            environments: [
+              {
+                environment_id: "approved",
+                state_token: digest,
+                status: "Active",
+              },
+            ],
+            nextAfterEnvironmentId: null,
+          });
+        if (body.program?.function === "python.program.save")
+          return response({
+            stateToken: source.stateToken,
+            sourceToken: source.sourceToken,
+            status: "Inactive",
+            sourceDigest: digest,
+            validation,
+            ...(refreshContext ? { policyRevision: 3 } : {}),
+          });
+        if (body.program?.function === "python.program.read")
+          return response({
+            ...source,
+            programId: "press-rule",
+            declaredOutput: {
+              kind: "ApplicationRule",
+              definitionId: "press-rule",
             },
-          ],
-          nextAfterEnvironmentId: null,
-        });
-      if (body.program?.function === "python.program.save")
-        return response({
-          stateToken: source.stateToken,
-          sourceToken: source.sourceToken,
-          status: "Inactive",
-          sourceDigest: digest,
-          validation,
-        });
-      if (body.program?.function === "python.program.read")
-        return response({
-          defined: true,
-          programId: "press-rule",
-          validation: {
-            ...validation,
-            status: "sealed",
-            current: true,
-            ownedByCaller: true,
-          },
-        });
-      throw new Error("Unexpected request");
-    }),
-  );
-  installOperationAdmissionFixture("e");
-  render(
-    <PythonDefinitionEditor
-      app={app}
-      catalog={{
+            defined: true,
+            active: undefined,
+            valid: undefined,
+            sourceCurrent: undefined,
+            executable: undefined,
+            status: "Inactive",
+            reason: undefined,
+            validation: {
+              ...validation,
+              status: "sealed",
+              current: true,
+              ownedByCaller: true,
+            },
+          });
+        throw new Error("Unexpected request");
+      }),
+    );
+    installOperationAdmissionFixture("e");
+    function Workspace({ actor = "author" }: { actor?: string }) {
+      const [current, setCurrent] = useState<ApplicationCatalog>({
         ...catalog,
         functions,
         applicationAccess: {
@@ -1571,32 +2273,322 @@ it("saves a declared group-owned rule and observes the author's validation throu
           workspaceAdministrator: false,
           authorizationModel: "group_assignments",
         },
-      }}
-      kind="ApplicationRule"
-      template={source.sourceText}
-    />,
+      });
+      return (
+        <PythonDefinitionEditor
+          app={app}
+          catalog={{
+            ...current,
+            applicationAccess: {
+              ...current.applicationAccess,
+              issuer: "issuer",
+              subjectId: actor,
+            },
+          }}
+          kind="ApplicationRule"
+          template="starter source"
+          onSourceSaved={saved}
+          onRefreshCatalog={async () => {
+            const next = {
+              ...current,
+              revisions: { ...current.revisions, policy: 3 },
+            };
+            setCurrent(next);
+            return next;
+          }}
+        />
+      );
+    }
+    const view = render(<Workspace />);
+    fireEvent.change(screen.getByLabelText("ApplicationRule source ID"), {
+      target: { value: "press-rule" },
+    });
+    fireEvent.change(
+      screen.getByLabelText("ApplicationRule Python source editor"),
+      {
+        target: { value: source.sourceText },
+      },
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Save and validate source" }),
+      ).toBeEnabled(),
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Save and validate source" }),
+    );
+    await screen.findByText("Validation: passed");
+    expect(saved).toHaveBeenCalledOnce();
+    expect(unsavedWorkSnapshot()).toEqual([]);
+    expect(
+      screen.getByLabelText("ApplicationRule Python source editor"),
+    ).toHaveValue(source.sourceText);
+    expect(
+      screen.getByLabelText("ApplicationRule Python source editor"),
+    ).toHaveAttribute("readonly");
+    expect(
+      calls.find((c) => c.program?.function === "python.program.save")?.program
+        ?.arguments.definition,
+    ).toMatchObject({
+      programId: "press-rule",
+      declaredOutput: { kind: "ApplicationRule", definitionId: "press-rule" },
+    });
+    expect(calls.filter((c) => c.url === "/api/python-build")).toHaveLength(0);
+    expect(
+      screen.queryByRole("button", { name: "Refresh compiled definition" }),
+    ).toBeNull();
+    const reads = calls.filter(
+      (call) => call.program?.function === "python.program.read",
+    ).length;
+    view.rerender(<Workspace actor="another-author" />);
+    await waitFor(() =>
+      expect(
+        screen.getByLabelText("ApplicationRule Python source editor"),
+      ).toHaveValue("starter source"),
+    );
+    expect(screen.queryByText("Validation: passed")).toBeNull();
+    expect(
+      calls.filter((call) => call.program?.function === "python.program.read"),
+    ).toHaveLength(reads);
+  },
+);
+
+it.each(["ApplicationRule", "CalculatedMember"] as const)(
+  "declares the new %s owner before saving in a legacy-authorized application",
+  async (kind) => {
+    const writes: any[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.program?.function === "python.environment.list")
+          return response(approvedEnvironments);
+        if (body.program?.function === "python.program.save") {
+          writes.push(body);
+          return response({
+            ...source,
+            status: "Inactive",
+            validation: {
+              buildId: "new-definition-validation",
+              purpose: "Validation",
+              status: "sealed",
+              current: true,
+              definition: { kind, definitionId: "new-definition" },
+            },
+          });
+        }
+        throw new Error(`Unexpected request ${JSON.stringify(body)}`);
+      }),
+    );
+    installOperationAdmissionFixture("9");
+    render(
+      <PythonDefinitionEditor
+        app={app}
+        catalog={catalog}
+        kind={kind}
+        template={source.sourceText}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText(`${kind} source ID`), {
+      target: { value: "new-definition" },
+    });
+    const save = screen.getByRole("button", {
+      name: "Save and validate source",
+    });
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(writes).toHaveLength(1));
+    expect(writes[0].program.arguments.definition).toMatchObject({
+      programId: "new-definition",
+      sourceText: source.sourceText,
+      declaredOutput: { kind, definitionId: "new-definition" },
+    });
+  },
+);
+
+it("configures an environment in place and keeps source work through the policy refresh", async () => {
+  let configured = false;
+  const environmentToken = "8".repeat(64);
+  const functions = {
+    ...catalog.functions,
+    "python.environment.profile.list": {},
+    "python.environment.read": {},
+    "python.environment.register": {},
+  };
+  const writes: any[] = [];
+  const profile = {
+    profileId: "runtime",
+    environmentId: "runtime",
+    imageDigest: "sha256:" + "7".repeat(64),
+    compilerVersions: [],
+    manifestDigest: "9".repeat(64),
+    environmentVersion: 1,
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url === "/api/operation-admission")
+        return operationAdmissionResponse("1");
+      const fn = body.program.function;
+      if (fn === "python.environment.list")
+        return response({
+          environments: configured
+            ? [
+                {
+                  environment_id: "runtime",
+                  state_token: environmentToken,
+                  status: "Active",
+                },
+              ]
+            : [],
+          nextAfterEnvironmentId: null,
+        });
+      if (fn === "python.environment.profile.list")
+        return response({ profiles: [profile] });
+      if (fn === "python.environment.read")
+        return response({ defined: false, environment: null });
+      expect(fn).toBe("python.environment.register");
+      writes.push(body);
+      configured = true;
+      return Response.json({
+        languageVersion: 2,
+        function: fn,
+        result: {
+          operationId: body.idempotencyKey,
+          environmentId: "runtime",
+          profileId: "runtime",
+          imageDigest: profile.imageDigest,
+          manifestDigest: "9".repeat(64),
+          stateToken: environmentToken,
+          status: "Active",
+          metadataRevision: 4,
+          policyRevision: 3,
+          schemaEpoch: 1,
+        },
+      });
+    }),
   );
-  fireEvent.change(screen.getByLabelText("ApplicationRule source ID"), {
-    target: { value: "press-rule" },
+  function Workspace() {
+    const [current, setCurrent] = useState({ ...catalog, functions });
+    return (
+      <PythonDefinitionEditor
+        app={app}
+        catalog={current}
+        kind="ApplicationRule"
+        template="original source"
+        onRefreshCatalog={async () => {
+          const next = {
+            ...current,
+            revisions: { ...current.revisions, policy: 3 },
+          };
+          setCurrent(next);
+          return next;
+        }}
+      />
+    );
+  }
+  render(<Workspace />);
+  const sourceInput = screen.getByRole("textbox", {
+    name: "ApplicationRule Python source editor",
   });
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "ApplicationRule source ID" }),
+    { target: { value: "forecast" } },
+  );
+  fireEvent.change(sourceInput, { target: { value: "my unchanged draft" } });
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Set up environment" }),
+  );
+  const setup = await screen.findByRole("button", {
+    name: "Configure environment",
+  });
+  await waitFor(() => expect(setup).toBeEnabled());
+  fireEvent.click(setup);
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Save and validate source" }),
-    ).toBeEnabled(),
+      screen.getByRole("combobox", {
+        name: "ApplicationRule source environment",
+      }),
+    ).toHaveValue(JSON.stringify(["runtime", environmentToken])),
   );
-  fireEvent.click(
+  expect(
+    screen.getByRole("textbox", { name: "ApplicationRule source ID" }),
+  ).toHaveValue("forecast");
+  expect(sourceInput).toHaveValue("my unchanged draft");
+  expect(screen.getByRole("heading", { name: "Source draft" })).toHaveFocus();
+  expect(
     screen.getByRole("button", { name: "Save and validate source" }),
+  ).toBeEnabled();
+  expect(writes).toHaveLength(1);
+});
+
+it("keeps the validation sidebar for original recovery after validation permission is removed", async () => {
+  let original: unknown;
+  const calls: any[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      calls.push(body);
+      if (body.program?.function === "python.program.validate") {
+        original = {
+          program: body.program,
+          idempotencyKey: body.idempotencyKey,
+        };
+        return new Response(JSON.stringify({ error: "APPLICATION_BUSY" }), {
+          status: 409,
+        });
+      }
+      expect(body.originalRequest).toEqual(original);
+      return response({
+        buildId: "8".repeat(32),
+        purpose: "Validation",
+        status: "failed",
+      });
+    }),
   );
-  await screen.findByText("Validation: sealed");
-  expect(
-    calls.find((c) => c.program?.function === "python.program.save")?.program
-      ?.arguments.definition,
-  ).toMatchObject({
-    programId: "press-rule",
-    declaredOutput: { kind: "ApplicationRule", definitionId: "press-rule" },
+  installOperationAdmissionFixture("8");
+  const allowed = {
+    ...catalog,
+    functions: { ...catalog.functions, "python.program.validate": {} },
+  };
+  const props = {
+    app,
+    catalog: allowed,
+    source: { ...source, validation: null },
+    contextKey: "same-source",
+    suspended: false,
+    onAccepted: vi.fn(),
+    sidebar: true,
+  };
+  const view = render(<PythonSourceValidation {...props} />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Validate saved source" }),
+  );
+  const recover = await screen.findByRole("button", {
+    name: "Check original validation",
   });
-  expect(calls.filter((c) => c.url === "/api/python-build")).toHaveLength(0);
+  await waitFor(() => expect(recover).toBeEnabled());
+  view.rerender(
+    <PythonSourceValidation
+      {...props}
+      catalog={{ ...allowed, functions: { "python.program.read": {} } }}
+    />,
+  );
   expect(
-    screen.queryByRole("button", { name: "Refresh compiled definition" }),
-  ).toBeNull();
+    screen.queryByRole("button", { name: "Validate saved source" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("heading", { name: "Source validation" }),
+  ).toBeInTheDocument();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Check original validation" }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("region", { name: "Validate saved source" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(calls).toHaveLength(2);
 });

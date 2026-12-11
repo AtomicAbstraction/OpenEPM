@@ -1,6 +1,20 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ApiError, readProgram } from "./api";
 import type { ApplicationCatalog, Scope } from "./types";
+import { recordedTimestampLabel } from "./workflow-display";
+
+// Group receipt reads cover only the actor's authorized planning-policy
+// operations. Numeric saves and calculation steps use their own result reads.
+// This controls the UI affordance; the core still authorizes every receipt read.
+export function canInspectNonPolicyReceipt(
+  catalog: ApplicationCatalog | null | undefined,
+): boolean {
+  return Boolean(
+    catalog &&
+      catalog.applicationAccess.authorizationModel !== "group_assignments" &&
+      catalog.functions["application.operation.receipt.read"],
+  );
+}
 
 type Receipt = {
   operationId: string;
@@ -205,9 +219,11 @@ export function outcomeReadError(reason: unknown): string {
 function ReceiptOutcome({
   scope: { workspaceId, applicationId },
   operationId,
+  onRead,
 }: {
   scope: Scope;
   operationId: string;
+  onRead: () => void;
 }) {
   const [readAttempt, setReadAttempt] = useState(0);
   const [result, setResult] = useState<
@@ -236,6 +252,9 @@ function ReceiptOutcome({
       });
     return () => controller.abort();
   }, [workspaceId, applicationId, operationId, readAttempt]);
+  useEffect(() => {
+    if (result) onRead();
+  }, [result, onRead]);
 
   return (
     <>
@@ -266,6 +285,16 @@ function ReceiptOutcome({
   );
 }
 
+const outcomeLabels: Record<string, string> = {
+  function: "Operation",
+  status: "Status",
+  changedCount: "Changed count",
+  setCount: "Set count",
+  clearCount: "Cleared count",
+  committedCount: "Committed count",
+  rejectedCount: "Rejected count",
+};
+
 function ReceiptSummary({ receipt }: { receipt: Receipt }) {
   const visibleOutcome = Object.entries(receipt.outcome).filter(([key]) =>
     VISIBLE_OUTCOME_FIELDS.has(key),
@@ -276,7 +305,11 @@ function ReceiptSummary({ receipt }: { receipt: Receipt }) {
       <dl className="receipt-facts">
         <div>
           <dt>Recorded at</dt>
-          <dd>{new Date(receipt.committedAt).toLocaleString()}</dd>
+          <dd>
+            <time dateTime={receipt.committedAt} title={receipt.committedAt}>
+              {recordedTimestampLabel(receipt.committedAt)}
+            </time>
+          </dd>
         </div>
       </dl>
       <h3>Outcome summary</h3>
@@ -284,13 +317,13 @@ function ReceiptSummary({ receipt }: { receipt: Receipt }) {
         <dl className="receipt-facts">
           {visibleOutcome.map(([key, value]) => (
             <div key={key}>
-              <dt>{key}</dt>
+              <dt>{outcomeLabels[key] || key}</dt>
               <dd>{String(value)}</dd>
             </div>
           ))}
         </dl>
       ) : (
-        <p>No additional safe outcome fields were recorded.</p>
+        <p>No additional outcome details were recorded.</p>
       )}
     </>
   );
@@ -313,12 +346,26 @@ export function ReceiptInspector({
   const heading = useRef<HTMLHeadingElement>(null);
   const panel = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
+  const openingPosition = useRef<{ x: number; y: number } | null>(null);
   useEffect(() => {
     const active = heading.current?.ownerDocument.activeElement;
     if (active instanceof HTMLElement && !panel.current?.contains(active))
       returnFocus.current = active;
-    heading.current?.focus({ preventScroll: true });
+    heading.current?.focus();
+    openingPosition.current = { x: window.scrollX, y: window.scrollY };
   }, [operationId]);
+  const revealOutcome = useCallback(() => {
+    const position = openingPosition.current;
+    openingPosition.current = null;
+    // Reveal the expanded result only while the user is still waiting here.
+    if (
+      position &&
+      heading.current === document.activeElement &&
+      position.x === window.scrollX &&
+      position.y === window.scrollY
+    )
+      panel.current?.scrollIntoView?.({ block: "nearest" });
+  }, []);
   useEffect(
     () => () => {
       if (returnFocus.current?.isConnected) returnFocus.current.focus();
@@ -355,6 +402,7 @@ export function ReceiptInspector({
           ])}
           scope={scope}
           operationId={operationId}
+          onRead={revealOutcome}
         />
       )}
     </section>

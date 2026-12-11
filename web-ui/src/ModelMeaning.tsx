@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import "./model-meaning.css";
 import { ApiError, readProgram } from "./api";
 import {
   activeFactDimensions,
@@ -143,6 +144,8 @@ export function ModelMeaning({
   onRefreshCatalog?: (signal?: AbortSignal) => Promise<ApplicationCatalog>;
 }) {
   const [open, setOpen] = useState(false);
+  const resultHeading = useRef<HTMLHeadingElement>(null);
+  const coordinateSetup = useRef<HTMLDivElement>(null);
   const [checkedGrain, setCheckedGrain] = useState<GrainCheck | null>(null);
   const [members, setMembers] = useState<Record<string, string>>({});
   const [picker, setPicker] = useState<{
@@ -457,9 +460,15 @@ export function ModelMeaning({
   }
   const visible =
     inspectAvailable && example?.context === context ? example : null;
+  useLayoutEffect(() => {
+    if (visible) {
+      resultHeading.current?.focus({ preventScroll: true });
+      resultHeading.current?.scrollIntoView?.({ block: "start" });
+    }
+  }, [visible]);
   return (
     <details
-      className="context-note"
+      className="context-note model-meaning"
       onToggle={(event) => {
         const expanded = event.currentTarget.open;
         setOpen(expanded);
@@ -468,9 +477,8 @@ export function ModelMeaning({
     >
       <summary ref={summary}>Model meaning and one worked coordinate</summary>
       <p>
-        Start with a business question, such as “What capacity follows from
-        these hours and rates?” Define the quantity, its unit, the time basis
-        and what an absent value means before writing a calculation.
+        Read the dimension meanings and inspect one exact coordinate, its stored
+        value, member attributes and calendar period.
       </p>
       {currentRecheck && (
         <>
@@ -520,92 +528,94 @@ export function ModelMeaning({
           record that choice in its description.
         </p>
       )}
-      <table className="react-cube-grid">
-        <caption>
-          Persisted dimension meaning at metadata revision {metadataRevision}
-        </caption>
-        <thead>
-          <tr>
-            <th>Dimension and ID</th>
-            <th>Role</th>
-            <th>Current description</th>
-          </tr>
-        </thead>
-        <tbody>
-          {active.map((dimension) => (
-            <tr key={dimension.dimension_id}>
-              <th>
-                {dimension.name} ({dimension.dimension_id})
-              </th>
-              <td>
-                {dimension.model_role === "Currency"
-                  ? "Currency (context)"
-                  : dimension.model_role}
-              </td>
-              <td>
-                {dimension.detailed_description ||
-                  dimension.short_description ||
-                  "Meaning has not been described in metadata."}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      <p>
-        Record model meaning in dimension and member descriptions and typed
-        attributes. Define eligibility and relationships explicitly; a shared
-        resource must not gain capacity merely because it has several eligible
-        skills. Declare time order and conversion rules. Amount and Ratio are
-        arithmetic kinds; physical units such as hours, FTE and cases need
-        explicit application meaning.
-      </p>
-      <p>
-        Business scenarios contain their own facts and assumptions. A private
-        Test and activating a current definition are separate operations.
-        Copying a scenario requires an explicit source, destination, scope and
-        destination policy.
-      </p>
-      {grainStatus === "ready" && !inspectAvailable && (
-        <p>Worked-coordinate inspection is unavailable in this context.</p>
-      )}
-      {inspectAvailable && (
-        <fieldset disabled={busy}>
-          <legend>Choose one member per fact dimension</legend>
-          {factDimensions.map((dimension) => (
-            <div
-              className="model-coordinate-member"
-              key={dimension.dimension_id}
-            >
-              <label>
-                {dimension.name} ({dimension.dimension_id})
-                <input
-                  aria-label={`Example ${dimension.dimension_id}`}
-                  value={members[dimension.dimension_id] || ""}
-                  onChange={(event) =>
-                    editMember(dimension.dimension_id, event.target.value)
-                  }
-                />
-              </label>
-              {canPickMember && (
-                <button
-                  type="button"
-                  aria-label={`Choose ${dimension.name} member`}
-                  onClick={() => setPicker({ context, dimension })}
+      <div className="model-meaning-layout">
+        <div
+          className="model-meaning-reference"
+          role="region"
+          aria-label="Dimension meanings"
+          tabIndex={0}
+        >
+          <table className="react-cube-grid">
+            <caption>
+              Persisted dimension meaning at metadata revision{" "}
+              {metadataRevision}
+            </caption>
+            <thead>
+              <tr>
+                <th>Dimension and ID</th>
+                <th>Role</th>
+                <th>Current description</th>
+              </tr>
+            </thead>
+            <tbody>
+              {active.map((dimension) => (
+                <tr key={dimension.dimension_id}>
+                  <th>
+                    {dimension.name === dimension.dimension_id
+                      ? dimension.name
+                      : `${dimension.name} (${dimension.dimension_id})`}
+                  </th>
+                  <td>
+                    {dimension.model_role === "Currency"
+                      ? "Currency (context)"
+                      : dimension.model_role}
+                  </td>
+                  <td>
+                    {dimension.detailed_description ||
+                      dimension.short_description ||
+                      "Not described"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <div className="model-coordinate-setup" ref={coordinateSetup}>
+          {grainStatus === "ready" && !inspectAvailable && (
+            <p>Worked-coordinate inspection is unavailable in this context.</p>
+          )}
+          {inspectAvailable && (
+            <fieldset disabled={busy}>
+              <legend>Choose one member per fact dimension</legend>
+              {factDimensions.map((dimension) => (
+                <div
+                  className="model-coordinate-member"
+                  key={dimension.dimension_id}
                 >
-                  Choose member
-                </button>
-              )}
-            </div>
-          ))}
-          <button
-            type="button"
-            disabled={!ready}
-            onClick={() => void inspect()}
-          >
-            Inspect worked coordinate
-          </button>
-        </fieldset>
-      )}
+                  <label>
+                    {dimension.name === dimension.dimension_id
+                      ? dimension.name
+                      : `${dimension.name} (${dimension.dimension_id})`}
+                    <input
+                      aria-label={`Example ${dimension.dimension_id}`}
+                      value={members[dimension.dimension_id] || ""}
+                      onChange={(event) =>
+                        editMember(dimension.dimension_id, event.target.value)
+                      }
+                    />
+                  </label>
+                  {canPickMember && (
+                    <button
+                      type="button"
+                      aria-label={`Choose ${dimension.name} member`}
+                      onClick={() => setPicker({ context, dimension })}
+                    >
+                      Choose…
+                    </button>
+                  )}
+                </div>
+              ))}
+              <button
+                type="button"
+                disabled={!ready}
+                onClick={() => void inspect()}
+              >
+                Inspect worked coordinate
+              </button>
+            </fieldset>
+          )}
+        </div>
+      </div>
       {currentPicker && (
         <MemberSelectionDialog
           app={app}
@@ -645,24 +655,30 @@ export function ModelMeaning({
       {busy && <p role="status">Reading the exact coordinate…</p>}
       {error && <p role="alert">{error}</p>}
       {visible && (
-        <section aria-label="Worked coordinate evidence">
+        <section
+          className="model-coordinate-result"
+          aria-label="Worked coordinate evidence"
+        >
+          <div className="model-coordinate-result-heading">
+            <h3 ref={resultHeading} tabIndex={-1}>
+              Worked coordinate
+            </h3>
+            <button
+              type="button"
+              onClick={() => {
+                coordinateSetup.current
+                  ?.querySelector<HTMLInputElement>("input")
+                  ?.focus({ preventScroll: true });
+                coordinateSetup.current?.scrollIntoView?.({ block: "start" });
+              }}
+            >
+              Change coordinate
+            </button>
+          </div>
           <p>
             Stored raw inputs. No calculation or policy is inferred from the
             member names.
           </p>
-          <ul>
-            {visible.meanings.map((member) => (
-              <li key={member.dimension}>
-                {member.dimension}: {member.member_id} —{" "}
-                {member.detailed_description ||
-                  member.short_description ||
-                  "No persisted description"}
-                {member.numeric_value_kind
-                  ? `; arithmetic kind ${member.numeric_value_kind}`
-                  : ""}
-              </li>
-            ))}
-          </ul>
           {visible.rows.length ? (
             visible.rows.map((row, index) => (
               <p key={index}>
@@ -680,6 +696,39 @@ export function ModelMeaning({
           ) : (
             <p>No stored value is visible at this exact coordinate.</p>
           )}
+          <div
+            className="model-meaning-reference"
+            role="region"
+            aria-label="Selected member meanings"
+            tabIndex={0}
+          >
+            <table className="react-cube-grid">
+              <caption>Selected member meanings</caption>
+              <thead>
+                <tr>
+                  <th>Dimension</th>
+                  <th>Member</th>
+                  <th>Meaning</th>
+                </tr>
+              </thead>
+              <tbody>
+                {visible.meanings.map((member) => (
+                  <tr key={member.dimension}>
+                    <th scope="row">{member.dimension}</th>
+                    <td>{member.member_id}</td>
+                    <td>
+                      {member.detailed_description ||
+                        member.short_description ||
+                        "No persisted description"}
+                      {member.numeric_value_kind
+                        ? `; arithmetic kind ${member.numeric_value_kind}`
+                        : ""}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
           {canReadAttributes && (
             <WorkedMemberAttribute
               scope={app}
@@ -714,6 +763,28 @@ export function ModelMeaning({
         onReadFailure={invalidateContext}
         onRecorded={calendarRecorded}
       />
+      <details className="model-meaning-guidance">
+        <summary>Modeling guidance</summary>
+        <p>
+          Start with a business question, such as “What capacity follows from
+          these hours and rates?” Define the quantity, its unit, the time basis
+          and what an absent value means before writing a calculation.
+        </p>
+        <p>
+          Record model meaning in dimension and member descriptions and typed
+          attributes. Define eligibility and relationships explicitly; a shared
+          resource must not gain capacity merely because it has several eligible
+          skills. Declare time order and conversion rules. Amount and Ratio are
+          arithmetic kinds; physical units such as hours, FTE and cases need
+          explicit application meaning.
+        </p>
+        <p>
+          Business scenarios contain their own facts and assumptions. A private
+          Test and activating a current definition are separate operations.
+          Copying a scenario requires an explicit source, destination, scope and
+          destination policy.
+        </p>
+      </details>
     </details>
   );
 }

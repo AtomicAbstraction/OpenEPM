@@ -300,6 +300,9 @@ try {
           .getByText(/Validation: expired/)
           .waitFor({ state: "visible" });
         await page
+          .getByText("About validation records", { exact: true })
+          .click();
+        await page
           .getByText(/An expired build does not itself deactivate/)
           .waitFor({ state: "visible" });
         await disabledIs(

@@ -26,6 +26,7 @@ from .persistence_contract import ApplicationScope
 from .postgres_access import AccessDenied, AccessGroupsChanged, PostgresAccessChecker, VerifiedIdentity
 from .postgres_capability_contract import KNOWN_CAPABILITIES, validate_enabled_capabilities
 from .postgres_dimensional_scope import resolve_effective_dimensional_scope
+from .metadata_read_context import metadata_read_context, metadata_view_context
 from .postgres_numeric_store import PostgresNumericFactStore
 from .postgres_planning_duty_availability import group_workflow_role_unbound
 
@@ -170,11 +171,11 @@ def catalog_access_state(dsn: str, identity: VerifiedIdentity,
                 raise CatalogDiscoveryError(CATALOG_AUTHORIZATION_STALE, '$.discovery') from None
             if current != opening:
                 raise CatalogDiscoveryError(CATALOG_AUTHORIZATION_STALE, '$.discovery')
+            closing = _state(db, scope)
+            if closing is None or any(closing[key] != state[key] for key in
+                    ('security_revision', 'policy_revision', 'metadata_revision', 'schema_epoch', 'capability_revision')):
+                raise CatalogDiscoveryError(CATALOG_AUTHORIZATION_STALE, '$.discovery')
             if opening.authorization_model == 'group_assignments':
-                closing = _state(db, scope)
-                if closing is None or any(closing[key] != state[key] for key in
-                        ('security_revision', 'policy_revision', 'metadata_revision', 'schema_epoch', 'capability_revision')):
-                    raise CatalogDiscoveryError(CATALOG_AUTHORIZATION_STALE, '$.discovery')
                 state['authorization_actions'] = opening.actions
                 state['authorization_roles'] = opening.roles
             context = json.dumps(['openepm-catalog-access-context-v1',
@@ -182,6 +183,11 @@ def catalog_access_state(dsn: str, identity: VerifiedIdentity,
                 authority.scope_digest, sorted(allowed), opening.authorization_model,
                 opening.actions, opening.roles], separators=(',', ':'), ensure_ascii=True).encode('ascii')
             state['access_context'] = hmac.new(secret, context, sha256).hexdigest()
+            state['metadata_read_context'] = metadata_read_context(secret, scope,
+                identity, authority, revision=state['metadata_revision'],
+                schema_epoch=state['schema_epoch'])
+            state['metadata_view_context'] = metadata_view_context(secret, scope,
+                identity, authority, schema_epoch=state['schema_epoch'])
             return allowed, state
 
 

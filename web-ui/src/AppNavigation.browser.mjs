@@ -1,4 +1,4 @@
-// Isolated rendered regression for App/MetadataNavigation; never contacts a product backend.
+// Isolated rendered regression for App and local model navigation; never contacts a product backend.
 // Run: node web-ui/src/AppNavigation.browser.mjs [result.json]
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -39,13 +39,24 @@ const sourcePaths = [
   "src/Applications.tsx",
   "src/styles.css",
   "src/AppNavigation.browser.mjs",
-  "src/MetadataNavigation.tsx",
+  "src/application-navigation.ts",
   "src/metadata-workspace.css",
   "src/metadata-navigation.ts",
   "src/Breadcrumbs.tsx",
   "src/UiIcon.tsx",
   "src/MetadataWorkspace.tsx",
   "src/CapabilityArea.tsx",
+  "src/AdministrationWorkspaceLayout.tsx",
+  "src/WorkspaceMenu.tsx",
+  "src/WorkspaceGuidance.tsx",
+  "src/workspace-guidance.css",
+  "src/administration-workspace-layout.css",
+  "src/AdministrationSecurity.tsx",
+  "src/AuthorizationAssignments.tsx",
+  "src/AuthorizationDefinitions.tsx",
+  "src/AuthorizationCatalogue.tsx",
+  "src/EffectiveApplicationAccess.tsx",
+  "src/PlanningPolicies.tsx",
   "src/SupportingDetail.tsx",
   "src/exact-cell-mutation.tsx",
   "src/data-transfer-action.ts",
@@ -54,6 +65,11 @@ const sourcePaths = [
   "src/focused-workspaces.css",
   "src/ServerAdministration.tsx",
   "src/GlobalPanels.tsx",
+  "src/global-navigation.css",
+  "src/entry-workspaces.css",
+  "src/directory-workspace.css",
+  "src/decision-workspace.css",
+  "src/ApplicationDecisions.tsx",
   "src/MetadataRelationships.tsx",
   "src/AttributeCatalog.tsx",
   "src/metadata-data.ts",
@@ -136,12 +152,23 @@ let stage = "setup",
   currentWidth = null;
 
 async function verifySupportingDetailKeyboard(page, base, width) {
-  const coordinate = { Account: "Sales" };
+  const coordinate = {
+    Account: "Sales",
+    Entity: "Corporate",
+    Year: "FY2027",
+    Period: "Q4",
+    View: "Periodic",
+    Value: "Input",
+    Scenario: "Plan",
+    DataType: "Input",
+  };
+  const originalDescription = 'Travel, "Europe"\r\nCredit — 東京\rSecond line';
+  const visibleDescription = originalDescription.replace(/\r\n?/g, "\n");
   const row = {
     members: coordinate,
     value: {
       type: "LineDetailLiteral",
-      items: [{ description: "Travel", decimal: "12.50" }],
+      items: [{ description: originalDescription, decimal: "12.50" }],
     },
     sourceRef: "fixture-closed-sales",
   };
@@ -222,6 +249,11 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     }
     if (path === "/api/preview") {
       previews++;
+      if (previews === 1)
+        assert.equal(
+          body.program.arguments.items[0].description,
+          originalDescription + " revised",
+        );
       assert.deepEqual(body.program.arguments.coordinate, coordinate);
       assert.equal(
         body.program.arguments.expectedCellChangeId,
@@ -245,7 +277,7 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     exact: true,
   });
   const detailList = workspace.getByRole("button", {
-    name: "Read detail",
+    name: "Refresh coordinates",
     exact: true,
   });
   const open = workspace.getByRole("button", { name: "Open", exact: true });
@@ -253,12 +285,12 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     name: "Supporting detail editor",
     exact: true,
   });
-  const heading = editor.getByRole("heading", { name: "Reviewed replacement" });
-  const close = editor.getByRole("button", { name: "Close detail" });
+  const heading = editor.getByRole("heading", { name: "Detail lines" });
+  const close = editor.getByRole("button", { name: "Back to coordinates" });
   const isFocused = (control) =>
     control.evaluate((element) => element === document.activeElement);
-  await detailList.press("Enter");
   await open.waitFor();
+  await detailList.focus();
   assert(await isFocused(detailList));
   await page.keyboard.press("Tab");
   assert(await isFocused(open));
@@ -276,7 +308,7 @@ async function verifySupportingDetailKeyboard(page, base, width) {
   settleCell();
   await heading.waitFor();
   await page.waitForFunction(
-    () => document.activeElement?.textContent === "Reviewed replacement",
+    () => document.activeElement?.textContent === "Detail lines",
   );
   await page.keyboard.press("Tab");
   assert(await isFocused(close));
@@ -286,13 +318,105 @@ async function verifySupportingDetailKeyboard(page, base, width) {
 
   await page.keyboard.press("Enter");
   await heading.waitFor();
+  const existingDescription = editor
+    .getByLabel("Description", { exact: true })
+    .first();
+  if (width === 1440) {
+    await page.setViewportSize({ width: 320, height: 908 });
+    await page.setViewportSize({ width, height: 908 });
+    const restored = await workspace.evaluate((root) => {
+      const scroll = root.querySelector(".react-grid-scroll"),
+        table = scroll.querySelector("table"),
+        button = table.querySelector("button"),
+        clip = scroll.getBoundingClientRect(),
+        box = button.getBoundingClientRect();
+      return {
+        scrollWidth: scroll.scrollWidth,
+        clientWidth: scroll.clientWidth,
+        tableWidth: table.getBoundingClientRect().width,
+        scrollLeft: scroll.scrollLeft,
+        clipLeft: clip.left,
+        clipRight: clip.right,
+        actionLeft: box.left,
+        actionRight: box.right,
+      };
+    });
+    report.detailResizeReturn = restored;
+    assert(
+      restored.actionLeft >= restored.clipLeft &&
+        restored.actionRight <= restored.clipRight,
+      "Returning from narrow detail must keep coordinate actions visible: " +
+        JSON.stringify(restored),
+    );
+  }
+  const layout = await workspace.evaluate((root) => {
+    const field = root.querySelector("textarea"),
+      panel = root.querySelector(".detail-editor"),
+      listing = root.querySelector(".detail-coordinate-browser"),
+      save = root.querySelector(".detail-save-actions");
+    const box = (el) => {
+      const b = el.getBoundingClientRect();
+      return { left: b.left, top: b.top, right: b.right, bottom: b.bottom };
+    };
+    return {
+      viewport: innerWidth,
+      documentWidth: document.documentElement.scrollWidth,
+      listingVisible: getComputedStyle(listing).display !== "none",
+      field: box(field),
+      panel: box(panel),
+      save: box(save),
+      fieldFont: parseFloat(getComputedStyle(field).fontSize),
+      headingCount: root.querySelectorAll("h1").length,
+    };
+  });
+  assert.equal(
+    layout.documentWidth,
+    width,
+    "Detail must not overflow the viewport",
+  );
+  assert.equal(layout.listingVisible, width > 1100);
+  assert(layout.fieldFont >= 13);
+  assert.equal(layout.headingCount, 1);
+  assert(layout.field.left >= 0 && layout.field.right <= width);
+  if (width > 1100)
+    assert(
+      layout.save.bottom <= 908,
+      "Desktop edit actions remain in the initial viewport",
+    );
+  if (process.env.OPEN_EPM_DETAIL_SCREENSHOTS) {
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({
+      path: resolve(
+        process.env.OPEN_EPM_DETAIL_SCREENSHOTS,
+        `detail-${width}.png`,
+      ),
+      animations: "disabled",
+    });
+  }
+  assert.equal(
+    await existingDescription.inputValue(),
+    visibleDescription,
+    "The description control must display every original line break",
+  );
+  await existingDescription.fill(visibleDescription);
+  await existingDescription.press("End");
+  await existingDescription.pressSequentially(" revised");
+  await editor.getByRole("button", { name: "Preview total" }).press("Enter");
+  await workspace
+    .getByRole("alert")
+    .filter({ hasText: "The application or cell changed." })
+    .waitFor();
+  assert.equal(
+    await existingDescription.inputValue(),
+    visibleDescription + " revised",
+  );
   const add = editor.getByRole("button", { name: "Add line" });
   await add.press("Enter");
   const description = editor.getByLabel("Description", { exact: true }).last();
   assert(await isFocused(description));
   await description.fill("Fixture proposal");
   await description.press("Enter");
-  assert.equal(previews, 0);
+  assert.equal(previews, 1);
   const remove = editor.getByRole("button", { name: "Remove line 2" });
   await remove.press("Enter");
   assert(
@@ -303,13 +427,14 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     .last()
     .fill("Revised travel");
   const preview = editor.getByRole("button", {
-    name: "Preview exact replacement",
+    name: "Preview total",
   });
   await preview.press("Enter");
   await workspace
     .getByRole("alert")
     .filter({
-      hasText: "Reread the current values and preview the edit again.",
+      hasText:
+        "The application or cell changed. Reload the current value and review your edit before saving again.",
     })
     .waitFor();
   assert(await isFocused(preview));
@@ -335,8 +460,10 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     .press("Enter");
   await editor.waitFor({ state: "detached" });
   assert(await isFocused(open));
-  assert.equal(previews, 1);
+  assert.equal(previews, 2);
+  // Vite runs React StrictMode: entry mounts, aborts and remounts the first read.
   assert.deepEqual(reads, [
+    "facts.export.page",
     "facts.export.page",
     "facts.cube.scan",
     "facts.export.page",
@@ -349,38 +476,26 @@ async function verifySupportingDetailKeyboard(page, base, width) {
     enteredAndReturned: true,
     conflictPreservedDraftAndFocus: true,
     guardedDiscardReturnedFocus: true,
+    multilineDisplayAndExactEdit: true,
+    layout,
     previews,
   });
 }
 const expectedSidebar = [
   "Home",
   "Applications",
-  "My Work",
   "Server Administration",
-  "Choose application; current Navigation fixture",
+  "Choose application; current Navigation fixture fixture / navigation",
   "Overview",
-  "Grid",
-  "Data",
-  "Flows",
-  "Monitor",
-  "Metadata",
-  "Rules",
-  "Users & Security",
+  "Data views",
+  "Work",
+  "Transfers",
+  "Model",
+  "Calculations",
+  "Activity",
   "Administration",
 ];
-const expectedMetadata = [
-  "Collapse metadata navigation",
-  "Dimensions",
-  "Collapse Accounts metadata",
-  "Members",
-  "Relationships",
-  "Tree",
-  "Attributes",
-  "Security tags",
-  "Properties & access",
-  "Member Lists",
-  "Function reference",
-];
+const expectedMetadata = [];
 // BEGIN navigation owner fixture contracts (also exercised without a browser).
 const coverageApplications = [
   application,
@@ -395,23 +510,17 @@ const coverageApplications = [
 const workspaceOwners = [
   {
     page: "data",
-    name: "Data workspaces",
-    controls: [
-      "Import",
-      "Export",
-      "Supporting detail",
-      "Recent activity",
-      "Function reference",
-    ],
+    name: "Transfers workspaces",
+    controls: ["Import", "Export", "Function reference"],
   },
   {
     page: "rules",
-    name: "Rules workspaces",
+    name: "Calculations workspaces",
     controls: [
       "Python programs",
       "Calculation rules",
       "Calculated members",
-      "Schedules",
+      "Rule schedules",
       "Execution authorities",
       "Program schedules",
       "Function reference",
@@ -419,13 +528,26 @@ const workspaceOwners = [
   },
   {
     page: "lists",
-    name: "Member Lists workspaces",
+    name: "Member lists workspaces",
     controls: ["Member lists", "Function reference"],
   },
   {
     page: "security",
-    name: "Users & Security workspaces",
+    name: "Administration workspaces",
     controls: [
+      "Users & access",
+      "Effective access",
+      "Dimensional policy",
+      "Security audit",
+      "Application state",
+      "Function reference",
+    ],
+  },
+  {
+    page: "administration",
+    name: "Administration workspaces",
+    controls: [
+      "Application state",
       "Users & access",
       "Effective access",
       "Dimensional policy",
@@ -433,29 +555,49 @@ const workspaceOwners = [
       "Function reference",
     ],
   },
-  {
-    page: "administration",
-    name: "Administration workspaces",
-    controls: ["Application state", "Function reference"],
-  },
 ];
-const searchDestinations = [
-  "Home",
-  "Applications",
-  "My Work",
-  "Server Administration",
-  "Overview",
-  "Grid",
-  "Data",
-  "Metadata",
-  "Member Lists",
-  "Rules",
-  "Flows",
-  "Tasks",
-  "Monitor",
-  "Users & Security",
-  "Administration",
-];
+const searchKeywords = {
+  Home: [],
+  Applications: [],
+  "Server Administration": [],
+  Overview: [],
+  "Data views": ["grid", "numbers", "saved views"],
+  "My Work": ["tasks", "assignments"],
+  Transfers: ["data", "import", "export"],
+  Model: [
+    "metadata",
+    "dimensions",
+    "members",
+    "relationships",
+    "attributes",
+    "tree",
+  ],
+  "Member lists": ["selections"],
+  Calculations: ["rules", "python", "schedules", "authorities"],
+  Workflows: ["flows", "process"],
+  Activity: ["monitor", "jobs", "operations", "queue"],
+  "Access & policies": ["security", "users", "roles", "audit"],
+  "Application state": ["administration", "lifecycle"],
+};
+Object.assign(
+  searchKeywords,
+  Object.fromEntries(
+    [
+      "Model · Dimensions",
+      "Model · Members",
+      "Model · Relationships",
+      "Model · Tree",
+      "Model · Attributes",
+      "Model · Properties & access",
+      "Administration · Users & access",
+      "Administration · Effective access",
+      "Administration · Dimensional policy",
+      "Administration · Security audit",
+      "Administration · Function reference",
+    ].map((label) => [label, []]),
+  ),
+);
+const searchDestinations = Object.keys(searchKeywords);
 const platformReads = {
   "identity.native-user.list": { offset: 0, limit: 100 },
   "identity.group.list": { offset: 0, limit: 100 },
@@ -602,6 +744,21 @@ function validateCoverageRequest(path, method, body) {
     );
     return;
   }
+  if (path === "/api/security") {
+    assert.deepEqual(
+      body,
+      {
+        ...scope,
+        program: {
+          languageVersion: 2,
+          function: "security.application.access.list",
+          arguments: { limit: 100 },
+        },
+      },
+      "NAVIGATION_FIXTURE_SECURITY_READ_PROGRAM",
+    );
+    return;
+  }
   assert.equal(path, "/api/read", "NAVIGATION_FIXTURE_READ_ROUTE");
   const fn = body.program?.function;
   const args =
@@ -633,7 +790,11 @@ function assertOwnerInventory(entries, labels) {
       "NAVIGATION_OWNER_NAME_MISSING_DESTINATION",
     );
     assert.ok(
-      entry.text.includes(entry.destinationLabel),
+      // Accessible names can use a colon between the visibly separate area
+      // and destination. Check the same words without requiring punctuation.
+      entry.text
+        .replaceAll(":", "")
+        .includes(entry.destinationLabel.replaceAll(":", "")),
       "NAVIGATION_OWNER_CUE_MISSING_DESTINATION",
     );
   }
@@ -644,7 +805,7 @@ function assertOwnerCoverage(records, reads, widths) {
     for (const [name, count] of [
       ...workspaceOwners.map((owner) => [owner.page, owner.controls.length]),
       ["directory", 3],
-      ["metadata-views", 4],
+      ["metadata-views", 6],
     ]) {
       const match = current.filter((record) => record.owner === name);
       assert.equal(match.length, 1, "NAVIGATION_OWNER_PHASE_MISSING");
@@ -692,6 +853,7 @@ function assertOwnerCoverage(records, reads, widths) {
         ...Object.keys(platformReads),
         "metadata.relationship.list",
         "metadata.attribute-definition.list",
+        "security.application.access.list",
       ].sort(),
       "NAVIGATION_OWNER_READS_INCOMPLETE",
     );
@@ -844,7 +1006,13 @@ async function inventory(page, state, width, owner = null) {
     );
     const name =
       (await control.getAttribute("aria-label")) ||
-      (await control.innerText()).replace(/\s+/g, " ").trim();
+      (await control.evaluate((element) => {
+        const content = element.cloneNode(true);
+        content
+          .querySelectorAll('[aria-hidden="true"]')
+          .forEach((decorative) => decorative.remove());
+        return content.textContent.replace(/\s+/g, " ").trim();
+      }));
     const role = await control.evaluate(
       (el) =>
         el.getAttribute("role") || (el.tagName === "A" ? "link" : "button"),
@@ -946,7 +1114,8 @@ async function inventory(page, state, width, owner = null) {
     if (cue.topbar)
       assert.equal(cue.tooltip, name, "NAVIGATION_ACTION_CUE_MISMATCH");
     if (
-      name === "Choose application; current Navigation fixture" &&
+      name ===
+        "Choose application; current Navigation fixture fixture / navigation" &&
       state.includes("collapsed") &&
       width > 650
     )
@@ -1196,12 +1365,7 @@ async function verifyReaderNavigation(page, base, width) {
       name: "reader-home-shortcuts",
       selector: ".home-page .action-grid .action-card",
       labelSelector: "strong",
-      labels: [
-        "Explore data",
-        "Data tools",
-        "Follow a workflow",
-        "Inspect activity",
-      ],
+      labels: ["Data views", "Transfers", "Workflows", "Activity"],
     },
   ]);
   await page
@@ -1213,22 +1377,22 @@ async function verifyReaderNavigation(page, base, width) {
     {
       name: "overview-grid",
       selector: ".overview-page .page-heading button",
-      labels: ["Open Grid →"],
+      labels: ["Open data views"],
     },
     {
       name: "reader-overview-shortcuts",
       selector: ".overview-page .journey-list .action-card",
       labelSelector: "strong",
-      labels: ["Open cube grid", "Review flows"],
+      labels: ["Open data views", "Review workflows"],
     },
     {
       name: "overview-monitor",
       selector: ".overview-activity .section-title button",
-      labels: ["Open Monitor"],
+      labels: ["Open Activity"],
     },
   ]);
   await page
-    .getByRole("button", { name: "Open Monitor", exact: true })
+    .getByRole("button", { name: "Open Activity", exact: true })
     .press("Space");
   await page.waitForURL(/#\/monitor\//);
 
@@ -1270,41 +1434,74 @@ async function extendedNavigationOwners(page, base, width) {
     stage = "loading-workspace-" + owner.page;
     await page.goto(scoped(owner.page, "&section=reference"));
     const nav = page.getByRole("navigation", { name: owner.name, exact: true });
+    const administration = ["security", "administration"].includes(owner.page);
+    const menu = administration
+      ? "administration"
+      : owner.page === "rules"
+        ? "calculation"
+        : null;
+    const toggle = menu ? page.locator(`.${menu}-area-toggle`) : null;
+    const menuVisible = toggle && (await toggle.isVisible());
+    if (menuVisible) await toggle.click();
     await nav.waitFor();
-    await nav
-      .getByRole("button", { name: "Function reference", exact: true })
-      .waitFor();
+    await page.locator(".workspace-guidance > summary:visible").click();
+    const reference = page
+      .locator(".capability-heading-actions")
+      .getByRole("button", { name: "Function reference", exact: true });
+    await reference.waitFor();
     await mainNavigationStates(page, width, (state) =>
       inventoryRegion(
         owner.page,
-        `nav[aria-label="${owner.name}"] button`,
-        owner.controls,
+        `nav[aria-label="${owner.name}"] ${administration ? "a" : "button"}, ${menu ? `.${menu}-area-toggle, ` : ""}.workspace-guidance > button`,
+        [
+          ...owner.controls,
+          ...(menuVisible
+            ? [
+                `${administration ? "Administration" : "Calculations"} Function reference`,
+              ]
+            : []),
+        ],
         state,
       ),
     );
     // Explicit keyboard route activation in each owner. Returning to Reference
     // avoids invoking editor effects; unavailable editors remain honest.
-    const first = nav.getByRole("button", {
+    const first = nav.getByRole(administration ? "link" : "button", {
       name: owner.controls[0],
       exact: true,
     });
     await first.focus();
     await page.keyboard.press("Enter");
-    await page.waitForFunction(
-      (name) =>
-        document.querySelector(
-          'nav.workspace-section-nav button[aria-current="page"]',
-        )?.textContent === name,
-      owner.controls[0],
-    );
+    stage = "activate-workspace-" + owner.page;
+    if (owner.page === "lists")
+      await page.waitForFunction(
+        () =>
+          new URLSearchParams(location.hash.split("?")[1]).get("section") ===
+          "lists",
+      );
+    else if (administration)
+      await page.waitForFunction(
+        (name) =>
+          document.querySelector(
+            'nav[aria-label="Administration workspaces"] a[aria-current="page"]',
+          )?.textContent === name,
+        owner.controls[0],
+      );
+    else
+      await page.waitForFunction(
+        (name) =>
+          document.querySelector(
+            'nav.workspace-section-nav button[aria-current="page"]',
+          )?.textContent === name,
+        owner.controls[0],
+      );
     const firstRoute = new URL(page.url()).hash;
     assert.ok(
       !firstRoute.includes("section=reference"),
       "NAVIGATION_OWNER_ROUTE_UNCHANGED",
     );
-    await nav
-      .getByRole("button", { name: "Function reference", exact: true })
-      .focus();
+    await page.locator(".workspace-guidance > summary:visible").click();
+    await reference.focus();
     await page.keyboard.press("Space");
     await page.waitForFunction(
       () =>
@@ -1372,12 +1569,19 @@ async function extendedNavigationOwners(page, base, width) {
     inventoryRegion(
       "metadata-views",
       'nav[aria-label="Accounts metadata views"] button',
-      ["Members", "Relationships", "Tree", "Manage attributes"],
+      [
+        "Members",
+        "Relationships",
+        "Tree",
+        "Attributes",
+        "Security tags",
+        "Properties & access",
+      ],
       state,
     ),
   );
   await metadata
-    .getByRole("button", { name: "Manage attributes", exact: true })
+    .getByRole("button", { name: "Attributes", exact: true })
     .focus();
   await page.keyboard.press("Enter");
   await page
@@ -1393,15 +1597,21 @@ async function extendedNavigationOwners(page, base, width) {
   report.ownerCoverage.push({
     width,
     owner: "metadata-views",
-    controls: 4,
+    controls: 6,
     keyboardDestination: "attributes",
   });
 
   stage = "loading-global-search";
   await page.goto(scoped("overview"));
-  await page.getByRole("button", { name: "Search", exact: true }).waitFor();
+  await page
+    .locator(".topbar")
+    .getByRole("button", { name: "Search", exact: true })
+    .waitFor();
   await mainNavigationStates(page, width, async (state) => {
-    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await page
+      .locator(".topbar")
+      .getByRole("button", { name: "Search", exact: true })
+      .click();
     const panel = page.getByRole("dialog", {
       name: "Search Open EPM",
       exact: true,
@@ -1415,11 +1625,9 @@ async function extendedNavigationOwners(page, base, width) {
     for (const query of ["a", "o", "i", "r"]) {
       await input.fill(query);
       const expected = searchDestinations.filter((name) =>
-        name.toLowerCase().includes(query),
+        [name, ...searchKeywords[name]].join(" ").toLowerCase().includes(query),
       );
-      const group = panel.locator(".result-group").filter({
-        has: page.getByRole("heading", { name: "Destinations", exact: true }),
-      });
+      const group = panel.locator(".search-destinations");
       await group.getByRole("button").first().waitFor();
       const entries = await inventory(
         page,
@@ -1428,7 +1636,7 @@ async function extendedNavigationOwners(page, base, width) {
         {
           name: "search-destinations",
           selector:
-            '#global-search-panel .result-group:has(h3:text-is("Destinations")) > button',
+            "#global-search-panel .search-destinations .result-group > button",
           labels: expected,
           labelSelector: "strong",
           keyboardStart: "#global-search-panel input",
@@ -1444,7 +1652,7 @@ async function extendedNavigationOwners(page, base, width) {
     await input.fill("fixture");
     await inventoryRegion(
       "search-applications",
-      '#global-search-panel .result-group:has(h3:text-is("Applications")) > button',
+      "#global-search-panel .search-results > .result-group > button",
       coverageApplications.map((app) => app.name),
       state,
       { labelSelector: "strong", keyboardStart: "#global-search-panel input" },
@@ -1462,10 +1670,15 @@ async function extendedNavigationOwners(page, base, width) {
   // A real search destination and application selection use the same visible
   // results and normal keyboard handlers after their full inventory checks.
   for (const [query, label, target] of [
-    ["administration", "Administration", "administration"],
+    ["administration", "Application state", "administration"],
+    ["Attributes", "Model · Attributes", "metadata"],
     ["planning fixture", "Planning fixture", "overview"],
   ]) {
-    await page.getByRole("button", { name: "Search", exact: true }).click();
+    stage = "search-activate-" + label;
+    await page
+      .locator(".topbar")
+      .getByRole("button", { name: "Search", exact: true })
+      .click();
     const panel = page.getByRole("dialog", {
       name: "Search Open EPM",
       exact: true,
@@ -1481,10 +1694,17 @@ async function extendedNavigationOwners(page, base, width) {
       (expected) => location.hash.startsWith("#/" + expected + "/"),
       target,
     );
+    if (label === "Model · Attributes")
+      assert.equal(
+        new URLSearchParams(new URL(page.url()).hash.split("?")[1]).get(
+          "metadataSection",
+        ),
+        "attributes",
+      );
     if (label === "Planning fixture")
       await page
         .locator(
-          '.application-switcher[aria-label="Choose application; current Planning fixture"]',
+          '.application-switcher[aria-label="Choose application; current Planning fixture fixture / planning"]',
         )
         .waitFor({ state: "attached" });
     if (label === "Planning fixture")
@@ -1592,7 +1812,9 @@ try {
         "/api/platform/browser/catalog",
         "/api/tasks",
         "/api/read",
-        ...(coverageEnabled ? ["/api/platform/browser/read"] : []),
+        ...(coverageEnabled
+          ? ["/api/platform/browser/read", "/api/security"]
+          : []),
       ];
       if (
         !(
@@ -1668,6 +1890,16 @@ try {
               : {}),
           }),
         );
+      if (coverageEnabled && path === "/api/security") {
+        report.fixtureReadObservations.push({
+          width,
+          path,
+          function: "security.application.access.list",
+        });
+        return route.fulfill(
+          json({ result: { grants: [], nextAfterSubjectId: null } }),
+        );
+      }
       if (coverageEnabled && method === "POST") {
         const body = route.request().postDataJSON();
         const fn = body?.program?.function;
@@ -1751,18 +1983,30 @@ try {
     );
     stage = "loading-dimensions";
     await page
-      .getByRole("option", { name: "Loading dimensions…", exact: true })
+      .getByRole("option", {
+        name: "Loading dimensions…",
+        exact: true,
+        includeHidden: true,
+      })
       .waitFor({ state: "attached" });
     assert.equal(
       await page
-        .getByRole("option", { name: "Dimension unavailable", exact: true })
+        .getByRole("option", {
+          name: "Dimension unavailable",
+          exact: true,
+          includeHidden: true,
+        })
         .count(),
       0,
     );
     releaseDimensions();
     stage = "loading-dimensions-completion";
     await page
-      .getByRole("option", { name: "Accounts", exact: true })
+      .getByRole("option", {
+        name: "Accounts",
+        exact: true,
+        includeHidden: true,
+      })
       .waitFor({ state: "attached" });
     stage = "loading-platform-navigation";
     // Readiness is DOM existence: a closed off-canvas sidebar is correctly
@@ -1778,7 +2022,10 @@ try {
         includeHidden: true,
       })
       .waitFor({ state: "attached" });
-    const navigation = page.locator(".metadata-navigation");
+    const navigation = page.getByRole("navigation", {
+      name: "Application navigation",
+      exact: true,
+    });
     if (width <= 950) {
       await inventory(page, "initial-collapsed", width);
       assert.equal(
@@ -1787,13 +2034,6 @@ try {
           .getAttribute("aria-expanded"),
         "false",
       );
-      const railLabelOnScreen = await navigation
-        .locator(".metadata-navigation-compact-label")
-        .evaluate((el) => {
-          const box = el.getBoundingClientRect();
-          return box.width > 0 && box.right > 0 && box.left < innerWidth;
-        });
-      assert.equal(railLabelOnScreen, width > 650);
       assert.equal(
         await navigation.locator(".metadata-navigation-items").count(),
         0,
@@ -1804,20 +2044,19 @@ try {
       await page.keyboard.press("Space");
     }
     await navigation
-      .getByRole("button", { name: "Members", exact: true })
-      .waitFor({ state: "visible" });
+      .getByRole("button", { name: "Model", exact: true })
+      .waitFor();
     const visibleNames = await navigation
-      .locator(".metadata-navigation-items button b")
-      .evaluateAll((labels) =>
-        labels.map((label) => ({
-          text: label.textContent,
+      .getByRole("button")
+      .evaluateAll((buttons) =>
+        buttons.map((button) => ({
+          text: button.textContent,
           visible:
-            getComputedStyle(label).display !== "none" &&
-            label.getBoundingClientRect().width > 0 &&
-            label.getBoundingClientRect().height > 0,
+            button.getBoundingClientRect().width > 0 &&
+            button.getBoundingClientRect().height > 0,
         })),
       );
-    assert.ok(visibleNames.length >= 9);
+    assert.equal(visibleNames.length, 8);
     assert.ok(
       visibleNames.every((label) => label.visible && label.text.trim()),
     );
@@ -1928,50 +2167,15 @@ try {
       });
     }
     await inventory(page, "expanded", width);
-    // Disclosures keep focus while removing and restoring their descendants.
-    const metadataToggle = navigation.getByRole("button", {
-      name: "Collapse metadata navigation",
-      exact: true,
-    });
-    await metadataToggle.focus();
-    await page.keyboard.press("Enter");
+    // Model views now live beside the dimension grid. The rail has no nested
+    // disclosures; parity is exercised below through all six local tabs.
     assert.equal(
       await navigation.locator(".metadata-navigation-items").count(),
       0,
-      "NAVIGATION_METADATA_COLLAPSE_FAILED",
     );
-    const reopenMetadata = navigation.getByRole("button", {
-      name: "Expand metadata navigation",
-      exact: true,
-    });
-    assert.ok(
-      await reopenMetadata.evaluate((el) => el === document.activeElement),
-      "NAVIGATION_DISCLOSURE_FOCUS_LOST",
-    );
-    await page.keyboard.press("Space");
-    await navigation
-      .getByRole("button", { name: "Members", exact: true })
-      .waitFor({ state: "visible" });
-    const dimensionToggle = navigation.getByRole("button", {
-      name: "Collapse Accounts metadata",
-      exact: true,
-    });
-    await dimensionToggle.focus();
-    await page.keyboard.press("Space");
-    assert.equal(
-      await navigation
-        .getByRole("button", { name: "Members", exact: true })
-        .count(),
-      0,
-      "NAVIGATION_DIMENSION_COLLAPSE_FAILED",
-    );
-    await page.keyboard.press("Enter");
-    await navigation
-      .getByRole("button", { name: "Members", exact: true })
-      .waitFor({ state: "visible" });
     if (width === 1280) {
       await navigation
-        .getByRole("button", { name: "Members", exact: true })
+        .getByRole("button", { name: "Model", exact: true })
         .focus();
       await page.setViewportSize({ width: 684, height: 908 });
       const expand = page.getByRole("button", {
@@ -2004,25 +2208,31 @@ try {
       report.resizeAcrossBreakpoint =
         "Collapsed at684px with safe focus; explicit expansion at1280px restored labels";
     }
-    const reference = navigation.getByRole("button", {
-      name: "Function reference",
-      exact: true,
-    });
+    // Close a mobile drawer before using the workspace's contextual reference.
+    if (width <= 650)
+      await page
+        .getByRole("button", { name: "Close sidebar", exact: true })
+        .click();
+    const reference = page
+      .locator("main")
+      .getByRole("button", { name: "Function reference", exact: true });
     await reference.focus();
     await page.keyboard.press("Enter");
     await page
       .getByRole("heading", { name: "Function reference", exact: true })
       .waitFor();
-    if (width <= 950) {
-      assert.equal(
-        await page
-          .getByRole("button", { name: "Expand sidebar", exact: true })
-          .evaluate((el) => el === document.activeElement),
-        true,
-      );
+    assert.equal(
       await page
-        .getByRole("button", { name: "Expand sidebar", exact: true })
-        .click();
+        .locator("#main-content")
+        .evaluate((el) => el === document.activeElement),
+      true,
+    );
+    if (width <= 950) {
+      const expand = page.getByRole("button", {
+        name: "Expand sidebar",
+        exact: true,
+      });
+      if (await expand.count()) await expand.click();
     }
     // Manual collapse also removes descendants and preserves a visible destination cue.
     await page
@@ -2048,7 +2258,7 @@ try {
       .getByRole("button", { name: "Expand sidebar", exact: true })
       .click();
     const reopenedDimensions = navigation.getByRole("button", {
-      name: "Dimensions",
+      name: "Model",
       exact: true,
     });
     await reopenedDimensions.waitFor({ state: "visible" });
@@ -2062,7 +2272,7 @@ try {
       base + "/ui/#/overview/0?workspace=fixture&application=navigation",
     );
     await page
-      .getByText(/Their progress and attention counts are unknown/)
+      .getByText(/More operations are available; their counts are not included/)
       .waitFor();
     for (const label of ["In progress", "Needs attention"]) {
       assert.equal(
@@ -2134,7 +2344,11 @@ try {
         ]),
       );
       await page
-        .getByRole("option", { name: "Archive accounts", exact: true })
+        .getByRole("option", {
+          name: "Archive accounts",
+          exact: true,
+          includeHidden: true,
+        })
         .waitFor({ state: "attached" });
       assert.equal(await dimensionStatus.count(), 0);
       dimensionReply = undefined;
@@ -2151,7 +2365,11 @@ try {
       await pendingDimensions();
       assert.equal(
         await page
-          .getByRole("option", { name: "Archive accounts", exact: true })
+          .getByRole("option", {
+            name: "Archive accounts",
+            exact: true,
+            includeHidden: true,
+          })
           .count(),
         0,
       );
@@ -2266,7 +2484,11 @@ try {
       widths,
     );
   stage = "supporting-detail-keyboard";
-  for (const width of readerOnly ? [] : [651, 1280]) {
+  for (const width of readerOnly
+    ? []
+    : detailOnly
+      ? [1440, 1280, 651, 390, 320]
+      : [651, 1280]) {
     currentWidth = width;
     currentPage = await browser.newPage({ viewport: { width, height: 908 } });
     currentPage.on("pageerror", (error) =>
@@ -2291,6 +2513,7 @@ try {
   report.failure = {
     stage,
     width: currentWidth,
+    message: error.message,
     code:
       String(error.message).match(/NAVIGATION_[A-Z_]+/)?.[0] ||
       "NAVIGATION_ASSERTION_FAILED",

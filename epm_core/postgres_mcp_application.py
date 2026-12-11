@@ -23,12 +23,13 @@ from .postgres_application_capabilities import catalog_access_state
 from .postgres_verified_principal import (
     principal_claims, verified_identity_binding_for_assertion)
 from .persistence_contract import ApplicationScope
+from .postgres_attribute_catalog import WRITE_FUNCTIONS as ATTRIBUTE_WRITES
 from .postgres_access import (AccessDenied, PostgresAccessChecker,
                               assert_nonowner_role, assert_security_writer_role,
                               VerifiedIdentity)
 from .postgres_jobs import PostgresJobQueue, _canonical_digest
 from .postgres_tasks import PostgresTaskService
-from .postgres_language_v2 import POPULATED_LAYOUT_REQUESTS, PostgresLanguageV2
+from .postgres_language_v2 import METADATA_MUTATION_FUNCTIONS, POPULATED_LAYOUT_REQUESTS, PostgresLanguageV2
 from .operation_admission_contract import (
     is_signed_operation_id, issue_operation_admission)
 from .postgres_processing_limits import lock_busy_boundary
@@ -65,8 +66,7 @@ class PostgresMCPApplication:
         """Fail startup if the listener could bypass application-row policies."""
         assert_nonowner_role(self.runtime_dsn,'epm_runtime',
             ('application','coordinate','numeric_cell_current','source_batch',
-             'manual_journal','manual_journal_line','generic_fact_table',
-             'generic_fact_current','generic_fact_event'))
+             'manual_journal','manual_journal_line'))
         if self.security_dsn:
             assert_security_writer_role(self.security_dsn)
 
@@ -304,6 +304,11 @@ class PostgresMCPApplication:
     @lock_busy_boundary
     def metadata(self, assertion: str, program: dict, *,
                  idempotency_key: str) -> dict:
+        if isinstance(program, dict) and program.get('function') in ATTRIBUTE_WRITES:
+            if not is_signed_operation_id(idempotency_key):
+                raise ValueError('OPERATION_ADMISSION_REQUIRED')
+            return self._authorized_language(assertion, program).execute_metadata(
+                self.scope, program, idempotency_key=idempotency_key)
         try:
             return self._authorized_effect_language(
                 assertion,program,idempotency_key).execute_metadata(
@@ -311,7 +316,7 @@ class PostgresMCPApplication:
         except ValueError as error:
             if (str(error) != 'OPERATION_ADMISSION_EXPIRED'
                     or not isinstance(program, dict)
-                    or program.get('function') not in POPULATED_LAYOUT_REQUESTS):
+                    or program.get('function') not in POPULATED_LAYOUT_REQUESTS | METADATA_MUTATION_FUNCTIONS):
                 raise
             return self._authorized_language(assertion,program).reconcile_expired_operation(
                 self.scope, program, idempotency_key=idempotency_key,
@@ -343,12 +348,15 @@ class PostgresMCPApplication:
                            idempotency_key: str) -> dict:
         if not self.security_dsn:
             raise ValueError('POSTGRES_SECURITY_SERVICE_NOT_CONFIGURED')
-        identity=self._authorized_effect_language(
-            assertion,program,idempotency_key).identity
         if program.get('function') == authorization_config.APPLY:
+            if not is_signed_operation_id(idempotency_key):
+                raise ValueError('OPERATION_ADMISSION_REQUIRED')
+            identity=self._authorized_language(assertion,program).identity
             return postgres_authorization_config.run_configuration(
                 self.security_dsn,self.scope,identity,program,
                 operation_id=idempotency_key,secret=self.preview_secret)
+        identity=self._authorized_effect_language(
+            assertion,program,idempotency_key).identity
         return PostgresSecurityLanguage(self.security_dsn,
             identity=identity).execute(
                 self.scope,program,idempotency_key=idempotency_key)
@@ -672,6 +680,13 @@ class PostgresMCPApplication:
             self.scope,job_id,operation_id=operation_id)
 
     @lock_busy_boundary
+    def jobs(self, assertion: str, *, before_sequence: int=0,
+             limit: int=100) -> dict:
+        identity=self._authorize_permission(assertion,'read',function='facts.numeric.batch')
+        return PostgresJobQueue(self.runtime_dsn,identity=identity).list(
+            self.scope,before_sequence=before_sequence,limit=limit)
+
+    @lock_busy_boundary
     def events(self, assertion: str, *, after_sequence: int=0,
                limit: int=100) -> dict:
         identity=self._authorize_permission(assertion,'read',function='facts.numeric.batch')
@@ -686,12 +701,13 @@ class PostgresMCPApplication:
                 self.scope,job_id)
 
     def tasks(self, assertion: str, *, after_sequence: int=0,
-              limit: int=100, attention_only: bool=False) -> dict:
+              limit: int=100, attention_only: bool=False,
+              include_calculation_steps: bool=True, task_ids: list[str] | None=None) -> dict:
         identity=self._authorize_permission(assertion,'read')
         return PostgresTaskService(self.runtime_dsn,
             identity=identity).list(
                 self.scope,after_sequence=after_sequence,limit=limit,
-                attention_only=attention_only)
+                attention_only=attention_only,include_calculation_steps=include_calculation_steps,task_ids=task_ids)
 
     def task(self, assertion: str, task_id: str, *, after_event: int=0,
              event_limit: int=100) -> dict:

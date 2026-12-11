@@ -12,6 +12,7 @@ import { StrictMode } from "react";
 import {
   App,
   applicationPageVisible,
+  applicationDestinationTarget,
   browserLogoutPath,
   editableShortcutTarget,
   Overview,
@@ -21,6 +22,11 @@ import {
   shareableViewUrl,
 } from "./App";
 import { MyWork } from "./MyWork";
+import {
+  WORKFLOW_LIST,
+  WORKFLOW_READ,
+  WORKFLOW_START,
+} from "./WorkflowStarter";
 import { resetUnsavedWorkForTests, setUnsavedWork } from "./unsaved-work";
 import {
   resetBrowserLifecycleForTests,
@@ -78,11 +84,11 @@ it("keeps inspected tasks available while assigned work is pending and after its
       go={vi.fn()}
     />,
   );
-  await screen.findByText("facts.numeric.batch");
+  await screen.findByText("Update numeric data");
   expect(screen.getByText("Loading assigned work…")).toBeVisible();
-  expect(
-    screen.getByText("Ready for you").parentElement?.querySelector("strong"),
-  ).toHaveTextContent(/^—$/);
+  expect(screen.getByLabelText("Ready activity count")).toHaveTextContent(
+    /^—$/,
+  );
   await act(async () =>
     finishWork(
       new Response(JSON.stringify({ error: "WORK_READ_FAILED" }), {
@@ -91,9 +97,11 @@ it("keeps inspected tasks available while assigned work is pending and after its
     ),
   );
   expect(
-    await screen.findByText("Assigned work could not be loaded."),
+    await screen.findByText(
+      "Assigned work could not be loaded. Open My Work to retry.",
+    ),
   ).toBeVisible();
-  expect(screen.getByText("facts.numeric.batch")).toBeVisible();
+  expect(screen.getByText("Update numeric data")).toBeVisible();
   expect(
     screen.getByText("In progress").parentElement?.querySelector("strong"),
   ).toHaveTextContent(/^1$/);
@@ -122,6 +130,9 @@ vi.mock("./MetadataWorkspace", () => ({
       <p>Metadata application: {app?.applicationId || "none"}</p>
       <p>Metadata section: {section}</p>
       <p>Metadata dimension: {dimensionId || "none"}</p>
+      <button onClick={() => onNavigate({ section: "reference" })}>
+        Function reference
+      </button>
       <button
         onClick={() =>
           onNavigate({ section: "members", dimensionId: "Account" })
@@ -165,12 +176,60 @@ afterEach(() => {
   window.history.replaceState(null, "", "/");
 });
 
+it("keeps the Model access directory open when browsable dimensions arrive", async () => {
+  metadataNavigationFixture();
+  window.history.replaceState(
+    null,
+    "",
+    "#/metadata/0?workspace=ws&application=alpha&metadataSection=access",
+  );
+  render(<App />);
+  await screen.findByText("Metadata application: alpha");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Publish metadata navigation" }),
+  );
+  expect(screen.getByText("Metadata section: access")).toBeVisible();
+  expect(screen.getByText("Metadata dimension: none")).toBeVisible();
+  expect(
+    new URLSearchParams(window.location.hash.split("?")[1]).has("dimension"),
+  ).toBe(false);
+});
+
+it("round-trips an exact saved-view return from a member-list repair", () => {
+  const returnView = {
+    viewId: "planning-view",
+    viewDigest: "a".repeat(64),
+    analyticalRead: { semantics: "own" as const },
+  };
+  const hash = presentationRouteHash("lists", 1, {
+    workspaceId: "ws",
+    applicationId: "app",
+    section: "lists",
+    memberListId: "planning-scenarios",
+    memberListReturnView: returnView,
+  });
+  expect(hash).toContain("&returnView=planning-view");
+  window.history.replaceState(null, "", hash);
+  expect(readPresentationRoute().focus.memberListReturnView).toEqual(
+    returnView,
+  );
+  for (const invalid of [
+    hash + "&returnView=other",
+    hash.replace("returnRead=own", "returnRead=effective"),
+    hash.replace("a".repeat(64), "bad"),
+    hash.replace("#/lists/", "#/rules/"),
+  ]) {
+    window.history.replaceState(null, "", invalid);
+    expect(readPresentationRoute().focus.memberListReturnView).toBeUndefined();
+  }
+});
+
 it.each([
-  ["data", "Data", "import"],
-  ["rules", "Rules", "python"],
-  ["lists", "Member Lists", "lists"],
-  ["security", "Users & Security", "security"],
-  ["administration", "Administration", "lifecycle"],
+  ["data", "Transfers", "import"],
+  ["rules", "Calculations", "rules"],
+  ["lists", "Member lists", "lists"],
+  ["security", "Access & policies", "security"],
+  ["administration", "Application state", "lifecycle"],
 ])(
   "navigates %s breadcrumb ancestors within the exact application",
   async (page, label, defaultSection) => {
@@ -194,7 +253,9 @@ it.each([
       "aria-current",
       "page",
     );
-    fireEvent.click(trail.getByRole("link", { name: label }));
+    // Application identity arrives before its current capability catalogue.
+    // Wait for the authorized ancestor link, not just the application label.
+    fireEvent.click(await trail.findByRole("link", { name: label }));
     await waitFor(() =>
       expect(window.location.hash).toBe(
         `#/${page}/1?section=${defaultSection}&workspace=ws&application=beta`,
@@ -237,7 +298,7 @@ it("guards breadcrumb navigation and clears deeper metadata selections only afte
       "#/metadata/0?workspace=ws&application=alpha&metadataSection=members&dimension=Account",
     ),
   );
-  fireEvent.click(trail.getByRole("link", { name: "Metadata" }));
+  fireEvent.click(trail.getByRole("link", { name: "Model" }));
   await waitFor(() =>
     expect(window.location.hash).toBe(
       "#/metadata/0?workspace=ws&application=alpha&metadataSection=dimensions",
@@ -253,7 +314,7 @@ it("uses the global home ancestor outside an application", async () => {
   window.history.replaceState(null, "", "#/applications/0");
   render(<App />);
   await screen.findByRole("button", {
-    name: "Choose application; current Alpha model",
+    name: "Choose application; current Application Alpha model ws ws / alpha",
   });
   const trail = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
   expect(trail.queryByText("Alpha model")).not.toBeInTheDocument();
@@ -284,6 +345,134 @@ it("compares only authoritative runtime build identity for release reload", () =
   expect(runtimeBuildFingerprint({ sourceCommit: "a".repeat(40) })).not.toBe(
     runtimeBuildFingerprint({ sourceCommit: "b".repeat(40) }),
   );
+});
+
+it("keeps saved-view navigation available when data-read access is withdrawn", () => {
+  const catalog = {
+    applicationAccess: {
+      role: "Assigned",
+      authorizationModel: "group_assignments" as const,
+      roles: ["Planning readers"],
+      workspaceAdministrator: false,
+    },
+    enabledCapabilities: [],
+    functions: {},
+    revisions: { metadata: 1, data: 1, policy: 1, security: 2, commit: 1 },
+  };
+  expect(
+    applicationPageVisible("grid", {
+      ...catalog,
+      functions: { "grid.definition.list": {}, "grid.definition.read": {} },
+    }),
+  ).toBe(true);
+  for (const functions of [
+    {},
+    { "grid.definition.list": {} },
+    { "grid.definition.read": {} },
+    { "grid.definition.save": {} },
+  ])
+    expect(applicationPageVisible("grid", { ...catalog, functions })).toBe(
+      false,
+    );
+});
+
+it.each(["application.rule.run", "python.program.run", "rules.expression.run"])(
+  "shows Calculations to a Reader with an explicit %s capability",
+  (operation) => {
+    const reader = {
+      applicationAccess: { role: "Reader", workspaceAdministrator: false },
+      enabledCapabilities: [],
+      functions: { [operation]: {} },
+      revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+    };
+    expect(applicationPageVisible("rules", reader)).toBe(true);
+    expect(applicationPageVisible("metadata", reader)).toBe(false);
+    expect(applicationPageVisible("administration", reader)).toBe(false);
+    expect(applicationPageVisible("rules", { ...reader, functions: {} })).toBe(
+      false,
+    );
+  },
+);
+
+it.each([
+  "application.rule.list",
+  "application.rule.read",
+  "application.rule.run.read",
+  "python.program.read",
+  "calculated.member.read",
+  "python.schedule.read",
+])("calculation inspection follows the granted %s capability", (operation) => {
+  const reader = {
+    applicationAccess: { role: "Reader", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: { [operation]: {} },
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+  };
+  expect(applicationPageVisible("rules", reader)).toBe(true);
+  expect(applicationDestinationTarget(["rules"], reader)).toEqual({
+    target: "rules",
+  });
+  expect(applicationPageVisible("rules", { ...reader, functions: {} })).toBe(
+    false,
+  );
+  expect(applicationPageVisible("administration", reader)).toBe(false);
+  expect(
+    applicationPageVisible("rules", {
+      ...reader,
+      applicationAccess: {
+        ...reader.applicationAccess,
+        role: "Assigned",
+        authorizationModel: "group_assignments" as const,
+      },
+    }),
+  ).toBe(true);
+});
+
+it.each(["Reader", "Editor", "Administrator", "Assigned"])(
+  "omits the calculation workspace without calculation capabilities for %s",
+  (role) => {
+    const catalog = {
+      applicationAccess: { role, workspaceAdministrator: false },
+      enabledCapabilities: [],
+      functions: { "metadata.member_list.list": {} },
+      revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+    };
+    expect(applicationPageVisible("rules", catalog)).toBe(false);
+    expect(applicationDestinationTarget(["rules"], catalog)).toBeUndefined();
+  },
+);
+
+it("opens member-list inspection through the granted read capability for a Reader", () => {
+  const reader = {
+    applicationAccess: { role: "Reader", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: {
+      "metadata.member_list.list": {},
+      "metadata.member_list.read": {},
+      "metadata.member_list.evaluate": {},
+    },
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+  };
+  expect(applicationPageVisible("lists", reader)).toBe(true);
+  expect(applicationDestinationTarget(["metadata", "lists"], reader)).toEqual({
+    target: "lists",
+  });
+  expect(applicationPageVisible("metadata", reader)).toBe(false);
+  expect(applicationPageVisible("administration", reader)).toBe(false);
+  expect(applicationPageVisible("lists", { ...reader, functions: {} })).toBe(
+    false,
+  );
+  expect(
+    applicationPageVisible("lists", {
+      ...reader,
+      applicationAccess: {
+        ...reader.applicationAccess,
+        role: "Assigned",
+        authorizationModel: "group_assignments" as const,
+      },
+      functions: {},
+    }),
+  ).toBe(false);
 });
 
 it("keeps generic authoring and administration navigation role aware", () => {
@@ -319,11 +508,23 @@ it("keeps generic authoring and administration navigation role aware", () => {
   ] as const)
     expect(applicationPageVisible(page, reviewer)).toBe(false);
   expect(
+    applicationPageVisible("grid", {
+      ...reviewer,
+      functions: { "facts.generic.table.list": {} },
+    }),
+  ).toBe(false);
+  expect(
+    applicationPageVisible("grid", {
+      ...reviewer,
+      functions: { "facts.cube.scan": {} },
+    }),
+  ).toBe(true);
+  expect(
     applicationPageVisible("rules", {
       ...reader,
       applicationAccess: { role: "Editor", workspaceAdministrator: false },
     }),
-  ).toBe(true);
+  ).toBe(false);
   expect(
     applicationPageVisible("administration", {
       ...reader,
@@ -343,6 +544,94 @@ it("creates a canonical view link without cache-busting query data", () => {
       hash: "#/grid/2",
     } as Location),
   ).toBe("https://app.openepm.dev/#/grid/2");
+});
+
+it("round-trips the current calculation location without inventing an immutable reference", () => {
+  const hash = presentationRouteHash("rules", 2, {
+    workspaceId: "north region",
+    applicationId: "forecast/2027",
+    section: "rules",
+    ruleId: "forecast:uplift",
+    occurrenceId: "cycle-1",
+    activityId: "review",
+  });
+  expect(hash).toContain("&rule=forecast%3Auplift");
+  expect(hash).not.toContain("artifact");
+  window.history.replaceState(null, "", hash);
+  expect(readPresentationRoute().focus).toMatchObject({
+    workspaceId: "north region",
+    applicationId: "forecast/2027",
+    ruleId: "forecast:uplift",
+    occurrenceId: "cycle-1",
+    activityId: "review",
+  });
+});
+
+it("round-trips a scoped current member-list location with its dimension filter", () => {
+  const hash = presentationRouteHash("lists", 2, {
+    workspaceId: "north region",
+    applicationId: "forecast/2027",
+    section: "lists",
+    listDimensionId: "Account",
+    memberListId: "operating:accounts",
+  });
+  expect(hash).toContain("&memberList=operating%3Aaccounts");
+  expect(hash).toContain("&listDimension=Account");
+  window.history.replaceState(null, "", hash);
+  expect(readPresentationRoute().focus).toMatchObject({
+    workspaceId: "north region",
+    applicationId: "forecast/2027",
+    memberListId: "operating:accounts",
+    listDimensionId: "Account",
+  });
+  for (const invalid of [
+    "#/rules/0?memberList=valid",
+    "#/lists/0?memberList=bad%00id",
+    "#/lists/0?memberList=first&memberList=second",
+  ]) {
+    window.history.replaceState(null, "", invalid);
+    expect(readPresentationRoute().focus.memberListId).toBeUndefined();
+  }
+});
+
+it.each([
+  "artifactKind=ApplicationRule",
+  "artifactId=pinned",
+  "artifactStateToken=invalid",
+  "artifactDigest=invalid",
+  "artifactVersion=1",
+  "rule=another",
+])(
+  "does not turn a pinned or ambiguous rule link into a current-object lookup: %s",
+  (extra) => {
+    window.history.replaceState(
+      null,
+      "",
+      `#/rules/0?section=rules&rule=current&${extra}`,
+    );
+    expect(readPresentationRoute().focus.ruleId).toBeUndefined();
+  },
+);
+
+it("limits current rule locations to calculation rules and keeps exact workflow pins", () => {
+  for (const hash of [
+    "#/rules/0?section=python&rule=forecast",
+    "#/metadata/0?rule=forecast",
+    "#/rules/0?section=rules&rule=bad%00id",
+  ]) {
+    window.history.replaceState(null, "", hash);
+    expect(readPresentationRoute().focus.ruleId).toBeUndefined();
+  }
+  const hash = presentationRouteHash("rules", 0, {
+    section: "rules",
+    ruleId: "current",
+    artifactKind: "ApplicationRule",
+    artifactId: "pinned",
+    artifactStateToken: "a".repeat(64),
+    artifactDigest: "b".repeat(64),
+  });
+  expect(hash).not.toContain("&rule=");
+  expect(hash).toContain("artifactId=pinned");
 });
 
 it("builds exact generic flow destinations without changing server contracts", () => {
@@ -379,6 +668,33 @@ it("builds exact generic flow destinations without changing server contracts", (
     viewId: "review-view",
     viewDigest: "d".repeat(64),
   });
+});
+
+it("keeps person and granting-assignment navigation scoped to their security workspaces", () => {
+  const focus = {
+    workspaceId: "region north",
+    applicationId: "plan/2027",
+    section: "assignments",
+    accessAssignmentId: "regional-access-0",
+    returnAccessPersonId: "person/a",
+  };
+  const hash = presentationRouteHash("security", 0, focus);
+  window.history.replaceState(null, "", "/" + hash);
+  expect(readPresentationRoute().focus).toMatchObject(focus);
+  const person = presentationRouteHash("security", 0, {
+    ...focus,
+    section: "effective-access",
+    accessPersonId: "person/a",
+  });
+  expect(person).toContain("accessPerson=person%2Fa");
+  expect(person).not.toContain("accessAssignment");
+  expect(person).not.toContain("returnAccessPerson");
+  window.history.replaceState(null, "", "/" + person);
+  expect(readPresentationRoute().focus.accessPersonId).toBe("person/a");
+  expect(readPresentationRoute().focus.accessAssignmentId).toBeUndefined();
+  expect(presentationRouteHash("grid", 0, focus)).not.toMatch(
+    /accessPerson|accessAssignment|returnAccessPerson/,
+  );
 });
 
 it("resolves only exact authorized workflow destinations", () => {
@@ -828,19 +1144,16 @@ it("keeps business work prominent and technical revisions in details", async () 
       go={vi.fn()}
     />,
   );
-  await waitFor(() =>
-    expect(screen.getByText("Ready for you")).toBeInTheDocument(),
-  );
+  expect(screen.queryByText("Ready for you")).not.toBeInTheDocument();
   expect(screen.queryByText("Reviews waiting")).not.toBeInTheDocument();
-  expect(await screen.findByText("facts.cube.aggregate.request")).toBeVisible();
   expect(
-    screen.getByText(
-      "The current application catalogue does not include assigned work.",
-    ),
+    await screen.findByRole("button", { name: "Aggregate cube data" }),
   ).toBeVisible();
   expect(
-    screen.getByText("Ready for you").parentElement?.querySelector("strong"),
-  ).toHaveTextContent(/^—$/);
+    screen.queryByText(
+      "The current application catalogue does not include assigned work.",
+    ),
+  ).not.toBeInTheDocument();
   expect(screen.getByText("In progress")).toBeInTheDocument();
   expect(screen.getByText("Needs attention")).toBeInTheDocument();
   expect(screen.getByText("Application details")).toBeInTheDocument();
@@ -848,7 +1161,7 @@ it("keeps business work prominent and technical revisions in details", async () 
   expect(screen.queryByText("Current revision")).not.toBeInTheDocument();
 });
 
-it("renders the agent-first shell from existing read contracts", async () => {
+it("renders scoped navigation and protects unsaved work during release updates", async () => {
   const writeText = vi.fn(async () => undefined);
   let runtimeCommit = "a".repeat(40);
   let sessionSubject = "owner";
@@ -953,11 +1266,8 @@ it("renders the agent-first shell from existing read contracts", async () => {
     "aria-current",
     "page",
   );
-  expect(screen.getByRole("button", { name: "Grid" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Data views" })).toBeEnabled();
   expect(screen.queryByText("Plan")).not.toBeInTheDocument();
-  expect(
-    screen.getByText("Programmable multidimensional platform"),
-  ).toBeInTheDocument();
   expect(screen.queryByText("Consolidate")).not.toBeInTheDocument();
   act(() =>
     setUnsavedWork("test/editor", "Unsaved metadata attribute value", true),
@@ -971,11 +1281,11 @@ it("renders the agent-first shell from existing read contracts", async () => {
   reloadRelease.focus();
   fireEvent.click(reloadRelease);
   expect(
-    screen.getByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    screen.getByRole("alertdialog", { name: "Discard changes and reload?" }),
   ).toBeInTheDocument();
   const keepEditing = screen.getByRole("button", { name: "Keep editing" });
   const discard = screen.getByRole("button", {
-    name: "Discard and continue",
+    name: "Discard and reload",
   });
   expect(keepEditing).toHaveFocus();
   discard.focus();
@@ -983,21 +1293,21 @@ it("renders the agent-first shell from existing read contracts", async () => {
   expect(keepEditing).toHaveFocus();
   fireEvent.keyDown(keepEditing, { key: "Escape" });
   expect(
-    screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    screen.queryByRole("alertdialog", { name: "Discard changes and reload?" }),
   ).not.toBeInTheDocument();
   expect(reloadRelease).toHaveFocus();
   fireEvent.click(screen.getByRole("button", { name: "Account" }));
   fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
   expect(
-    screen.getByRole("alertdialog", { name: "Discard unsaved changes?" }),
+    screen.getByRole("alertdialog", { name: "Discard changes and sign out?" }),
   ).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
-  fireEvent.click(screen.getByRole("button", { name: "Grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Data views" }));
   expect(
     screen.getByRole("alertdialog", { name: "Discard unsaved changes?" }),
   ).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
-  expect(screen.getByRole("button", { name: "Grid" })).toHaveAttribute(
+  expect(screen.getByRole("button", { name: "Data views" })).toHaveAttribute(
     "aria-current",
     "page",
   );
@@ -1018,8 +1328,9 @@ it("renders the agent-first shell from existing read contracts", async () => {
     "page",
   );
   act(() => setUnsavedWork("test/editor", "", false));
-  fireEvent.click(screen.getByRole("button", { name: "Grid" }));
+  fireEvent.click(screen.getByRole("button", { name: "Data views" }));
   const print = vi.spyOn(window, "print").mockImplementation(() => undefined);
+  fireEvent.click(screen.getByRole("button", { name: "View actions" }));
   fireEvent.click(screen.getByRole("button", { name: "Print current view" }));
   expect(print).toHaveBeenCalledOnce();
   vi.useFakeTimers();
@@ -1045,7 +1356,9 @@ it("renders the agent-first shell from existing read contracts", async () => {
     "Search applications, pages or authorized functions",
   );
   expect(searchInput).toBeInTheDocument();
-  searchInput.focus();
+  const searchDialog = screen.getByRole("dialog", { name: "Search Open EPM" });
+  const lastSearchChoice = within(searchDialog).getAllByRole("button").at(-1)!;
+  lastSearchChoice.focus();
   fireEvent.keyDown(window, { key: "Tab" });
   expect(screen.getByRole("button", { name: "Close search" })).toHaveFocus();
   fireEvent.keyDown(window, { key: "Escape" });
@@ -1079,33 +1392,11 @@ it("renders the agent-first shell from existing read contracts", async () => {
   fireEvent.click(searchButton);
   fireEvent.click(screen.getByRole("button", { name: "Close search" }));
   expect(searchButton).toHaveFocus();
-  fireEvent.click(screen.getByRole("button", { name: "My Work" }));
-  expect(window.location.hash).toBe(
-    "#/work/0?workspace=ws-pilot&application=pilot-fpna",
-  );
-  await waitFor(() =>
-    expect(
-      screen.getByText(
-        "The current application catalogue does not include assigned work.",
-      ),
-    ).toBeInTheDocument(),
-  );
   expect(
-    screen.getByRole("group", { name: "Filter work by state" }),
-  ).toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "All —" })).toHaveAttribute(
-    "aria-pressed",
-    "true",
-  );
-  const unavailableWaiting = screen.getByRole("button", { name: "Waiting —" });
-  expect(unavailableWaiting).toBeDisabled();
-  fireEvent.click(unavailableWaiting);
-  expect(unavailableWaiting).toHaveAttribute("aria-pressed", "false");
-  expect(
-    screen.queryByText("No work waiting on dependencies"),
+    screen.queryByRole("button", { name: "Work" }),
   ).not.toBeInTheDocument();
   expect(
-    screen.queryByText("No work is currently ready"),
+    screen.queryByRole("button", { name: "My Work" }),
   ).not.toBeInTheDocument();
   act(() => setUnsavedWork("test/offline-draft", "Unsaved grid value", true));
   sessionSubject = "replacement-owner";
@@ -1140,11 +1431,29 @@ it("renders the agent-first shell from existing read contracts", async () => {
   expect(
     screen.getByRole("button", { name: "Retry connection" }),
   ).toBeInTheDocument();
+  const recoveryLayer = screen.getByRole("dialog", {
+    name: "Open EPM is temporarily unavailable",
+  });
+  const cancelRecovery = new Event("cancel", { cancelable: true });
+  fireEvent(recoveryLayer, cancelRecovery);
+  expect(cancelRecovery.defaultPrevented).toBe(true);
+  expect(recoveryLayer).toHaveAttribute("open");
+  fireEvent.keyDown(recoveryLayer, { key: "Tab" });
+  expect(
+    screen.getByRole("button", { name: "Retry connection" }),
+  ).toHaveFocus();
+  fireEvent.keyDown(recoveryLayer, { key: "Tab", shiftKey: true });
+  expect(
+    screen.getByRole("button", { name: "Retry connection" }),
+  ).toHaveFocus();
   act(() => setBrowserLifecycle("offline", "NETWORK_UNAVAILABLE"));
   expect(await screen.findByText("You are offline")).toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "You are offline" })).toBe(
+    recoveryLayer,
+  );
   expect(
     screen.getByText(
-      /Unconfirmed operations may have completed; reconnect and reconcile their original status/,
+      /If a change or run was interrupted, check its status before trying again/,
     ),
   ).toBeInTheDocument();
   expect(
@@ -1228,6 +1537,8 @@ function metadataNavigationFixture(
           JSON.parse(String(init?.body)),
           init?.signal || undefined,
         );
+      if (url === "/api/tasks")
+        return Response.json({ tasks: [], nextSequence: 0, hasMore: false });
       if (url === "/api/catalog")
         return new Response(
           JSON.stringify({
@@ -1240,6 +1551,7 @@ function metadataNavigationFixture(
               "security.application.access.list": {},
               "metadata.dimension.list": {},
               "metadata.member.list": {},
+              "application.rule.list": {},
             },
             revisions: {
               metadata: 1,
@@ -1279,13 +1591,15 @@ it.each([650, 651, 684, 950, 951])(
       name: compact ? "Expand sidebar" : "Collapse sidebar",
     });
     expect(toggle).toHaveAttribute("aria-expanded", String(!compact));
-    if (compact) {
-      expect(screen.queryByRole("button", { name: "Dimensions" })).toBeNull();
-      fireEvent.click(toggle);
-    }
+    if (compact) fireEvent.click(toggle);
+    const model = screen.getByRole("button", { name: "Model" });
+    expect(model).toHaveAttribute("aria-current", "page");
+    // The application rail stays flat; dimension navigation belongs to Model.
     expect(
-      await screen.findByRole("button", { name: "Dimensions" }),
-    ).toBeVisible();
+      within(
+        screen.getByRole("navigation", { name: "Application navigation" }),
+      ).queryByRole("button", { name: "Dimensions" }),
+    ).toBeNull();
     if (width === 650) {
       const close = screen.getByRole("button", { name: "Close sidebar" });
       close.focus();
@@ -1293,15 +1607,11 @@ it.each([650, 651, 684, 950, 951])(
       expect(
         screen.getByRole("button", { name: "Expand sidebar" }),
       ).toHaveFocus();
-      expect(screen.queryByRole("button", { name: "Dimensions" })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
     }
-    const reference = screen.getByRole("button", {
-      name: "Function reference",
-    });
-    reference.focus();
-    fireEvent.click(reference);
-    await screen.findByText("Metadata section: reference");
+    model.focus();
+    fireEvent.click(model);
+    await screen.findByText("Metadata section: dimensions");
     expect(window.location.hash).toContain("application=alpha");
     expect(
       screen.getByRole("button", {
@@ -1360,8 +1670,18 @@ it.each([
                   }
                 : {
                     result: {
-                      items: [{ activityId: "assigned" }],
-                      nextCursor: "next-work-page",
+                      items: [
+                        {
+                          occurrenceId: "run",
+                          activityId: "assigned",
+                          flowId: "forecast",
+                          name: "Prepare forecast",
+                        },
+                      ],
+                      nextCursor: {
+                        afterOccurrenceId: "run",
+                        afterActivityId: "assigned",
+                      },
                     },
                   },
             ),
@@ -1391,7 +1711,7 @@ it.each([
         go={vi.fn()}
       />,
     );
-    await screen.findByText(/count matches in 2 inspected tasks/);
+    await screen.findByText(/Within 2 loaded operations/);
     expect(
       screen.getByText("In progress").parentElement?.querySelector("strong"),
     ).toHaveTextContent(new RegExp(`^${running}$`));
@@ -1400,14 +1720,14 @@ it.each([
         .getByText("Needs attention")
         .parentElement?.querySelector("strong"),
     ).toHaveTextContent(new RegExp(`^${attention}$`));
-    expect(
-      screen.getByText("Ready for you").parentElement?.querySelector("strong"),
-    ).toHaveTextContent(/^1\+$/);
+    expect(screen.getByLabelText("Ready activity count")).toHaveTextContent(
+      /^1\+$/,
+    );
     expect(
       screen.getByText(
         hasMore
-          ? /Their progress and attention counts are unknown/
-          : /No further tasks were reported/,
+          ? /^Within 2 loaded operations; more available\.$/
+          : /^Within 2 loaded operations\.$/,
       ),
     ).toBeInTheDocument();
   },
@@ -1459,7 +1779,7 @@ it("keeps an unavailable metadata destination at its exact application and resto
   window.history.replaceState(null, "", destination);
   render(<App />);
   expect(
-    await screen.findByRole("heading", { name: "Metadata unavailable" }),
+    await screen.findByRole("heading", { name: "Model unavailable" }),
   ).toBeVisible();
   expect(window.location.hash).toBe(destination);
   expect(
@@ -1563,12 +1883,14 @@ it("rechecks the same Monitor reference when application authority changes", asy
   metadataNavigationFixture(async () => {
     const value = await catalogResponse().json();
     value.applicationAccess.role = downgraded ? "Reader" : "Administrator";
+    value.functions["application.operation.receipt.read"] = {};
     value.revisions.security = downgraded ? 2 : 1;
     return new Response(JSON.stringify(value));
   });
   const fixture = vi.mocked(fetch).getMockImplementation()!;
   const task = {
-    taskId: "exact-monitor-origin",
+    taskId: "a".repeat(32),
+    sourceId: "a".repeat(32),
     sequence: 1,
     sourceFamily: "Job",
     function: "previously.visible.task",
@@ -1580,29 +1902,7 @@ it("rechecks the same Monitor reference when application authority changes", asy
   const currentReads: string[] = [];
   vi.mocked(fetch).mockImplementation(async (input, init) => {
     const path = String(input);
-    if (path === "/api/events")
-      return new Promise<Response>((resolve) => {
-        held.push({
-          signal: init?.signal,
-          settle: () =>
-            resolve(
-              new Response(
-                JSON.stringify({
-                  events: [
-                    {
-                      sequence: 1,
-                      job_id: "a".repeat(32),
-                      status: "private-job-state",
-                    },
-                  ],
-                  nextSequence: 1,
-                  hasMore: false,
-                }),
-              ),
-            ),
-        });
-      });
-    if (path !== "/api/tasks" && path !== "/api/task")
+    if (!["/api/tasks", "/api/task", "/api/job"].includes(path))
       return fixture(input, init);
     const body = JSON.parse(String(init?.body));
     expect(body.applicationId).toBe("alpha");
@@ -1615,7 +1915,13 @@ it("rechecks the same Monitor reference when application authority changes", asy
                 nextSequence: 1,
                 hasMore: false,
               }
-            : task,
+            : path === "/api/job"
+              ? {
+                  job_id: task.taskId,
+                  status: "published",
+                  receipt_revision: 7,
+                }
+              : task,
         ),
       );
     if (!downgraded && holdPrevious)
@@ -1635,12 +1941,18 @@ it("rechecks the same Monitor reference when application authority changes", asy
   window.history.replaceState(
     null,
     "",
-    "#/monitor/0?workspace=ws&application=alpha&task=exact-monitor-origin",
+    `#/monitor/0?workspace=ws&application=alpha&task=${task.taskId}`,
   );
   render(<App />);
-  await screen.findByRole("region", { name: "Client handoff" });
+  await screen.findByRole("heading", { name: task.function });
+  // Wait for the selected job and its reference context before opening actions.
+  await screen.findByRole("button", { name: "View publication outcome" });
+  fireEvent.click(screen.getByRole("button", { name: "View actions" }));
+  expect(
+    screen.getByRole("button", { name: "Copy client references" }),
+  ).toBeVisible();
   holdPrevious = true;
-  fireEvent.click(screen.getByRole("button", { name: "Show jobs" }));
+
   const refresh = screen.getByRole("button", { name: "Refresh" });
   refresh.focus();
   fireEvent.click(refresh);
@@ -1650,17 +1962,25 @@ it("rechecks the same Monitor reference when application authority changes", asy
   await waitFor(() =>
     expect(currentReads).toEqual(["/api/tasks", "/api/task"]),
   );
-  expect(window.location.hash).toContain("task=exact-monitor-origin");
-  expect(screen.queryByRole("region", { name: "Client handoff" })).toBeNull();
+  expect(window.location.hash).toContain(`task=${task.taskId}`);
   expect(held.every(({ signal }) => signal?.aborted)).toBe(true);
   await act(async () => held.forEach(({ settle }) => settle()));
   expect(await screen.findByText("TASK_UNAVAILABLE")).toBeVisible();
   expect(screen.queryByText(task.function)).toBeNull();
-  expect(screen.queryByText("private-job-state")).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "View publication outcome" }),
+  ).toBeNull();
   expect(
     screen.queryByRole("complementary", { name: "Selected task detail" }),
   ).toBeNull();
   expect(document.getElementById("main-content")).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: "View actions" }));
+  expect(
+    screen.queryByRole("button", { name: "Copy client references" }),
+  ).toBeNull();
+  fireEvent.keyDown(screen.getByRole("button", { name: "View actions" }), {
+    key: "Escape",
+  });
 });
 
 it("guards leaving a non-metadata workspace and preserves the route on cancel", async () => {
@@ -1752,15 +2072,22 @@ it.each([
 
     const previousRequests = vi.mocked(fetch).mock.calls.length;
     fireEvent.click(confirm);
-    expect(
-      await screen.findByRole("heading", {
-        name: removed
-          ? "Application unavailable"
-          : surface === "search"
-            ? target.name
-            : target.workspaceId,
-      }),
-    ).toBeVisible();
+    if (!removed && surface === "workspace selector") {
+      expect(
+        await screen.findByRole("combobox", { name: "Workspace selector" }),
+      ).toHaveValue(target.workspaceId);
+      expect(
+        screen.getByRole("button", {
+          name: /^Open Requested model c \/ plan Active(?: Most recent| Recent)?$/,
+        }),
+      ).toBeVisible();
+    } else {
+      expect(
+        await screen.findByRole("heading", {
+          name: removed ? "Application unavailable" : target.name,
+        }),
+      ).toBeVisible();
+    }
     expect(readPresentationRoute().focus).toMatchObject({
       workspaceId: target.workspaceId,
       applicationId: target.applicationId,
@@ -1834,7 +2161,7 @@ it("opens the exact newly created application rather than the previous model", a
   fireEvent.change(screen.getByLabelText("Application name"), {
     target: { value: "New scenario" },
   });
-  fireEvent.click(screen.getByLabelText(/I reviewed the workspace/));
+
   fireEvent.click(screen.getByRole("button", { name: "Create and open" }));
   expect(
     await screen.findByRole("heading", { name: "New scenario" }),
@@ -1851,7 +2178,7 @@ it("opens the exact newly created application rather than the previous model", a
 it("guards section changes and leaving metadata before unmounting dirty work", async () => {
   metadataNavigationFixture();
   render(<App />);
-  fireEvent.click(await screen.findByRole("button", { name: "Metadata" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Model" }));
   expect(
     await screen.findByText("Metadata section: dimensions"),
   ).toBeInTheDocument();
@@ -1887,7 +2214,7 @@ it("guards section changes and leaving metadata before unmounting dirty work", a
 it("restores the current metadata URL on cancelled Back and resumes Back after explicit discard", async () => {
   metadataNavigationFixture();
   render(<App />);
-  fireEvent.click(await screen.findByRole("button", { name: "Metadata" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Model" }));
   expect(
     await screen.findByText("Metadata section: dimensions"),
   ).toBeInTheDocument();
@@ -1979,7 +2306,7 @@ it.each(["cancelled request", "late error", "late success"])(
     expect(reads[1].applicationId).toBe("beta");
     await act(async () => reads[1].resolve(catalogResponse()));
     expect(
-      await screen.findByRole("button", { name: "Metadata" }),
+      await screen.findByRole("button", { name: "Model" }),
     ).toBeInTheDocument();
     await act(async () => {
       if (outcome === "cancelled request")
@@ -1996,9 +2323,7 @@ it.each(["cancelled request", "late error", "late success"])(
       else reads[0].resolve(catalogResponse("Reader"));
     });
     expect(screen.getByText("Metadata application: beta")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Metadata" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Model" })).toBeInTheDocument();
     expect(
       screen.queryByText("signal is aborted without reason"),
     ).not.toBeInTheDocument();
@@ -2020,21 +2345,31 @@ it("shows a current catalogue error and removes its scope when another applicati
       }),
     ),
   );
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "CURRENT_CATALOG_ERROR",
-  );
+  expect(
+    (await screen.findByText("CURRENT_CATALOG_ERROR")).closest(
+      '[role="alert"]',
+    ),
+  ).not.toBeNull();
   openMetadataHash("beta");
   await waitFor(() => expect(reads).toHaveLength(2));
   expect(screen.queryByText("CURRENT_CATALOG_ERROR")).not.toBeInTheDocument();
   await act(async () => reads[1].resolve(catalogResponse()));
   expect(
-    await screen.findByRole("button", { name: "Metadata" }),
+    await screen.findByRole("button", { name: "Model" }),
   ).toBeInTheDocument();
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
 });
 
 it.each([
   ["an invalid successful response", () => new Response("{}")],
+  ["a malformed response", () => new Response("<html>upstream error</html>")],
+  [
+    "a service failure",
+    () =>
+      new Response(JSON.stringify({ code: "WEB_OPERATION_OUTCOME_UNKNOWN" }), {
+        status: 503,
+      }),
+  ],
   [
     "a gateway refusal",
     () =>
@@ -2067,6 +2402,74 @@ it.each([
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it.each([
+  [
+    "service failure",
+    () =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({ code: "WEB_OPERATION_OUTCOME_UNKNOWN" }),
+          { status: 503 },
+        ),
+      ),
+  ],
+  [
+    "malformed response",
+    () => Promise.resolve(new Response("<html>upstream error</html>")),
+  ],
+  [
+    "online network failure",
+    () => Promise.reject(new TypeError("fetch failed")),
+  ],
+] as const)(
+  "blocks work when required session verification has a %s",
+  async (_, failure) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => failure()),
+    );
+    render(<App />);
+    expect(
+      await screen.findByRole("heading", {
+        name: "Open EPM is temporarily unavailable",
+      }),
+    ).toBeVisible();
+    expect(document.querySelector(".shell")).toHaveAttribute("inert");
+    expect(
+      screen.getByRole("button", { name: "Retry connection" }),
+    ).toBeEnabled();
+  },
+);
+
+it("keeps the current workspace usable after a delayed optional runtime probe fails", async () => {
+  const reads = deferredCatalogFixture();
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let reply!: (response: Response) => void;
+  const runtime = new Promise<Response>((resolve) => {
+    reply = resolve;
+  });
+  vi.mocked(fetch).mockImplementation((input, init) =>
+    String(input) === "/api/runtime" ? runtime : original(input, init),
+  );
+  openMetadataHash("alpha");
+  render(<App />);
+  await waitFor(() => expect(reads).toHaveLength(1));
+  await act(async () => reads[0].resolve(catalogResponse()));
+  expect(await screen.findByText("Metadata application: alpha")).toBeVisible();
+  await act(async () =>
+    reply(
+      new Response(JSON.stringify({ code: "WEB_OPERATION_OUTCOME_UNKNOWN" }), {
+        status: 503,
+      }),
+    ),
+  );
+  expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+  expect(
+    screen.queryByText("Open EPM is temporarily unavailable"),
+  ).not.toBeInTheDocument();
+  expect(screen.getByText("Metadata application: alpha")).toBeVisible();
+});
+
 it("ignores an initial session identity cancellation during StrictMode remount", async () => {
   metadataNavigationFixture();
   const original = vi.mocked(fetch).getMockImplementation()!;
@@ -2095,7 +2498,7 @@ it("ignores an initial session identity cancellation during StrictMode remount",
     </StrictMode>,
   );
   expect(
-    await screen.findByRole("button", { name: "Metadata" }),
+    await screen.findByRole("button", { name: "Model" }),
   ).toBeInTheDocument();
   expect(sessionReads).toBe(2);
   expect(
@@ -2122,7 +2525,7 @@ it("hides server administration for an explicit unauthorized catalogue", async (
   });
   render(<App />);
   expect(
-    await screen.findByRole("button", { name: "Metadata" }),
+    await screen.findByRole("button", { name: "Model" }),
   ).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Server Administration" }),
@@ -2158,7 +2561,7 @@ it("offers only server and global destinations to a directory operator with no a
     screen.queryByRole("navigation", { name: "Application navigation" }),
   ).toBeNull();
   expect(screen.queryByRole("button", { name: "Notifications" })).toBeNull();
-  expect(screen.queryByRole("button", { name: /Explore data/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Data views/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   const query = screen.getByRole("textbox", {
     name: "Search applications, pages or authorized functions",
@@ -2200,6 +2603,8 @@ it("restarts open notifications on a same-application change in authority", asyn
   let finish!: (response: Response) => void;
   vi.mocked(fetch).mockImplementation(async (input, init) => {
     if (String(input) !== "/api/tasks") return original(input, init);
+    if (JSON.parse(String(init?.body)).attentionOnly !== true)
+      return original(input, init);
     if (downgraded)
       return new Promise<Response>((resolve) => {
         finish = resolve;
@@ -2268,7 +2673,7 @@ it("retains named hierarchy identity through refresh and same-dimension breadcru
       memberId: undefined,
     }),
   );
-  fireEvent.click(trail.getByRole("link", { name: "Metadata" }));
+  fireEvent.click(trail.getByRole("link", { name: "Model" }));
   await waitFor(() => expect(window.location.hash).not.toContain("hierarchy="));
 });
 
@@ -2327,6 +2732,39 @@ it("returns compact-rail focus before crossing into the off-canvas sidebar", asy
   act(() => listeners.get("(max-width: 650px)")?.({ matches: true }));
   expect(screen.getByRole("button", { name: "Expand sidebar" })).toHaveFocus();
   expect(window.location.hash).toContain("#/metadata/");
+});
+
+it("reconciles a viewport change between initial render and media-query subscription", async () => {
+  metadataNavigationFixture();
+  let narrow = false;
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    get matches() {
+      return narrow;
+    },
+    media: query,
+    addEventListener: () => {
+      // The initial desktop snapshot is stale before the listener is attached.
+      narrow = true;
+    },
+    removeEventListener: vi.fn(),
+  }));
+  window.history.replaceState(
+    null,
+    "",
+    "#/metadata/0?workspace=ws&application=alpha&metadataSection=members&dimension=Account",
+  );
+  render(<App />);
+  await screen.findByText("Metadata application: alpha");
+  const toggle = screen.getByRole("button", { name: "Expand sidebar" });
+  expect(toggle).toHaveAttribute("aria-expanded", "false");
+  fireEvent.click(toggle);
+  expect(
+    screen.getByRole("dialog", { name: "Application navigation" }),
+  ).toBeVisible();
+  fireEvent.keyDown(screen.getByRole("button", { name: "Close sidebar" }), {
+    key: "Escape",
+  });
+  expect(toggle).toHaveFocus();
 });
 
 function mobileNavigationFixture() {
@@ -2511,12 +2949,14 @@ it("opens an administered workspace route when the identity has zero admitted ap
   });
   window.history.replaceState({}, "", "#/applications/0?workspace=empty");
   render(<App />);
-  expect(
-    await screen.findByRole("heading", { name: "Empty workspace" }),
-  ).toBeInTheDocument();
+  await waitFor(() =>
+    expect(
+      screen.getByRole("combobox", { name: "Workspace selector" }),
+    ).toHaveDisplayValue("Empty workspace (empty)"),
+  );
   expect(
     await screen.findByRole("button", {
-      name: "Review people and administrators",
+      name: "Workspace administration",
     }),
   ).toBeEnabled();
   expect(
@@ -2526,6 +2966,648 @@ it("opens an administered workspace route when the identity has zero admitted ap
     screen.getByRole("button", { name: "Create application" }),
   ).toBeEnabled();
   expect(
+    screen.queryByRole("button", { name: /Choose application;/ }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("navigation", { name: "Application navigation" }),
+  ).toBeNull();
+  expect(
     vi.mocked(fetch).mock.calls.map((call) => String(call[0])),
   ).not.toContain("/api/catalog");
+});
+
+it("routes each Work entry to a readable workspace without inventing grants", () => {
+  const base = {
+    applicationAccess: {
+      role: "Assigned",
+      authorizationModel: "group_assignments" as const,
+      workspaceAdministrator: false,
+    },
+    enabledCapabilities: [],
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+  };
+  const catalog = (names: string[]) => ({
+    ...base,
+    functions: Object.fromEntries(names.map((name) => [name, {}])),
+  });
+  for (const role of ["Assigned", "Administrator", "Reader"]) {
+    const c = {
+      ...catalog([]),
+      applicationAccess: { ...base.applicationAccess, role },
+    };
+    expect(applicationPageVisible("work", c)).toBe(false);
+    expect(applicationPageVisible("work", c, "decisions")).toBe(false);
+    expect(applicationDestinationTarget(["work", "flows"], c)).toBeUndefined();
+  }
+  const decisions = catalog([
+    "application.decision.list",
+    "application.decision.read",
+  ]);
+  expect(applicationPageVisible("work", decisions)).toBe(false);
+  expect(applicationPageVisible("work", decisions, "decisions")).toBe(true);
+  expect(applicationPageVisible("tasks", decisions, "decisions")).toBe(true);
+  expect(applicationPageVisible("flows", decisions)).toBe(false);
+  expect(applicationDestinationTarget(["work", "flows"], decisions)).toEqual({
+    target: "work",
+    section: "decisions",
+  });
+  const workflow = catalog(["application.workflow.occurrence.read"]);
+  expect(applicationDestinationTarget(["work", "flows"], workflow)).toEqual({
+    target: "flows",
+  });
+  const assigned = catalog([
+    "application.workflow.worklist",
+    "application.decision.list",
+  ]);
+  expect(applicationDestinationTarget(["work", "flows"], assigned)).toEqual({
+    target: "work",
+  });
+  expect(applicationDestinationTarget(["work", "flows"], null)).toBeUndefined();
+});
+
+it("keeps workflow occurrence readers and starters reachable without assigned work", () => {
+  const base = {
+    applicationAccess: { role: "Reader", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+  };
+  for (const names of [
+    ["application.workflow.occurrence.read"],
+    [WORKFLOW_LIST, WORKFLOW_READ, WORKFLOW_START],
+  ]) {
+    const c = {
+      ...base,
+      functions: Object.fromEntries(names.map((name) => [name, {}])),
+    };
+    expect(applicationPageVisible("work", c)).toBe(false);
+    expect(applicationDestinationTarget(["work", "flows"], c)).toEqual({
+      target: "flows",
+    });
+  }
+  for (const name of [
+    "application.assignment.list",
+    "application.decision.list",
+    "application.workflow.read",
+  ]) {
+    expect(
+      applicationPageVisible("flows", { ...base, functions: { [name]: {} } }),
+    ).toBe(false);
+  }
+});
+
+it("closes compact navigation when selecting the current page without discarding work", async () => {
+  mobileNavigationFixture();
+  render(<App />);
+  await screen.findByText("Metadata application: alpha");
+  const menu = screen.getByRole("button", { name: "Expand sidebar" });
+  fireEvent.click(menu);
+  fireEvent.click(
+    within(
+      screen.getByRole("dialog", { name: "Application navigation" }),
+    ).getByRole("button", { name: "Overview" }),
+  );
+  const route = window.location.hash;
+  const historyState = window.history.state;
+  act(() => setUnsavedWork("navigation/same-page", "Unsaved input", true));
+  fireEvent.click(menu);
+  fireEvent.click(
+    within(
+      screen.getByRole("dialog", { name: "Application navigation" }),
+    ).getByRole("button", { name: "Overview" }),
+  );
+  expect(
+    screen.queryByRole("dialog", { name: "Application navigation" }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(menu).toHaveFocus();
+  expect(window.location.hash).toBe(route);
+  expect(window.history.state).toEqual(historyState);
+  const beforeUnload = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(beforeUnload);
+  expect(beforeUnload.defaultPrevented).toBe(true);
+});
+
+it("round trips an exact workspace administration route without applying it to another area", () => {
+  const focus = {
+    section: "workspace",
+    workspaceId: "north region",
+    applicationId: "plan-2027",
+  };
+  const hash = presentationRouteHash("applications", 3, focus);
+  window.history.replaceState({}, "", hash);
+  expect(readPresentationRoute()).toMatchObject({
+    page: "applications",
+    applicationIndex: 3,
+    focus,
+  });
+  window.history.replaceState(
+    {},
+    "",
+    "#/applications/0?section=other&workspace=empty",
+  );
+  expect(readPresentationRoute().focus.section).toBeUndefined();
+  expect(presentationRouteHash("overview", 0, focus)).not.toContain(
+    "section=workspace",
+  );
+});
+
+it("guards an application creation draft before workspace navigation and clears it only after discard", async () => {
+  metadataNavigationFixture(async () => {
+    const value = await catalogResponse().json();
+    value.applicationAccess.workspaceAdministrator = true;
+    return Response.json(value);
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "Applications" }));
+  const create = await screen.findByRole("button", {
+    name: "Create application",
+  });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  fireEvent.change(screen.getByLabelText("Application name"), {
+    target: { value: "Unfinished model" },
+  });
+  const target = within(
+    screen.getByRole("navigation", { name: "Workspace views" }),
+  ).getByRole("button", { name: "Workspace administration" });
+  const origin = window.location.hash;
+  fireEvent.click(target);
+  expect(
+    screen.getByRole("alertdialog", { name: "Discard unsaved changes?" }),
+  ).toBeInTheDocument();
+  expect(window.location.hash).toBe(origin);
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+  expect(screen.getByLabelText("Application name")).toHaveValue(
+    "Unfinished model",
+  );
+  fireEvent.click(target);
+  fireEvent.click(screen.getByRole("button", { name: "Discard and continue" }));
+  await screen.findByRole("heading", {
+    name: "Workspace administration",
+    level: 1,
+  });
+  expect(window.location.hash).toContain("section=workspace");
+  expect(
+    screen.queryByRole("searchbox", { name: "Search applications" }),
+  ).toBeNull();
+  fireEvent.click(
+    within(
+      screen.getByRole("navigation", { name: "Workspace views" }),
+    ).getByRole("button", { name: "Applications" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Create application" }));
+  expect(screen.getByLabelText("Application name")).toHaveValue("");
+});
+
+it("preserves a calculation-run link without interpreting it as a generic task", () => {
+  const workflowId = "a".repeat(32);
+  const focus = {
+    workspaceId: "ws",
+    applicationId: "alpha",
+    section: "calculations",
+    calculationRunId: workflowId,
+  };
+  const hash = presentationRouteHash("monitor", 0, focus);
+  expect(hash).toContain(`section=calculations`);
+  expect(hash).toContain(`run=${workflowId}`);
+  expect(hash).not.toContain("task=");
+  window.history.replaceState({}, "", hash);
+  expect(readPresentationRoute().focus).toMatchObject(focus);
+  expect(presentationRouteHash("grid", 0, focus)).not.toContain("run=");
+  const group = {
+    applicationAccess: {
+      role: "Editor",
+      workspaceAdministrator: false,
+      authorizationModel: "group_assignments" as const,
+    },
+    enabledCapabilities: [],
+    revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+    functions: {
+      "application.rule.run.list": {},
+      "application.rule.run.read": {},
+    },
+  };
+  expect(applicationPageVisible("monitor", group)).toBe(true);
+  expect(applicationPageVisible("monitor", group, "calculations")).toBe(true);
+  expect(applicationPageVisible("monitor", group, "changes")).toBe(false);
+});
+
+it("keeps calculation list and keyboard focus across run URL changes, but resets them when authority changes", async () => {
+  let revoked = false;
+  metadataNavigationFixture(async () => {
+    const value = await catalogResponse().json();
+    value.applicationAccess.authorizationModel = "group_assignments";
+    value.applicationAccess.role = "Assigned";
+    value.applicationAccess.roles = ["Planner"];
+    value.functions["application.rule.run.list"] = {};
+    value.functions["application.rule.run.read"] = {};
+    value.revisions.security = revoked ? 2 : 1;
+    return Response.json(value);
+  });
+  const fixture = vi.mocked(fetch).getMockImplementation()!;
+  const run = {
+    sequence: 30,
+    workflowId: "a".repeat(32),
+    ruleId: "budget-uplift",
+    status: "published",
+    unitCount: 1,
+    committedUnits: 1,
+    remainingUnits: 0,
+    createdAt: "2026-12-04T00:00:00Z",
+    updatedAt: "2026-12-04T00:01:00Z",
+  };
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (String(input) !== "/api/read") return fixture(input, init);
+    const fn = JSON.parse(String(init?.body)).program.function;
+    if (fn === "application.rule.run.list")
+      return revoked
+        ? Response.json({ code: "APPLICATION_ACCESS_DENIED" }, { status: 403 })
+        : Response.json({
+            result: { runs: [run], nextSequence: 30, hasMore: false },
+          });
+    // Detail availability does not change the drawer's keyboard destination.
+    return Response.json({ code: "RUN_UNAVAILABLE" }, { status: 403 });
+  });
+  window.history.replaceState(
+    null,
+    "",
+    "#/monitor/0?workspace=ws&application=alpha&section=calculations",
+  );
+  render(<App />);
+  await screen.findByRole("button", { name: "Open budget-uplift run #30" });
+  const search = screen.getByRole("searchbox", { name: "Find rule" });
+  fireEvent.change(search, { target: { value: "budget" } });
+  const opener = await screen.findByRole("button", {
+    name: "Open budget-uplift run #30",
+  });
+  opener.focus();
+  fireEvent.click(opener);
+  const close = await screen.findByRole("button", {
+    name: "Close calculation result",
+  });
+  await waitFor(() => expect(close).toHaveFocus());
+  expect(window.location.hash).toContain(`run=${run.workflowId}`);
+  expect(screen.getByRole("searchbox", { name: "Find rule" })).toBe(search);
+  fireEvent.click(close);
+  await waitFor(() => expect(opener).toHaveFocus());
+  expect(window.location.hash).not.toContain("run=");
+  fireEvent.click(opener);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Close calculation result" }),
+    ).toHaveFocus(),
+  );
+  revoked = true;
+  act(() => window.dispatchEvent(new Event("online")));
+  await screen.findByText("APPLICATION_ACCESS_DENIED");
+  expect(
+    screen.queryByRole("complementary", { name: "Selected calculation run" }),
+  ).toBeNull();
+  expect(opener.isConnected).toBe(false);
+  expect(window.location.hash).not.toContain("run=");
+});
+
+it("keeps an owned data change in the URL through navigation and reload, without remounting on selection", async () => {
+  let revoked = false;
+  metadataNavigationFixture(async () => {
+    const value = await catalogResponse().json();
+    value.applicationAccess.authorizationModel = "group_assignments";
+    value.applicationAccess.role = "Assigned";
+    value.applicationAccess.roles = ["Planner"];
+    value.ownedJobOperations = ["list", "read"];
+    value.revisions.security = revoked ? 2 : 1;
+    return Response.json(value);
+  });
+  const base = vi.mocked(fetch).getMockImplementation()!;
+  const jobId = "b".repeat(32);
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    if (String(input) === "/api/jobs")
+      return revoked
+        ? Response.json({ code: "APPLICATION_ACCESS_DENIED" }, { status: 403 })
+        : Response.json({
+            jobs: [
+              {
+                sequence: 30,
+                job_id: jobId,
+                function_name: "facts.numeric.batch",
+                status: "published",
+                cell_count: 1,
+                created_at: "2026-12-07T00:00:00Z",
+                updated_at: "2026-12-07T00:01:00Z",
+              },
+            ],
+            nextSequence: 30,
+            hasMore: false,
+          });
+    if (String(input) === "/api/job")
+      return Response.json({
+        job_id: jobId,
+        status: "published",
+        receipt_revision: 7,
+        result: { changedCount: 1, committedRevision: 7 },
+      });
+    return base(input, init);
+  });
+  window.history.replaceState(
+    null,
+    "",
+    "#/monitor/0?workspace=ws&application=alpha&section=changes",
+  );
+  const initial = render(<App />);
+  const opener = await screen.findByRole("button", { name: "Open 1 cell #30" });
+  opener.focus();
+  fireEvent.click(opener);
+  const close = await screen.findByRole("button", {
+    name: "Close data change",
+  });
+  await waitFor(() => expect(close).toHaveFocus());
+  expect(window.location.hash).toContain(`task=${jobId}`);
+  expect(screen.getByRole("button", { name: "Open 1 cell #30" })).toBe(opener);
+  const selectedRoute = window.location.hash;
+  fireEvent.click(
+    within(
+      screen.getByRole("navigation", { name: "Application navigation" }),
+    ).getByRole("button", { name: "Model" }),
+  );
+  expect(window.location.hash).not.toBe(selectedRoute);
+  act(() => {
+    window.history.replaceState(null, "", selectedRoute);
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+  });
+  await screen.findByText("Published 1 cell");
+  const returned = await screen.findByRole("button", {
+    name: "Open 1 cell #30",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Close data change" }));
+  await waitFor(() => expect(returned).toHaveFocus());
+  expect(window.location.hash).not.toContain("task=");
+  fireEvent.click(returned);
+  await waitFor(() => expect(window.location.hash).toContain(`task=${jobId}`));
+  initial.unmount();
+  render(<App />);
+  await screen.findByText("Published 1 cell");
+  const reloaded = await screen.findByRole("button", {
+    name: "Open 1 cell #30",
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Close data change" }));
+  await waitFor(() => expect(reloaded).toHaveFocus());
+  fireEvent.click(reloaded);
+  revoked = true;
+  act(() => window.dispatchEvent(new Event("online")));
+  await screen.findByText("APPLICATION_ACCESS_DENIED");
+  expect(
+    screen.queryByRole("complementary", { name: "Selected data change" }),
+  ).toBeNull();
+  expect(reloaded.isConnected).toBe(false);
+  expect(window.location.hash).not.toContain("task=");
+});
+
+it("reads full application context without leaving unsaved work and preserves the switch guard", async () => {
+  metadataNavigationFixture();
+  window.history.replaceState(
+    null,
+    "",
+    "#/overview/0?workspace=ws&application=alpha",
+  );
+  const { container } = render(<App />);
+  await screen.findByRole("heading", { name: "Alpha model" });
+  act(() => setUnsavedWork("test/context", "Unsaved calculation", true));
+  const route = window.location.hash;
+  const details = screen.getByRole("button", {
+    name: "Application details",
+  });
+  details.focus();
+  fireEvent.click(details);
+  const panel = screen.getByRole("dialog", { name: "Application details" });
+  expect(panel).toHaveTextContent("Alpha model");
+  expect(panel).toHaveTextContent("Application IDalpha");
+  expect(panel).toHaveTextContent("Workspace IDws");
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(window.location.hash).toBe(route);
+  for (const node of container.querySelectorAll(
+    ".sidebar, .topbar, main, .skip-link",
+  ))
+    expect(node).toHaveAttribute("inert");
+  const close = within(panel).getByRole("button", {
+    name: "Close application details",
+  });
+  expect(close).toHaveFocus();
+  fireEvent.keyDown(close, { key: "Tab" });
+  expect(close).toHaveFocus();
+  fireEvent.keyDown(close, { key: "Escape" });
+  expect(details).toHaveFocus();
+  expect(window.location.hash).toBe(route);
+  fireEvent.click(screen.getByRole("button", { name: /^Choose application;/ }));
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    "Unsaved calculation",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+  expect(window.location.hash).toBe(route);
+});
+
+it("returns from mobile application details to the open navigation, then to the page", async () => {
+  mobileNavigationFixture();
+  render(<App />);
+  await screen.findByText("Metadata application: alpha");
+  const toggle = screen.getByRole("button", { name: "Expand sidebar" });
+  fireEvent.click(toggle);
+  const details = screen.getByRole("button", {
+    name: "Application details",
+  });
+  details.focus();
+  fireEvent.click(details);
+  const panel = screen.getByRole("dialog", { name: "Application details" });
+  fireEvent.keyDown(within(panel).getByRole("button"), { key: "Escape" });
+  expect(details).toHaveFocus();
+  expect(
+    screen.getByRole("dialog", { name: "Application navigation" }),
+  ).toBeVisible();
+  fireEvent.keyDown(details, { key: "Escape" });
+  expect(toggle).toHaveFocus();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("closes application details when session validation blocks the shell and does not reopen them", async () => {
+  metadataNavigationFixture();
+  window.history.replaceState(
+    null,
+    "",
+    "#/overview/0?workspace=ws&application=alpha",
+  );
+  render(<App />);
+  await screen.findByRole("heading", { name: "Alpha model" });
+  fireEvent.click(screen.getByRole("button", { name: "Application details" }));
+  expect(
+    screen.getByRole("dialog", { name: "Application details" }),
+  ).toBeVisible();
+  act(() => setBrowserLifecycle("expired"));
+  expect(document.querySelector("#application-context-panel")).toBeNull();
+  act(() => setBrowserLifecycle("authenticated"));
+  expect(document.querySelector("#application-context-panel")).toBeNull();
+});
+
+it("returns to Menu when resizing hides the application details trigger", async () => {
+  metadataNavigationFixture();
+  let narrow = false;
+  const listeners = new Map<string, (event: { matches: boolean }) => void>();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 950px)" || narrow,
+    media: query,
+    addEventListener: (
+      _event: string,
+      listener: (event: { matches: boolean }) => void,
+    ) => listeners.set(query, listener),
+    removeEventListener: vi.fn(),
+  }));
+  window.history.replaceState(
+    null,
+    "",
+    "#/overview/0?workspace=ws&application=alpha",
+  );
+  render(<App />);
+  await screen.findByRole("heading", { name: "Alpha model" });
+  fireEvent.click(screen.getByRole("button", { name: "Application details" }));
+  const panel = screen.getByRole("dialog", { name: "Application details" });
+  // CSS/media matches can change before the queued change event reaches React.
+  narrow = true;
+  expect(panel).toBeVisible();
+  fireEvent.keyDown(within(panel).getByRole("button"), { key: "Escape" });
+  expect(screen.getByRole("button", { name: "Expand sidebar" })).toHaveFocus();
+  act(() => listeners.get("(max-width: 650px)")?.({ matches: true }));
+  expect(screen.getByRole("button", { name: "Expand sidebar" })).toHaveFocus();
+});
+
+it("retains a legacy task address across reload and closes without losing row focus", async () => {
+  metadataNavigationFixture();
+  const base = vi.mocked(fetch).getMockImplementation()!;
+  const task = {
+    taskId: "c".repeat(32),
+    sourceId: "c".repeat(32),
+    sequence: 2,
+    sourceFamily: "Job",
+    function: "original.calculation",
+    status: "Succeeded",
+    progressState: "succeeded",
+    latestEvent: null,
+  };
+  const older = {
+    ...task,
+    taskId: "d".repeat(32),
+    sourceId: "d".repeat(32),
+    sequence: 1,
+    function: "older.calculation",
+  };
+  let finishOlder: (() => void) | null = null;
+  let olderSignal: AbortSignal | null | undefined;
+  let failDetail = false;
+  let listReads = 0,
+    detailReads = 0;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const path = String(input);
+    if (path === "/api/tasks") {
+      listReads += 1;
+      const body = JSON.parse(String(init?.body));
+      if (body.afterSequence > 0)
+        return new Promise<Response>((resolve) => {
+          olderSignal = init?.signal;
+          finishOlder = () =>
+            resolve(
+              Response.json({
+                tasks: [older],
+                nextSequence: 1,
+                hasMore: false,
+              }),
+            );
+        });
+      return Response.json({
+        tasks: body.attentionOnly ? [] : [task],
+        nextSequence: 2,
+        hasMore: !body.attentionOnly,
+      });
+    }
+    if (path === "/api/task") {
+      detailReads += 1;
+      return failDetail
+        ? Response.json({ code: "TASK_UNAVAILABLE" }, { status: 403 })
+        : Response.json(task);
+    }
+    if (path === "/api/job")
+      return Response.json({
+        job_id: task.taskId,
+        status: "published",
+        receipt_revision: 7,
+      });
+    return base(input, init);
+  });
+  window.history.replaceState(
+    null,
+    "",
+    "#/monitor/0?workspace=ws&application=alpha",
+  );
+  const initial = render(<App />);
+  const opener = await screen.findByRole("button", {
+    name: task.function,
+  });
+  opener.focus();
+  fireEvent.click(opener);
+  const close = await screen.findByRole("button", {
+    name: "Close task detail",
+  });
+  await waitFor(() => expect(close).toHaveFocus());
+  expect(window.location.hash).toContain(`task=${task.taskId}`);
+  expect(screen.getByRole("button", { name: task.function })).toBe(opener);
+  expect(listReads).toBe(1);
+  expect(detailReads).toBe(1);
+  fireEvent.click(close);
+  await waitFor(() => expect(opener).toHaveFocus());
+  expect(window.location.hash).not.toContain("task=");
+  expect(listReads).toBe(1);
+  fireEvent.click(opener);
+  await waitFor(() =>
+    expect(window.location.hash).toContain(`task=${task.taskId}`),
+  );
+  initial.unmount();
+  render(<App />);
+  await screen.findByRole("heading", { name: task.function });
+  const returned = screen.getByRole("button", {
+    name: task.function,
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Close task detail" }));
+  await waitFor(() => expect(returned).toHaveFocus());
+  expect(window.location.hash).not.toContain("task=");
+  fireEvent.click(returned);
+  await screen.findByRole("heading", { name: task.function });
+  const beforeFilter = listReads;
+  fireEvent.click(screen.getByRole("button", { name: "Needs attention" }));
+  await waitFor(() => expect(listReads).toBe(beforeFilter + 1));
+  expect(window.location.hash).not.toContain("task=");
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: task.function })).toBeNull(),
+  );
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show all operations" }));
+  const retryRow = await screen.findByRole("button", { name: task.function });
+  failDetail = true;
+  fireEvent.click(retryRow);
+  await screen.findByText("TASK_UNAVAILABLE");
+  expect(window.location.hash).toContain(`task=${task.taskId}`);
+  expect(
+    screen.queryByRole("complementary", { name: "Selected task detail" }),
+  ).toBeNull();
+  failDetail = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await screen.findByRole("heading", { name: task.function });
+  expect(window.location.hash).toContain(`task=${task.taskId}`);
+  const beforeOlder = listReads;
+  fireEvent.click(screen.getByRole("button", { name: "Load older tasks" }));
+  await waitFor(() => expect(finishOlder).not.toBeNull());
+  expect(olderSignal?.aborted).toBe(false);
+  await act(async () => {
+    finishOlder!();
+  });
+  await screen.findByRole("button", { name: older.function });
+  expect(listReads).toBe(beforeOlder + 1);
+  expect(window.location.hash).not.toContain("task=");
 });

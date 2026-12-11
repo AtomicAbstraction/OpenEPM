@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import "./directory-workspace.css";
 import { ApiError, readPlatformProgram, writePlatformProgram } from "./api";
 import { collectAllContinuations } from "./continuation";
 import {
@@ -72,6 +80,20 @@ type DirectoryChange = {
   functionName: DirectoryChangeFunction;
   args: Record<string, string>;
   message: string;
+};
+
+const directoryConfirmationTitles: Record<
+  DirectoryChangeFunction | typeof passwordFunction,
+  string
+> = {
+  "identity.native-user.create": "User created",
+  "identity.native-user.update": "User details saved",
+  "identity.native-user.status.set": "User status updated",
+  "identity.native-user.password.set": "Temporary password assigned",
+  "identity.group.create": "Group created",
+  "identity.group.update": "Group details saved",
+  "identity.group.status.set": "Group status updated",
+  "identity.group.membership.set": "Membership updated",
 };
 
 function receiptStatus(
@@ -177,6 +199,7 @@ type DirectoryProps = {
   section?: string;
   onNavigateSection?: (section: string) => void;
   onRequestTransition?: (action: () => void, preserveDrafts?: boolean) => void;
+  onSessionEndedAfterChange?: (confirmedTitle: string) => void;
 };
 const directorySections = [
   { id: "users", label: "Users" },
@@ -202,6 +225,7 @@ function ServerDirectory({
   section = "users",
   onNavigateSection,
   onRequestTransition = (action) => action(),
+  onSessionEndedAfterChange,
 }: DirectoryProps) {
   const [query, setQuery] = useState("");
   const [pageIndex, setPageIndex] = useState(0);
@@ -212,6 +236,14 @@ function ServerDirectory({
   const directoryReady = directory.status === "ready";
   const { users, groups, memberships } =
     directory.status === "ready" ? directory.records : emptyDirectory;
+  const usersById = useMemo(
+    () => new Map(users.map((user) => [user.subjectId, user])),
+    [users],
+  );
+  const groupsById = useMemo(
+    () => new Map(groups.map((group) => [group.groupId, group])),
+    [groups],
+  );
   const [userDraft, setUserDraft] = useState(emptyUser);
   const [groupDraft, setGroupDraft] = useState(emptyGroup);
   const [editingUser, setEditingUser] = useState<DirectoryUser | null>(null);
@@ -222,13 +254,25 @@ function ServerDirectory({
     useState<DirectoryChange | null>(null);
   const [directoryRetryAvailable, setDirectoryRetryAvailable] = useState(false);
   const [editingGroup, setEditingGroup] = useState<DirectoryGroup | null>(null);
-  const [memberUser, setMemberUser] = useState("");
-  const [memberGroup, setMemberGroup] = useState("");
-  const [reviewed, setReviewed] = useState({
-    user: false,
-    group: false,
-    membership: false,
-  });
+  const [memberUserChoice, setMemberUser] = useState("");
+  const [memberGroupChoice, setMemberGroup] = useState("");
+  const membershipChange =
+    directoryRecovery?.functionName === "identity.group.membership.set"
+      ? directoryRecovery
+      : null;
+  const memberUser = membershipChange
+    ? membershipChange.args.subjectId
+    : memberUserChoice;
+  const memberGroup = membershipChange
+    ? membershipChange.args.groupId
+    : memberGroupChoice;
+  const [memberUserQuery, setMemberUserQuery] = useState("");
+  const [memberGroupQuery, setMemberGroupQuery] = useState("");
+  const [membershipChoicesOpen, setMembershipChoicesOpen] = useState(false);
+  const directoryRoot = useRef<HTMLDivElement | null>(null);
+  const editorOrigin = useRef<HTMLElement | null>(null);
+  const lastSurface = useRef("");
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
@@ -263,51 +307,65 @@ function ServerDirectory({
 
   useEffect(() => () => operationRequest.current?.abort(), []);
 
-  const load = useCallback(async () => {
-    directoryRead.current?.abort();
-    const controller = new AbortController();
-    directoryRead.current = controller;
-    const { signal } = controller;
-    setDirectory({ status: "loading" });
-    try {
-      const { rows: users } = await readOffsetDirectory<DirectoryUser>(
-        "identity.native-user.list",
-        "Directory users",
-        (row) =>
-          typeof row?.subjectId === "string" &&
-          validDirectoryRecord(row, row.username)
-            ? row.subjectId
-            : "",
-        signal,
-      );
-      const { rows: groups } = await readDirectoryGroups(signal);
-      const { rows: memberships } = await readDirectoryMemberships(signal);
-      if (signal.aborted) return;
-      setDirectory({
-        status: "ready",
-        records: { users, groups, memberships },
-      });
-      setMemberUser((current) =>
-        users.some((user) => user.subjectId === current)
-          ? current
-          : (users[0]?.subjectId ?? ""),
-      );
-      setMemberGroup((current) =>
-        groups.some((group) => group.groupId === current)
-          ? current
-          : (groups[0]?.groupId ?? ""),
-      );
-    } catch (reason) {
-      if (!signal.aborted)
+  const load = useCallback(
+    async (confirmedTitle?: string) => {
+      directoryRead.current?.abort();
+      const controller = new AbortController();
+      directoryRead.current = controller;
+      const { signal } = controller;
+      setDirectory({ status: "loading" });
+      try {
+        const { rows: users } = await readOffsetDirectory<DirectoryUser>(
+          "identity.native-user.list",
+          "Directory users",
+          (row) =>
+            typeof row?.subjectId === "string" &&
+            validDirectoryRecord(row, row.username)
+              ? row.subjectId
+              : "",
+          signal,
+        );
+        const { rows: groups } = await readDirectoryGroups(signal);
+        const { rows: memberships } = await readDirectoryMemberships(signal);
+        if (signal.aborted) return;
         setDirectory({
-          status: "unavailable",
-          message:
-            reason instanceof Error
-              ? reason.message
-              : "The directory read failed.",
+          status: "ready",
+          records: { users, groups, memberships },
         });
-    }
-  }, []);
+        setMemberUser((current) =>
+          users.some((user) => user.subjectId === current)
+            ? current
+            : (users[0]?.subjectId ?? ""),
+        );
+        setMemberGroup((current) =>
+          groups.some((group) => group.groupId === current)
+            ? current
+            : (groups[0]?.groupId ?? ""),
+        );
+      } catch (reason) {
+        if (!signal.aborted) {
+          setDirectory({
+            status: "unavailable",
+            message:
+              reason instanceof Error
+                ? reason.message
+                : "The directory read failed.",
+          });
+          // Carry a confirmed outcome only across its immediate follow-up read.
+          // Initial loads, transport failures and unconfirmed writes have no
+          // completion to report. Names, targets and credentials stay out of the
+          // sign-in screen, and no outcome is persisted or broadcast between tabs.
+          if (
+            confirmedTitle &&
+            reason instanceof ApiError &&
+            reason.kind === "authentication"
+          )
+            onSessionEndedAfterChange?.(confirmedTitle);
+        }
+      }
+    },
+    [onSessionEndedAfterChange],
+  );
 
   useEffect(() => {
     void load();
@@ -318,11 +376,11 @@ function ServerDirectory({
     switch (functionName) {
       case "identity.native-user.create":
         setUserDraft(emptyUser);
-        setReviewed((value) => ({ ...value, user: false }));
+
         break;
       case "identity.group.create":
         setGroupDraft(emptyGroup);
-        setReviewed((value) => ({ ...value, group: false }));
+
         break;
       case "identity.native-user.update":
         setEditingUser(null);
@@ -331,7 +389,6 @@ function ServerDirectory({
         setEditingGroup(null);
         break;
       case "identity.group.membership.set":
-        setReviewed((value) => ({ ...value, membership: false }));
         break;
     }
   }
@@ -341,6 +398,10 @@ function ServerDirectory({
     lease: DraftRecoveryLease,
     reconciled = false,
   ) {
+    if (change.functionName === "identity.group.membership.set") {
+      setMemberUser(change.args.subjectId);
+      setMemberGroup(change.args.groupId);
+    }
     directoryAttempt.release(lease, null);
     setDirectoryRecovery(null);
     clearDirectoryEditor(change.functionName);
@@ -349,7 +410,8 @@ function ServerDirectory({
         ? "The original directory change was committed."
         : change.message,
     );
-    if (!directoryRead.current?.signal.aborted) void load();
+    if (!directoryRead.current?.signal.aborted)
+      void load(directoryConfirmationTitles[change.functionName]);
   }
 
   async function sendDirectoryChange(
@@ -387,10 +449,15 @@ function ServerDirectory({
           "DIRECTORY_USER_UPDATE_INVALID",
           "DIRECTORY_GROUP_CREATE_INVALID",
           "DIRECTORY_GROUP_UPDATE_INVALID",
+          "DIRECTORY_DISPLAY_NAME_INVALID",
         ].includes(reason.code);
       if (refused && !rechecking) {
         directoryAttempt.release(lease, null);
-        setError(reason.message);
+        setError(
+          reason.code === "DIRECTORY_DISPLAY_NAME_INVALID"
+            ? "Retype the display name to remove hidden control characters. Descriptions can contain line breaks."
+            : reason.message,
+        );
       } else {
         clearDirectoryEditor(change.functionName);
         setDirectoryRecovery(change);
@@ -623,7 +690,8 @@ function ServerDirectory({
         : "The original temporary password assignment was committed.",
     );
     setPasswordUser(null);
-    if (!directoryRead.current?.signal.aborted) void load();
+    if (!directoryRead.current?.signal.aborted)
+      void load(directoryConfirmationTitles[passwordFunction]);
   }
 
   async function checkPasswordReceipt() {
@@ -691,27 +759,72 @@ function ServerDirectory({
   }
 
   function setMembership(action: "add" | "remove") {
+    const user = usersById.get(memberUser);
+    const group = groupsById.get(memberGroup);
+    if (!user || !group || (action === "add" && !membershipGroupActive)) return;
     const args = { subjectId: memberUser, groupId: memberGroup, action };
     mutate(
       "identity.group.membership.set",
       args,
-      `${action === "add" ? "Added" : "Removed"} the selected membership. Existing sessions were revoked.`,
+      `${action === "add" ? "Added" : "Removed"} ${user.displayName} (${user.username}) ${action === "add" ? "to" : "from"} ${group.displayName} (${group.groupName}). Existing sessions were revoked.`,
     );
   }
 
   const can = (name: string) => Boolean(functions[name]);
+  const editorOpen =
+    Boolean(creating || editingUser || editingGroup || passwordUser) &&
+    !directoryRecovery &&
+    !passwordRecovery;
+  const surfaceKey = directoryRecovery
+    ? "directory-recovery"
+    : passwordRecovery
+      ? "password-recovery"
+      : creating
+        ? `create-${section}`
+        : editingUser
+          ? `user-${editingUser.subjectId}`
+          : editingGroup
+            ? `group-${editingGroup.groupId}`
+            : passwordUser
+              ? `password-${passwordUser.subjectId}`
+              : "";
+  useLayoutEffect(() => {
+    if (!directoryReady) return;
+    const previous = lastSurface.current;
+    lastSurface.current = surfaceKey;
+    if (surfaceKey && surfaceKey !== previous) {
+      const selector =
+        surfaceKey === "directory-recovery"
+          ? '[aria-label="Directory change recovery"] h3'
+          : surfaceKey === "password-recovery"
+            ? '[aria-label="Password assignment recovery"] h3'
+            : ".directory-create-form h3";
+      directoryRoot.current?.querySelector<HTMLElement>(selector)?.focus();
+    } else if (!surfaceKey && previous) {
+      const origin = editorOrigin.current;
+      if (origin?.isConnected && !origin.closest("[hidden]")) origin.focus();
+      else
+        directoryRoot.current
+          ?.querySelector<HTMLInputElement>(".directory-toolbar input")
+          ?.focus();
+    }
+  }, [directoryReady, surfaceKey]);
   const completeUser =
     userDraft.username !== "" && userDraft.displayName !== "";
   const completeGroup =
     groupDraft.groupId !== "" && groupDraft.displayName !== "";
+  const membershipTargetValid =
+    usersById.has(memberUser) && groupsById.has(memberGroup);
+  const membershipGroupActive =
+    groupsById.get(memberGroup)?.status === "Active";
   const membershipExists = memberships.some(
     (item) => item.subjectId === memberUser && item.groupId === memberGroup,
   );
   const sourceUser = editingUser
-    ? users.find((user) => user.subjectId === editingUser.subjectId)
+    ? usersById.get(editingUser.subjectId)
     : undefined;
   const sourceGroup = editingGroup
-    ? groups.find((group) => group.groupId === editingGroup.groupId)
+    ? groupsById.get(editingGroup.groupId)
     : undefined;
   const directoryDraftChanged = Boolean(
     JSON.stringify(userDraft) !== JSON.stringify(emptyUser) ||
@@ -720,8 +833,7 @@ function ServerDirectory({
         JSON.stringify(editingUser) !== JSON.stringify(sourceUser)) ||
       (editingGroup &&
         JSON.stringify(editingGroup) !== JSON.stringify(sourceGroup)) ||
-      temporaryPassword ||
-      reviewed.membership,
+      temporaryPassword,
   );
   useUnsavedWork(
     "server-identity-directory",
@@ -731,17 +843,17 @@ function ServerDirectory({
 
   const needle = query.trim().toLocaleLowerCase();
   const filteredUsers = users.filter((row) =>
-    `${row.displayName} ${row.username} ${row.status}`
+    `${row.displayName} ${row.username} ${row.subjectId} ${row.status}`
       .toLocaleLowerCase()
       .includes(needle),
   );
   const filteredGroups = groups.filter((row) =>
-    `${row.displayName} ${row.groupName} ${row.status}`
+    `${row.displayName} ${row.groupName} ${row.groupId} ${row.status}`
       .toLocaleLowerCase()
       .includes(needle),
   );
   const filteredMemberships = memberships.filter((row) =>
-    `${users.find((user) => user.subjectId === row.subjectId)?.displayName || ""} ${users.find((user) => user.subjectId === row.subjectId)?.username || ""} ${groups.find((group) => group.groupId === row.groupId)?.displayName || ""} ${groups.find((group) => group.groupId === row.groupId)?.groupName || ""}`
+    `${usersById.get(row.subjectId)?.displayName || ""} ${usersById.get(row.subjectId)?.username || ""} ${groupsById.get(row.groupId)?.displayName || ""} ${groupsById.get(row.groupId)?.groupName || ""}`
       .toLocaleLowerCase()
       .includes(needle),
   );
@@ -757,7 +869,10 @@ function ServerDirectory({
   );
   function changeEditor(action: () => void) {
     if (writeBlocked) return;
+    const origin = document.activeElement;
     onRequestTransition(() => {
+      if (!editorOpen && origin instanceof HTMLElement)
+        editorOrigin.current = origin;
       setUserDraft(emptyUser);
       setGroupDraft(emptyGroup);
       setEditingUser(null);
@@ -765,13 +880,13 @@ function ServerDirectory({
       setPasswordUser(null);
       setTemporaryPassword("");
       setCreating(false);
-      setReviewed({ user: false, group: false, membership: false });
+
       action();
     });
   }
 
   return (
-    <div className="page server-administration-page">
+    <div className="page server-administration-page" ref={directoryRoot}>
       <div className="page-heading">
         <div>
           <span>Server administration</span>
@@ -800,7 +915,7 @@ function ServerDirectory({
       </nav>
       {directoryReady && (
         <div className="directory-toolbar">
-          <label>
+          <label hidden={editorOpen}>
             Search directory
             <input
               type="search"
@@ -812,10 +927,26 @@ function ServerDirectory({
               }}
             />
           </label>
-          <span>
-            {total} {section === "membership" ? "memberships" : section}
+          <span hidden={editorOpen}>
+            {total}{" "}
+            {section === "membership"
+              ? "membership"
+              : section === "users"
+                ? "user"
+                : "group"}
+            {total === 1 ? "" : "s"}
           </span>
-          {section !== "membership" &&
+          {editorOpen && (
+            <button
+              type="button"
+              disabled={writeBlocked}
+              onClick={() => changeEditor(() => undefined)}
+            >
+              ← Back to {section}
+            </button>
+          )}
+          {!editorOpen &&
+            section !== "membership" &&
             can(
               section === "users"
                 ? "identity.native-user.create"
@@ -847,7 +978,7 @@ function ServerDirectory({
           aria-label="Directory change recovery"
         >
           <div className="directory-create-form">
-            <h3>Recover directory change</h3>
+            <h3 tabIndex={-1}>Recover directory change</h3>
             <p>
               Check the receipt for the original{" "}
               <code>{directoryRecovery.functionName}</code> request.
@@ -916,7 +1047,7 @@ function ServerDirectory({
           aria-label="Password assignment recovery"
         >
           <div className="directory-create-form">
-            <h3>Recover password assignment</h3>
+            <h3 tabIndex={-1}>Recover password assignment</h3>
             <p>
               {passwordUser
                 ? `Check the original operation for ${passwordUser.displayName}.`
@@ -970,7 +1101,7 @@ function ServerDirectory({
       )}
       {directory.status === "loading" && (
         <div className="empty-state" role="status">
-          Loading the governed directory…
+          Loading the directory…
         </div>
       )}
       {directory.status === "unavailable" && (
@@ -986,7 +1117,7 @@ function ServerDirectory({
         <>
           {section === "users" && (
             <section className="panel directory-section">
-              <div className="section-title">
+              <div className="section-title" hidden={editorOpen}>
                 <div>
                   <span>Keycloak directory</span>
                   <h2>Native users</h2>
@@ -995,6 +1126,7 @@ function ServerDirectory({
               </div>
               <div
                 className="table-scroll"
+                hidden={editorOpen}
                 tabIndex={0}
                 role="region"
                 aria-label="Directory records"
@@ -1081,7 +1213,7 @@ function ServerDirectory({
                   onSubmit={updateUser}
                   inert={busy}
                 >
-                  <h3>Edit native user</h3>
+                  <h3 tabIndex={-1}>Edit native user</h3>
                   <p>{editingUser.username} remains the sign-in name.</p>
                   <div className="directory-fields">
                     <label>
@@ -1099,7 +1231,9 @@ function ServerDirectory({
                     </label>
                     <label>
                       Short description
-                      <input
+                      <textarea
+                        rows={2}
+                        className="directory-short-description"
                         value={editingUser.shortDescription}
                         onChange={(event) =>
                           setEditingUser({
@@ -1140,7 +1274,7 @@ function ServerDirectory({
               )}
               {passwordUser && !passwordRecovery && (
                 <form className="directory-create-form" onSubmit={setPassword}>
-                  <h3>Set temporary password</h3>
+                  <h3 tabIndex={-1}>Set temporary password</h3>
                   <p>
                     Assign a one-time credential for {passwordUser.displayName}.
                     Open EPM sends it directly to Keycloak, never stores it, and
@@ -1192,7 +1326,7 @@ function ServerDirectory({
                     onSubmit={createUser}
                     inert={busy}
                   >
-                    <h3>Create native user</h3>
+                    <h3 tabIndex={-1}>Create native user</h3>
                     <p>
                       Create a stable native user ID. Then assign a temporary
                       password that Keycloak requires the user to replace on
@@ -1208,7 +1342,6 @@ function ServerDirectory({
                               ...userDraft,
                               username: e.target.value,
                             });
-                            setReviewed({ ...reviewed, user: false });
                           }}
                           required
                         />
@@ -1222,21 +1355,21 @@ function ServerDirectory({
                               ...userDraft,
                               displayName: e.target.value,
                             });
-                            setReviewed({ ...reviewed, user: false });
                           }}
                           required
                         />
                       </label>
                       <label>
                         Short description
-                        <input
+                        <textarea
+                          rows={2}
+                          className="directory-short-description"
                           value={userDraft.shortDescription}
                           onChange={(e) => {
                             setUserDraft({
                               ...userDraft,
                               shortDescription: e.target.value,
                             });
-                            setReviewed({ ...reviewed, user: false });
                           }}
                         />
                       </label>
@@ -1249,24 +1382,14 @@ function ServerDirectory({
                               ...userDraft,
                               semanticDescription: e.target.value,
                             });
-                            setReviewed({ ...reviewed, user: false });
                           }}
                         />
                       </label>
                     </div>
-                    <label className="review-check">
-                      <input
-                        type="checkbox"
-                        checked={reviewed.user}
-                        onChange={(e) =>
-                          setReviewed({ ...reviewed, user: e.target.checked })
-                        }
-                      />{" "}
-                      I reviewed the exact user identity and descriptions.
-                    </label>
+
                     <button
                       type="submit"
-                      disabled={writeBlocked || !completeUser || !reviewed.user}
+                      disabled={writeBlocked || !completeUser}
                     >
                       Create native user
                     </button>
@@ -1277,7 +1400,7 @@ function ServerDirectory({
 
           {section === "groups" && (
             <section className="panel directory-section">
-              <div className="section-title">
+              <div className="section-title" hidden={editorOpen}>
                 <div>
                   <span>Authorization principals</span>
                   <h2>Groups</h2>
@@ -1286,6 +1409,7 @@ function ServerDirectory({
               </div>
               <div
                 className="table-scroll"
+                hidden={editorOpen}
                 tabIndex={0}
                 role="region"
                 aria-label="Directory records"
@@ -1359,7 +1483,7 @@ function ServerDirectory({
                   onSubmit={updateGroup}
                   inert={busy}
                 >
-                  <h3>Edit group</h3>
+                  <h3 tabIndex={-1}>Edit group</h3>
                   <p>{editingGroup.groupName} remains the group name.</p>
                   <div className="directory-fields">
                     <label>
@@ -1377,7 +1501,9 @@ function ServerDirectory({
                     </label>
                     <label>
                       Short description
-                      <input
+                      <textarea
+                        rows={2}
+                        className="directory-short-description"
                         value={editingGroup.shortDescription}
                         onChange={(event) =>
                           setEditingGroup({
@@ -1424,7 +1550,7 @@ function ServerDirectory({
                     onSubmit={createGroup}
                     inert={busy}
                   >
-                    <h3>Create group</h3>
+                    <h3 tabIndex={-1}>Create group</h3>
                     <div className="directory-fields">
                       <label>
                         Group name
@@ -1435,7 +1561,6 @@ function ServerDirectory({
                               ...groupDraft,
                               groupId: e.target.value,
                             });
-                            setReviewed({ ...reviewed, group: false });
                           }}
                           required
                         />
@@ -1449,21 +1574,21 @@ function ServerDirectory({
                               ...groupDraft,
                               displayName: e.target.value,
                             });
-                            setReviewed({ ...reviewed, group: false });
                           }}
                           required
                         />
                       </label>
                       <label>
                         Short description
-                        <input
+                        <textarea
+                          rows={2}
+                          className="directory-short-description"
                           value={groupDraft.shortDescription}
                           onChange={(e) => {
                             setGroupDraft({
                               ...groupDraft,
                               shortDescription: e.target.value,
                             });
-                            setReviewed({ ...reviewed, group: false });
                           }}
                         />
                       </label>
@@ -1476,26 +1601,14 @@ function ServerDirectory({
                               ...groupDraft,
                               semanticDescription: e.target.value,
                             });
-                            setReviewed({ ...reviewed, group: false });
                           }}
                         />
                       </label>
                     </div>
-                    <label className="review-check">
-                      <input
-                        type="checkbox"
-                        checked={reviewed.group}
-                        onChange={(e) =>
-                          setReviewed({ ...reviewed, group: e.target.checked })
-                        }
-                      />{" "}
-                      I reviewed the group name and descriptions.
-                    </label>
+
                     <button
                       type="submit"
-                      disabled={
-                        writeBlocked || !completeGroup || !reviewed.group
-                      }
+                      disabled={writeBlocked || !completeGroup}
                     >
                       Create group
                     </button>
@@ -1508,127 +1621,194 @@ function ServerDirectory({
             <section className="panel directory-section">
               <div className="section-title">
                 <div>
-                  <span>Current directory state</span>
+                  <span>Selected relationship</span>
                   <h2>Group membership</h2>
                 </div>
                 <strong>{memberships.length} active</strong>
               </div>
-              <div className="membership-editor">
-                <label>
-                  User
-                  <select
-                    value={memberUser}
-                    onChange={(e) => {
-                      setMemberUser(e.target.value);
-                      setReviewed({ ...reviewed, membership: false });
-                    }}
+              <div className="directory-membership-workspace">
+                <div
+                  className="table-scroll"
+                  tabIndex={0}
+                  role="region"
+                  aria-label="Directory records"
+                >
+                  <table
+                    className="directory-table"
+                    aria-label="Group memberships"
                   >
-                    {filteredUsers.slice(start, start + 50).map((user) => (
-                      <option key={user.subjectId} value={user.subjectId}>
-                        {user.displayName} · {user.username}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Group
-                  <select
-                    value={memberGroup}
-                    onChange={(e) => {
-                      setMemberGroup(e.target.value);
-                      setReviewed({ ...reviewed, membership: false });
-                    }}
+                    <thead>
+                      <tr>
+                        <th>User</th>
+                        <th>Group</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredMemberships
+                        .slice(start, start + 50)
+                        .map((membership) => {
+                          const user = usersById.get(membership.subjectId);
+                          const group = groupsById.get(membership.groupId);
+                          const current =
+                            memberUser === membership.subjectId &&
+                            memberGroup === membership.groupId;
+                          return (
+                            <tr
+                              key={`${membership.groupId}:${membership.subjectId}`}
+                              data-selected={current || undefined}
+                            >
+                              <td>
+                                <button
+                                  type="button"
+                                  className="membership-record-link"
+                                  aria-label={`Membership for ${user?.displayName || "Unavailable user"} (${user?.username || "unavailable"}) in ${group?.displayName || "Unavailable group"} (${group?.groupName || "unavailable"})`}
+                                  aria-current={current ? "true" : undefined}
+                                  disabled={writeBlocked || !user || !group}
+                                  onClick={() => {
+                                    setMemberUser(membership.subjectId);
+                                    setMemberGroup(membership.groupId);
+                                    setMembershipChoicesOpen(false);
+                                    directoryRoot.current
+                                      ?.querySelector<HTMLElement>(
+                                        ".directory-membership-change h3",
+                                      )
+                                      ?.focus();
+                                  }}
+                                >
+                                  {user?.displayName || "Unavailable user"}
+                                </button>
+                                <small>{user?.username}</small>
+                              </td>
+                              <td>
+                                {group?.displayName || "Unavailable group"}
+                                <small>{group?.groupName}</small>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                    </tbody>
+                  </table>
+                </div>
+                <section
+                  className="directory-membership-change"
+                  aria-label="Selected membership"
+                >
+                  <h3 tabIndex={-1}>Selected relationship</h3>
+                  <div className="membership-current">
+                    <div>
+                      <span>User</span>
+                      <strong>
+                        {usersById.get(memberUser)?.displayName ||
+                          "No user selected"}
+                      </strong>
+                      <small>{usersById.get(memberUser)?.username || ""}</small>
+                    </div>
+                    <div>
+                      <span>Group</span>
+                      <strong>
+                        {groupsById.get(memberGroup)?.displayName ||
+                          "No group selected"}
+                      </strong>
+                      <small>
+                        {groupsById.get(memberGroup)?.groupName || ""} ·{" "}
+                        {groupsById.get(memberGroup)?.status || "Unavailable"}
+                      </small>
+                    </div>
+                    <span
+                      className={`state-badge ${membershipExists ? "active" : "inactive"}`}
+                    >
+                      {membershipExists ? "Member" : "Not a member"}
+                    </span>
+                  </div>
+
+                  <div className="inline-actions">
+                    <button
+                      disabled={
+                        writeBlocked ||
+                        membershipExists ||
+                        !membershipTargetValid ||
+                        !membershipGroupActive ||
+                        !can("identity.group.membership.set")
+                      }
+                      onClick={() => void setMembership("add")}
+                    >
+                      Add membership
+                    </button>
+                    <button
+                      className="danger-action"
+                      disabled={
+                        writeBlocked ||
+                        !membershipExists ||
+                        !membershipTargetValid ||
+                        !can("identity.group.membership.set")
+                      }
+                      onClick={() => void setMembership("remove")}
+                    >
+                      Remove membership
+                    </button>
+                  </div>
+                  {membershipTargetValid &&
+                    !membershipExists &&
+                    !membershipGroupActive && (
+                      <p className="directory-choice-hint">
+                        Choose an active group to add membership.
+                      </p>
+                    )}
+                  <button
+                    className="membership-change-choice"
+                    type="button"
+                    aria-expanded={membershipChoicesOpen}
+                    aria-controls="directory-membership-choices"
+                    disabled={writeBlocked}
+                    onClick={() =>
+                      setMembershipChoicesOpen(!membershipChoicesOpen)
+                    }
                   >
-                    {groups.map((group) => (
-                      <option key={group.groupId} value={group.groupId}>
-                        {group.displayName} · {group.groupName}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <span
-                  className={`state-badge ${membershipExists ? "active" : "inactive"}`}
-                >
-                  {membershipExists ? "Member" : "Not a member"}
-                </span>
-              </div>
-              <label className="review-check">
-                <input
-                  type="checkbox"
-                  checked={reviewed.membership}
-                  onChange={(e) =>
-                    setReviewed({ ...reviewed, membership: e.target.checked })
-                  }
-                />{" "}
-                I reviewed the exact user, group and membership change.
-              </label>
-              <div className="inline-actions">
-                <button
-                  disabled={
-                    writeBlocked ||
-                    !reviewed.membership ||
-                    membershipExists ||
-                    !memberUser ||
-                    !memberGroup ||
-                    !can("identity.group.membership.set")
-                  }
-                  onClick={() => void setMembership("add")}
-                >
-                  Add membership
-                </button>
-                <button
-                  className="danger-action"
-                  disabled={
-                    writeBlocked ||
-                    !reviewed.membership ||
-                    !membershipExists ||
-                    !can("identity.group.membership.set")
-                  }
-                  onClick={() => void setMembership("remove")}
-                >
-                  Remove membership
-                </button>
-              </div>
-              <div
-                className="table-scroll"
-                tabIndex={0}
-                role="region"
-                aria-label="Directory records"
-              >
-                <table className="directory-table">
-                  <thead>
-                    <tr>
-                      <th>Group</th>
-                      <th>User</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredMemberships
-                      .slice(start, start + 50)
-                      .map((membership) => (
-                        <tr
-                          key={`${membership.groupId}:${membership.subjectId}`}
-                        >
-                          <td>
-                            {groups.find(
-                              (group) => group.groupId === membership.groupId,
-                            )?.displayName || "Unavailable group"}
-                          </td>
-                          <td>
-                            {users.find(
-                              (user) => user.subjectId === membership.subjectId,
-                            )?.displayName || "Unavailable user"}
-                          </td>
-                        </tr>
-                      ))}
-                  </tbody>
-                </table>
+                    {membershipChoicesOpen
+                      ? "Close user and group choices"
+                      : "Change user or group"}
+                  </button>
+                  <div
+                    className="membership-editor"
+                    id="directory-membership-choices"
+                    hidden={!membershipChoicesOpen}
+                  >
+                    <DirectoryChoice
+                      label="User"
+                      disabled={writeBlocked}
+                      query={memberUserQuery}
+                      search={setMemberUserQuery}
+                      value={memberUser}
+                      options={users.map((user) => ({
+                        value: user.subjectId,
+                        label: `${user.displayName} · ${user.username}`,
+                      }))}
+                      choose={(value) => {
+                        setMemberUser(value);
+                      }}
+                    />
+                    <DirectoryChoice
+                      label="Group"
+                      disabled={writeBlocked}
+                      query={memberGroupQuery}
+                      search={setMemberGroupQuery}
+                      value={memberGroup}
+                      options={groups.map((group) => ({
+                        value: group.groupId,
+                        label: `${group.displayName} · ${group.groupName}`,
+                      }))}
+                      choose={(value) => {
+                        setMemberGroup(value);
+                      }}
+                    />
+                  </div>
+                </section>
               </div>
             </section>
           )}
         </>
       )}
-      {directoryReady && (
+      {directoryReady && !editorOpen && (
         <footer className="directory-pagination">
           <span>
             {total
@@ -1650,6 +1830,81 @@ function ServerDirectory({
             </button>
           </div>
         </footer>
+      )}
+    </div>
+  );
+}
+
+function DirectoryChoice({
+  label,
+  disabled,
+  query,
+  search,
+  value,
+  choose,
+  options,
+}: {
+  label: string;
+  disabled: boolean;
+  query: string;
+  search: (value: string) => void;
+  value: string;
+  choose: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  const needle = query.trim().toLocaleLowerCase();
+  const matches = options.filter((option) =>
+    `${option.label} ${option.value}`.toLocaleLowerCase().includes(needle),
+  );
+  const visible = matches.slice(0, 100);
+  const selected = options.find((option) => option.value === value);
+  if (selected && !visible.some((option) => option.value === value))
+    visible.unshift(selected);
+  return (
+    <div className="directory-choice">
+      <label>
+        Find a {label.toLocaleLowerCase()}
+        <input
+          type="search"
+          value={query}
+          disabled={disabled}
+          onChange={(event) => {
+            if (!disabled) search(event.target.value);
+          }}
+          placeholder="Name or identifier"
+        />
+      </label>
+      <label>
+        {label}
+        <select
+          aria-label={label}
+          value={value}
+          onChange={(event) => {
+            if (!disabled) choose(event.target.value);
+          }}
+          disabled={disabled || !options.length}
+        >
+          {!selected && (
+            <option value="">Choose a {label.toLocaleLowerCase()}</option>
+          )}
+          {visible.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      {query && (
+        <p className="directory-choice-hint">
+          {matches.length} matching {label === "User" ? "users" : "groups"}.{" "}
+          {matches.length > 100 ? "First 100 shown; narrow the search. " : ""}
+          The current selection is kept until you choose another.
+        </p>
+      )}
+      {!query && matches.length > 100 && (
+        <p className="directory-choice-hint">
+          First 100 shown. Search to find another {label.toLocaleLowerCase()}.
+        </p>
       )}
     </div>
   );

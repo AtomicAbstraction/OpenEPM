@@ -42,7 +42,7 @@ async function setup(flat = false) {
   const state = {
     rows: flat ? [...rows, { ...rows[0], kind: "text", text: "Note" }] : rows,
     nextCursor: "page-2" as string | null,
-    outcome: "conflict" as "conflict" | "unknown" | "ready",
+    outcome: "conflict" as "conflict" | "unknown" | "ready" | "published",
     read: null as null | (() => Promise<Response>),
     cellRead: null as null | ((signal: AbortSignal) => Promise<Response>),
   };
@@ -76,7 +76,11 @@ async function setup(flat = false) {
       }
       if (String(path) === "/api/job")
         return new Response(
-          JSON.stringify({ job_id: "d".repeat(32), status: "ready" }),
+          JSON.stringify({
+            job_id: "d".repeat(32),
+            status: state.outcome === "published" ? "published" : "ready",
+            ...(state.outcome === "published" ? { receipt_revision: 3 } : {}),
+          }),
         );
       const { function: fn, arguments: args } = body.program;
       if (fn === "metadata.dimension.list")
@@ -127,14 +131,20 @@ async function setup(flat = false) {
   const view = render(
     <Analyze app={app} catalog={catalog} index={0} subject="reader" />,
   );
-  fireEvent.click(screen.getByRole("button", { name: "Configure layout" }));
+  fireEvent.click(screen.getByRole("button", { name: "New view" }));
+  expect(
+    screen.getByRole("heading", { name: "Pages, rows, columns and filters" }),
+  ).toHaveFocus();
   await waitFor(() =>
     expect(
       screen.getByRole("button", { name: "Suggest layout" }),
     ).toBeEnabled(),
   );
   fireEvent.click(screen.getByRole("button", { name: "Suggest layout" }));
-  fireEvent.click(screen.getByRole("button", { name: "Read grid" }));
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Apply layout" })).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Apply layout" }));
   await screen.findByRole("button", {
     name: "Account Cost, Period Jan. 100.00000000",
   });
@@ -145,21 +155,83 @@ async function setup(flat = false) {
   return { state, view, cell };
 }
 
+it("reads a confirmed save once without replacing or focusing a later edit", async () => {
+  const { state, cell } = await setup();
+  state.outcome = "ready";
+  fireEvent.click(cell(0));
+  const value = await screen.findByLabelText("Value");
+  await waitFor(() => expect(value).toBeEnabled());
+  fireEvent.change(value, { target: { value: "125.25000001" } });
+  const save = screen.getByRole("button", { name: "Save changes" });
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  await screen.findByText(/Changes submitted/);
+  let finishRead!: (response: Response) => void;
+  const reread = vi.fn(
+    () => new Promise<Response>((resolve) => (finishRead = resolve)),
+  );
+  state.read = reread;
+  const more = screen.queryByText("Save details");
+  if (more && !more.closest("details")?.open) fireEvent.click(more);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh save status" }));
+  await screen.findByText(/Changes submitted/);
+  expect(reread).not.toHaveBeenCalled();
+  state.outcome = "published";
+  state.cellRead = async () =>
+    response({
+      rows: [
+        { ...rows[1], amount: "125.25000001", numericChangeId: "saved-3" },
+      ],
+      snapshotRevision: 3,
+    });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh save status" }));
+  await screen.findByText("Changes saved.");
+  await waitFor(() => expect(reread).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(value).toBeEnabled());
+  expect(screen.getByLabelText("Current cell details")).toHaveTextContent(
+    "125.25000001",
+  );
+  act(() => value.focus());
+  fireEvent.change(value, { target: { value: "140.00000001" } });
+  await act(async () =>
+    finishRead(
+      response({
+        rows: [
+          { ...rows[1], amount: "125.25000001", numericChangeId: "saved-3" },
+        ],
+        nextCursor: null,
+        snapshotRevision: 3,
+      }),
+    ),
+  );
+  expect(
+    await screen.findByRole("button", {
+      name: "Account Cost, Period Feb. 125.25000001",
+    }),
+  ).toBeVisible();
+  expect(value).toHaveValue("140.00000001");
+  expect(value).toHaveFocus();
+  expect(reread).toHaveBeenCalledTimes(1);
+  const submissions = vi
+    .mocked(fetch)
+    .mock.calls.filter(([path]) => path === "/api/submit");
+  expect(submissions).toHaveLength(1);
+});
+
 it("keeps the focused drawer control when the authoritative cell arrives", async () => {
   const { state, cell } = await setup();
   let finishRead!: (value: Response) => void;
   state.cellRead = () => new Promise((resolve) => (finishRead = resolve));
   fireEvent.click(cell(0));
   const heading = screen.getByRole("heading", {
-    name: "Details and exact writeback",
+    name: "Cell details",
   });
   expect(heading).toHaveFocus();
   const coordinate = screen.getByText("Exact coordinate IDs");
   act(() => coordinate.focus());
   await act(async () => finishRead(response({ rows: [rows[0]] })));
-  expect(
-    screen.getByLabelText("Authoritative editability decision"),
-  ).toBeVisible();
+  expect(screen.getByLabelText("Value")).toBeEnabled();
+  expect(screen.queryByLabelText("Cell editability")).not.toBeInTheDocument();
   expect(coordinate).toHaveFocus();
 });
 
@@ -175,7 +247,7 @@ it("closes the drawer on Escape during a read and restores the exact cell", asyn
   act(() => origin.focus());
   fireEvent.click(origin);
   const heading = screen.getByRole("heading", {
-    name: "Details and exact writeback",
+    name: "Cell details",
   });
   expect(heading).toHaveFocus();
   fireEvent.keyDown(heading, { key: "Escape" });
@@ -213,7 +285,7 @@ it("keeps a coordinate across reordering and chooses the closest visible cell on
   act(() => cell(2).focus());
   const oldLabel = cell(2).getAttribute("aria-label");
   state.rows = [...state.rows].reverse();
-  const read = screen.getByRole("button", { name: "Read grid" });
+  const read = screen.getByRole("button", { name: "Refresh data" });
   act(() => read.focus());
   fireEvent.click(read);
   await waitFor(() => expect(read).toBeEnabled());
@@ -244,7 +316,7 @@ it("keeps the exact numeric coordinate when a text layer changes matrix to flat 
   });
   act(() => target.focus());
   state.rows = [...rows, { ...rows[0], kind: "text", text: "Note" }];
-  const read = screen.getByRole("button", { name: "Read grid" });
+  const read = screen.getByRole("button", { name: "Refresh data" });
   act(() => read.focus());
   fireEvent.click(read);
   await screen.findByRole("button", {
@@ -272,12 +344,12 @@ it.each(["move", "context", "empty", "denied"])(
       new Promise<Response>((done) => {
         finish = done;
       });
-    const read = screen.getByRole("button", { name: "Read grid" });
+    const read = screen.getByRole("button", { name: "Refresh data" });
     act(() => read.focus());
     fireEvent.click(read);
     await waitFor(() => expect(finish).toBeDefined());
     if (kind === "move")
-      act(() => screen.getByRole("button", { name: "Close layout" }).focus());
+      act(() => screen.getByRole("button", { name: "Edit layout" }).focus());
     if (kind === "context") {
       view.rerender(
         <Analyze
@@ -290,7 +362,7 @@ it.each(["move", "context", "empty", "denied"])(
           subject="reader"
         />,
       );
-      act(() => screen.getByRole("button", { name: "Close layout" }).focus());
+      act(() => screen.getByRole("button", { name: "Edit layout" }).focus());
     }
     await act(async () =>
       finish(
@@ -302,9 +374,7 @@ it.each(["move", "context", "empty", "denied"])(
       ),
     );
     if (kind === "move" || kind === "context")
-      expect(
-        screen.getByRole("button", { name: "Close layout" }),
-      ).toHaveFocus();
+      expect(screen.getByRole("button", { name: "Edit layout" })).toHaveFocus();
     else if (kind === "denied") expect(screen.getByRole("alert")).toHaveFocus();
     else
       expect(
@@ -319,27 +389,22 @@ it("focuses a confirmed conflict beside recovery while preserving the exact edit
   const value = await screen.findByLabelText("Value");
   await waitFor(() => expect(value).toBeEnabled());
   fireEvent.change(value, { target: { value: "5.00000001" } });
-  const preview = screen.getByRole("button", {
-    name: "Preview exact mutation",
-  });
-  await waitFor(() => expect(preview).toBeEnabled());
-  fireEvent.click(preview);
-  const reviewed = screen.getByLabelText("I reviewed this exact cell mutation");
+  const reviewed = screen.getByRole("button", { name: "Save changes" });
   await waitFor(() => expect(reviewed).toBeEnabled());
-  fireEvent.click(reviewed);
+
   const submit = screen.getByRole("button", {
-    name: "Submit durable writeback",
+    name: "Save changes",
   });
   act(() => submit.focus());
   fireEvent.click(submit);
   const conflict = await screen.findByRole("alert");
   await waitFor(() => expect(conflict).toHaveFocus());
   expect(conflict).toHaveTextContent(
-    "Reread the current values and preview the edit again.",
+    "Reload the current value and review your edit before saving again.",
   );
   expect(conflict.nextElementSibling).toBe(
     screen.getByRole("button", {
-      name: "Reread current cell and keep my edit",
+      name: "Reload cell",
     }),
   );
   expect(conflict.nextElementSibling).toBeEnabled();
@@ -357,22 +422,17 @@ it("focuses current-owner recovery after remount and its original status result"
     target: { value: "7.00000001" },
   });
   await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Preview exact mutation" }),
-    ).toBeEnabled(),
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled(),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Preview exact mutation" }),
-  );
-  const reviewed = screen.getByLabelText("I reviewed this exact cell mutation");
+  const reviewed = screen.getByRole("button", { name: "Save changes" });
   await waitFor(() => expect(reviewed).toBeEnabled());
-  fireEvent.click(reviewed);
+
   const submit = screen.getByRole("button", {
-    name: "Submit durable writeback",
+    name: "Save changes",
   });
   act(() => submit.focus());
   fireEvent.click(submit);
-  await screen.findByRole("button", { name: "Check original mutation status" });
+  await screen.findByRole("button", { name: "Check original save status" });
   view.rerender(
     <Analyze
       app={app}
@@ -407,14 +467,14 @@ it("focuses current-owner recovery after remount and its original status result"
     <Analyze app={app} catalog={catalog} index={0} subject="reader" />,
   );
   const reconcile = await screen.findByRole("button", {
-    name: "Check original mutation status",
+    name: "Check original save status",
   });
   const outcome = restored.container.querySelector("[data-grid-focus-outcome]");
   await waitFor(() => expect(outcome).toHaveFocus());
   state.outcome = "ready";
   act(() => reconcile.focus());
   fireEvent.click(reconcile);
-  await screen.findByText(/Request status: ready/);
+  await screen.findByText(/Changes submitted/);
   expect(outcome).toHaveFocus();
   const elsewhere = document.createElement("button");
   elsewhere.textContent = "Other workspace control";

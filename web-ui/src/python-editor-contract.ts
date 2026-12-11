@@ -39,11 +39,11 @@ export async function pythonSourceDigest(source: string): Promise<string> {
   ).join("");
 }
 
-/** Positions are one-based UTF-16 code units, with an exclusive end. */
+/** One-based UTF-16 positions, with an exclusive end; equal ends locate a point. */
 export function diagnosticSpan(source: string, span?: PythonDiagnosticSpan) {
   if (
     !span ||
-    !Object.values(span).every(
+    ![span.startLine, span.startColumn, span.endLine, span.endColumn].every(
       (value) => Number.isSafeInteger(value) && value > 0,
     )
   )
@@ -53,7 +53,7 @@ export function diagnosticSpan(source: string, span?: PythonDiagnosticSpan) {
     span.startLine > lines.length ||
     span.endLine > lines.length ||
     span.endLine < span.startLine ||
-    (span.endLine === span.startLine && span.endColumn <= span.startColumn) ||
+    (span.endLine === span.startLine && span.endColumn < span.startColumn) ||
     span.startColumn > lines[span.startLine - 1].length + 1 ||
     span.endColumn > lines[span.endLine - 1].length + 1
   )
@@ -63,5 +63,20 @@ export function diagnosticSpan(source: string, span?: PythonDiagnosticSpan) {
     startColumn: span.startColumn,
     endLineNumber: span.endLine,
     endColumn: span.endColumn,
+  };
+}
+
+/** Exact string offsets retain CRLF bytes and UTF-16 columns. */
+export function diagnosticOffsets(source: string, span?: PythonDiagnosticSpan) {
+  const range = diagnosticSpan(source, span);
+  if (!range) return undefined;
+  const starts = [0];
+  for (const match of source.matchAll(/\r\n|\r|\n/g)) {
+    starts.push(match.index + match[0].length);
+    if (starts.length >= range.endLineNumber) break;
+  }
+  return {
+    start: starts[range.startLineNumber - 1] + range.startColumn - 1,
+    end: starts[range.endLineNumber - 1] + range.endColumn - 1,
   };
 }

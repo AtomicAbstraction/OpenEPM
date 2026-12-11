@@ -1,9 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { ApiError, readProgram } from "./api";
+import { ApiError } from "./api";
 import { useGovernedEffectRecovery } from "./governed-effect-recovery";
 import { LayoutActivation } from "./LayoutActivation";
-import { layoutWorkState, type LayoutWorkState } from "./LayoutCancellation";
-import { layoutReplacementRead } from "./layout-activation-contract";
+import {
+  layoutReplacementRead,
+  replacementStatuses,
+} from "./layout-activation-contract";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import type { ApplicationCatalog, Scope } from "./types";
 
@@ -28,16 +30,7 @@ export type ReviewedLayoutReplacement = {
   expectedDependencyDigest: string;
 };
 
-const statuses = [
-  "Accepted",
-  "Staging",
-  "Staged",
-  "Validated",
-  "ValidationFailed",
-  "Failed",
-  "Cancelled",
-] as const;
-type Status = (typeof statuses)[number];
+type Status = (typeof replacementStatuses)[number];
 type Acknowledgement = {
   requestId: string;
   targetGenerationId: string;
@@ -49,16 +42,6 @@ type RequestDetails = {
   previewDigest: string;
   coordinateCount: number;
 };
-type Progress = {
-  status: Status;
-  work: LayoutWorkState | null;
-  stagedCoordinateCount: number;
-  materialization: null | {
-    status: "Ready" | "Running" | "Complete" | "Failed";
-  };
-  certificate: null | { activationEligible: boolean };
-};
-
 const definitiveRefusals = new Set([
   "APPLICATION_PROGRAM_INVALID",
   "APPLICATION_NOT_WRITABLE",
@@ -84,7 +67,8 @@ const definitiveRefusals = new Set([
 
 function isStatus(value: unknown): value is Status {
   return (
-    typeof value === "string" && statuses.some((status) => status === value)
+    typeof value === "string" &&
+    replacementStatuses.some((status) => status === value)
   );
 }
 
@@ -123,7 +107,7 @@ const protocol = {
   functions: [layoutReplacementRequest],
   subject: "layout replacement",
   closePrompt:
-    "Close this unconfirmed request? Check layout replacement builds in Monitor before preparing another request.",
+    "Close this unconfirmed request? Check layout replacement builds in Activity before preparing another request.",
   initialRefusal(reason: unknown) {
     return (
       reason instanceof ApiError &&
@@ -230,16 +214,10 @@ export function useLayoutReplacementRequest(
     ).length;
     if (bytes > maxRequestBytes) {
       setError(
-        "This reviewed mapping exceeds the browser request limit. Download the review for your MCP client.",
+        "This mapping exceeds the browser request limit. Download it for your MCP client.",
       );
       return;
     }
-    if (
-      !window.confirm(
-        `Request private replacement for ${dimensionName}? Activation is a separate step.`,
-      )
-    )
-      return;
     return recovery.submit(body, details);
   }
 
@@ -263,129 +241,24 @@ export function useLayoutReplacementRequest(
   };
 }
 
-function readProgress(
-  value: unknown,
-  request: NonNullable<
-    ReturnType<typeof useLayoutReplacementRequest>["recorded"]
-  >,
-): Progress {
-  const result = value as
-    | ({
-        requestId?: unknown;
-        targetGenerationId?: unknown;
-        planDigest?: unknown;
-        previewDigest?: unknown;
-        expectedCoordinateCount?: unknown;
-        activationId?: unknown;
-      } & Partial<Progress>)
-    | null;
-  const { acknowledgement, details } = request;
-  if (
-    !result ||
-    result.requestId !== acknowledgement.requestId ||
-    result.targetGenerationId !== acknowledgement.targetGenerationId ||
-    result.planDigest !== details.planDigest ||
-    result.previewDigest !== details.previewDigest ||
-    result.expectedCoordinateCount !== details.coordinateCount ||
-    !isStatus(result.status) ||
-    typeof result.stagedCoordinateCount !== "number" ||
-    !Number.isSafeInteger(result.stagedCoordinateCount) ||
-    result.stagedCoordinateCount < 0 ||
-    result.stagedCoordinateCount > details.coordinateCount ||
-    !(
-      result.materialization === null ||
-      (result.materialization &&
-        ["Ready", "Running", "Complete", "Failed"].includes(
-          result.materialization.status,
-        ))
-    ) ||
-    !(
-      result.certificate === null ||
-      (result.certificate &&
-        typeof result.certificate.activationEligible === "boolean")
-    )
-  )
-    throw new Error(
-      "The server did not confirm the status of this replacement request.",
-    );
-  return {
-    status: result.status,
-    work: result.activationId
-      ? null
-      : layoutWorkState(value, "replacement", acknowledgement.requestId),
-    stagedCoordinateCount: result.stagedCoordinateCount,
-    materialization: result.materialization,
-    certificate: result.certificate,
-  };
-}
-
 export function LayoutReplacementRequestStatus({
   scope,
   catalog,
   operation,
   onClose,
+  onActivated,
 }: {
   scope: Scope | undefined;
   catalog: ApplicationCatalog | null;
   operation: ReturnType<typeof useLayoutReplacementRequest>;
   onClose: () => void;
+  onActivated?: () => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
-  const controller = useRef<AbortController | null>(null);
-  const [observation, setObservation] = useState<{
-    context: string;
-    value: "loading" | Progress;
-  }>();
-  const [readError, setReadError] = useState("");
   const request = operation.recorded;
-  const context = JSON.stringify([
-    operation.context,
-    request?.acknowledgement.requestId,
-  ]);
-  const value =
-    observation?.context === context ? observation.value : undefined;
-  const loading = value === "loading";
-  const progress = value && value !== "loading" ? value : undefined;
   useLayoutEffect(() => {
     heading.current?.focus();
   }, [request?.acknowledgement.requestId, operation.pending]);
-  useLayoutEffect(() => {
-    setReadError("");
-    return () => controller.current?.abort();
-  }, [context]);
-
-  async function inspect() {
-    if (!request || !scope || loading) return;
-    controller.current?.abort();
-    const next = new AbortController();
-    controller.current = next;
-    setObservation({ context, value: "loading" });
-    setReadError("");
-    try {
-      const result = await readProgram<unknown>(
-        scope,
-        layoutReplacementRead,
-        { requestId: request.acknowledgement.requestId },
-        next.signal,
-      );
-      if (!next.signal.aborted)
-        setObservation({ context, value: readProgress(result, request) });
-    } catch (reason) {
-      if (!next.signal.aborted)
-        setReadError(
-          reason instanceof Error
-            ? reason.message
-            : "Could not read the replacement status.",
-        );
-    } finally {
-      if (!next.signal.aborted)
-        setObservation((current) =>
-          current?.context === context && current.value === "loading"
-            ? undefined
-            : current,
-        );
-    }
-  }
 
   return (
     <section
@@ -393,57 +266,18 @@ export function LayoutReplacementRequestStatus({
       aria-label="Layout replacement request"
     >
       <h3 ref={heading} tabIndex={-1}>
-        Layout replacement request
+        {request
+          ? `Adding ${request.details.dimensionName}`
+          : "Layout replacement request"}
       </h3>
       {request ? (
         <>
-          <p>
-            {request.details.dimensionName} · Request{" "}
-            <code>{request.acknowledgement.requestId}</code>
-          </p>
-          <p>Accepted for private work. Activation is a separate step.</p>
-          <p role="status">
-            {loading ? (
-              "Reading current replacement status…"
-            ) : progress ? (
-              <>
-                {progress.status} ·{" "}
-                {progress.stagedCoordinateCount.toLocaleString()} of{" "}
-                {request.details.coordinateCount.toLocaleString()} coordinates
-                staged
-                {progress.materialization &&
-                  ` · Materialization ${progress.materialization.status.toLowerCase()}`}
-              </>
-            ) : (
-              <>Acknowledged status {request.acknowledgement.status}</>
-            )}
-          </p>
-          {progress?.status === "Validated" &&
-            progress.certificate?.activationEligible && (
-              <p>
-                The validation certificate reports eligibility for a separate
-                activation review.
-              </p>
-            )}
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void inspect()}
-          >
-            Read replacement status
-          </button>
-          <button type="button" onClick={onClose}>
-            Close request view
-          </button>
           {scope && (
             <LayoutActivation
               scope={scope}
               catalog={catalog}
-              replacementState={progress?.work}
-              onReplacementChanged={() => {
-                controller.current?.abort();
-                setObservation(undefined);
-              }}
+              replacementExpectation={request.details}
+              onActivated={onActivated}
               target={{
                 kind: "replacement",
                 id: request.acknowledgement.requestId,
@@ -451,6 +285,9 @@ export function LayoutReplacementRequestStatus({
               }}
             />
           )}
+          <button type="button" onClick={onClose}>
+            Close request view
+          </button>
         </>
       ) : (
         <>
@@ -491,7 +328,6 @@ export function LayoutReplacementRequestStatus({
           )}
         </>
       )}
-      {readError && <p role="alert">{readError}</p>}
     </section>
   );
 }

@@ -1,0 +1,209 @@
+.model-meaning.context-note {
+  padding: 14px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.model-meaning > summary {
+  font-weight: 600;
+  font-size: 14px;
+}
+.model-meaning > p {
+  margin: 10px 0;
+}
+.model-meaning .model-meaning-layout {
+  display: grid;
+  gap: 16px;
+  align-items: start;
+  margin: 12px 0;
+}
+.model-meaning .model-meaning-reference {
+  overflow: auto;
+  max-height: 430px;
+  border: 1px solid #d9e2ee;
+  border-radius: 6px;
+  min-width: 0;
+}
+.model-meaning .react-cube-grid {
+  width: 100%;
+  min-width: 420px;
+  table-layout: fixed;
+  margin: 0;
+}
+.model-meaning .react-cube-grid th,
+.model-meaning .react-cube-grid td {
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+  padding: 9px 10px;
+}
+.model-meaning .react-cube-grid th:nth-child(1) {
+  width: 25%;
+}
+.model-meaning .react-cube-grid th:nth-child(2) {
+  width: 22%;
+}
+.model-meaning .react-cube-grid thead th {
+  position: sticky;
+  top: 0;
+  background: #edf2f8;
+  color: #34445c;
+  z-index: 1;
+}
+.model-meaning .react-cube-grid tbody th {
+  background: #f6f8fb;
+  color: #34445c;
+}
+.model-meaning .react-cube-grid caption {
+  padding: 8px 10px;
+  text-align: start;
+  font-size: 13px;
+  background: #f6f8fb;
+}
+.model-meaning .model-coordinate-setup {
+  min-width: 0;
+  padding: 12px;
+  background: #f2f6fc;
+  border: 1px solid #d9e2ee;
+  border-radius: 6px;
+}
+.model-meaning .model-coordinate-setup:empty {
+  display: none;
+}
+.model-meaning fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #d9e2ee;
+  border-radius: 6px;
+}
+.model-meaning .model-coordinate-setup > fieldset {
+  padding: 0;
+  border: 0;
+  display: grid;
+  gap: 10px;
+}
+.model-meaning legend {
+  padding: 0 0 8px;
+  font-weight: 600;
+}
+.model-meaning .model-coordinate-member {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+.model-meaning label {
+  font-size: 13px;
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  min-width: 0;
+}
+.model-meaning input,
+.model-meaning select {
+  width: 100%;
+  min-width: 0;
+  font-size: 14px;
+}
+.model-meaning button {
+  font-size: 13px;
+}
+.model-meaning .model-coordinate-result {
+  border-top: 1px solid #d9e2ee;
+  padding-top: 14px;
+  margin-top: 16px;
+}
+.model-meaning .model-coordinate-result-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.model-meaning .model-coordinate-result-heading > h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  scroll-margin-top: 16px;
+}
+.model-meaning .model-coordinate-setup {
+  scroll-margin-top: 16px;
+}
+.model-meaning .model-coordinate-result > p {
+  font-size: 14px;
+}
+.model-meaning .model-coordinate-result > fieldset {
+  margin-top: 12px;
+}
+.model-meaning .model-calendar {
+  padding: 14px;
+  margin-top: 14px;
+  background: #f2f6fc;
+  border: 1px solid #d9e2ee;
+  border-radius: 6px;
+}
+.model-meaning .model-calendar > h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+.model-meaning .model-calendar > h3 span {
+  font-size: 13px;
+  font-weight: 400;
+  margin-inline-start: 8px;
+}
+.model-meaning .model-calendar fieldset {
+  display: grid;
+  gap: 10px;
+  background: white;
+}
+.model-meaning .model-meaning-guidance {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid #d9e2ee;
+}
+.model-meaning .model-meaning-guidance > summary {
+  font-size: 13px;
+  font-weight: 600;
+}
+.model-meaning .model-meaning-guidance p {
+  max-width: 95ch;
+}
+@media (min-width: 1150px) {
+  .model-meaning .model-meaning-layout:has(.model-coordinate-setup > fieldset) {
+    grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  }
+}
+@media (min-width: 760px) {
+  .model-meaning .model-calendar fieldset {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .model-meaning .model-calendar fieldset > :not(label) {
+    grid-column: 1 / -1;
+  }
+}
+@media (min-width: 620px) {
+  .model-meaning .model-coordinate-setup > fieldset {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .model-meaning .model-coordinate-setup > fieldset > legend {
+    grid-column: 1 / -1;
+  }
+  .model-meaning .model-coordinate-setup > fieldset > button {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}
+@media (max-width: 620px) {
+  .model-meaning.context-note {
+    padding: 10px;
+  }
+  .model-meaning .model-coordinate-member {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .model-meaning .model-coordinate-member > button {
+    justify-self: start;
+  }
+}

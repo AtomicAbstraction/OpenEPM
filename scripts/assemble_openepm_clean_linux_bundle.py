@@ -68,6 +68,8 @@ FIXED = {
     "epmctl": (ROOT / "deploy/release/epmctl", 0o555),
     "compose.yaml": (ROOT / "deploy/release/compose.yaml", 0o444),
     "compose.identity.yaml": (ROOT / "deploy/release/compose.identity.yaml", 0o444),
+    "release-assets/python-authoring-catalog.empty.json": (
+        ROOT / "deploy/python-authoring-catalog.empty.json", 0o444),
     "release-assets/proxy/openepm-base.yaml.template": (
         ROOT / "deploy/proxy/openepm-base.yaml.template", 0o444),
     "release-assets/proxy/traefik.yaml": (

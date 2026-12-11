@@ -7,6 +7,7 @@ fresh authorized projection; a continuation cannot retain an earlier grant.
 from __future__ import annotations
 
 from copy import deepcopy
+import json
 import re
 
 from openepm.public_diagnostics import (
@@ -22,6 +23,7 @@ from .processing_operation_registry import (
 
 _DIGEST = re.compile(r'[0-9a-f]{64}')
 _FIRST_READ = {'languageVersion': 2, 'function': 'application.state.read', 'arguments': {}}
+MAX_FUNCTION_PAGE_BYTES = 512_000
 
 
 class CatalogDiscoveryError(ValueError):
@@ -94,9 +96,13 @@ def application_catalog(catalog: dict, *, security_functions: dict,
             'enabledCapabilities': sorted(enabled),
             'capabilityRevision': state['capability_revision'],
             'securityRevision': state['security_revision'],
-            **({'ownedJobOperations': ['read','events','cancel']}
+            **({'ownedJobOperations': ['list','read','events','cancel']}
                if owns_numeric_jobs else {}),
             **({'accessContext': state['access_context']} if 'access_context' in state else {}),
+            **({'metadataReadContext': state['metadata_read_context']}
+               if 'metadata_read_context' in state else {}),
+            **({'metadataViewContext': state['metadata_view_context']}
+               if 'metadata_view_context' in state else {}),
             'functions': functions}
 
 
@@ -169,26 +175,45 @@ def discover_catalog(catalog: dict, discovery: dict | None = None) -> dict:
         if after['last'] not in names:
             raise CatalogDiscoveryError(CATALOG_CONTINUATION_INVALID, '$.discovery.after')
         names = [name for name in names if name > after['last']]
-    has_more = view == 'functions' and len(names) > limit
     selected = ([] if view == 'summary' else
                 names[:limit] if view == 'functions' else names)
-    result = {**catalog,
-              'functions': {name: functions[name] for name in selected},
-              'operationContracts': {name: contracts[name] for name in selected}}
-    # Existing digest consumers can verify the exact returned projection.
-    result['registryDigest'] = function_registry_digest(result['functions'])
-    result['processingRegistryDigest'] = processing_registry_digest(
-        result['operationContracts'])
-    result['discovery'] = {
-        'format': 'openepm-catalog-discovery-v1', 'view': view,
-        'catalogRegistryDigest': catalog['registryDigest'],
-        'families': [families[key] for key in sorted(families)],
-        'matchingFunctionCount': total, 'returnedFunctionCount': len(selected),
-        'contractsComplete': view != 'summary' and not has_more and after is None,
-        'hasMore': has_more,
-        'next': {**binding, 'last': selected[-1]} if has_more else None,
-        'firstRead': ({'workspaceId': binding['workspaceId'],
-                       'applicationId': binding['applicationId'],
-                       'program': deepcopy(_FIRST_READ)}
-                      if _FIRST_READ['function'] in functions else None)}
-    return result
+    def projected_page(selected: list[str]) -> dict:
+        has_more = view == 'functions' and len(names) > len(selected)
+        result = {**catalog,
+                  'functions': {name: functions[name] for name in selected},
+                  'operationContracts': {name: contracts[name] for name in selected}}
+        # Existing digest consumers can verify the exact returned projection.
+        result['registryDigest'] = function_registry_digest(result['functions'])
+        result['processingRegistryDigest'] = processing_registry_digest(
+            result['operationContracts'])
+        result['discovery'] = {
+            'format': 'openepm-catalog-discovery-v1', 'view': view,
+            'catalogRegistryDigest': catalog['registryDigest'],
+            'families': [families[key] for key in sorted(families)],
+            'matchingFunctionCount': total, 'returnedFunctionCount': len(selected),
+            'contractsComplete': view != 'summary' and not has_more and after is None,
+            'hasMore': has_more,
+            'next': {**binding, 'last': selected[-1]} if has_more else None,
+            'firstRead': ({'workspaceId': binding['workspaceId'],
+                           'applicationId': binding['applicationId'],
+                           'program': deepcopy(_FIRST_READ)}
+                          if _FIRST_READ['function'] in functions else None)}
+        return result
+
+    result = projected_page(selected)
+    if (view != 'functions' or
+            len(json.dumps(result).encode()) <= MAX_FUNCTION_PAGE_BYTES):
+        return result
+    lower, upper = 1, len(selected) - 1
+    bounded = None
+    while lower <= upper:
+        middle = (lower + upper) // 2
+        candidate = projected_page(selected[:middle])
+        if len(json.dumps(candidate).encode()) <= MAX_FUNCTION_PAGE_BYTES:
+            bounded = candidate
+            lower = middle + 1
+        else:
+            upper = middle - 1
+    if bounded is None:
+        raise ValueError('CATALOG_FUNCTION_CONTRACT_EXCEEDS_PAGE_BUDGET')
+    return bounded

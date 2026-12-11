@@ -7,6 +7,8 @@ import json
 import re
 from typing import Any, Iterable
 
+from openepm._hierarchy_identity import hierarchy_identifier, hierarchy_identifier_schema
+
 
 FORMAT = "openepm-cube-selection-v1"
 SELECTION_METADATA_STALE = "CUBE_SELECTION_METADATA_STALE"
@@ -40,7 +42,7 @@ def structural_schema_definitions() -> dict:
     identifier = selection_identifier_schema()
     scalar = {"type": ["string", "integer", "boolean", "null"]}
     hierarchy = obj({"kind": {"const": "hierarchy"},
-        "operator": {"enum": sorted(_HIERARCHY_OPERATORS)}, "hierarchyId": identifier,
+        "operator": {"enum": sorted(_HIERARCHY_OPERATORS)}, "hierarchyId": hierarchy_identifier_schema(),
         "memberId": identifier, "includeSelf": {"type": "boolean"}})
     hierarchy["allOf"] = [{
         "if": {"properties": {"operator": {"const": "base"}}},
@@ -120,7 +122,7 @@ def _selector(value: object, *, allow_member_list: bool = True) -> dict[str, Any
         return {
             "kind": kind,
             "operator": item["operator"],
-            "hierarchyId": _id(item["hierarchyId"], "CUBE_SELECTION_HIERARCHY_INVALID"),
+            "hierarchyId": hierarchy_identifier(item["hierarchyId"], error="CUBE_SELECTION_HIERARCHY_INVALID"),
             "memberId": _id(item["memberId"], "CUBE_SELECTION_HIERARCHY_INVALID"),
             "includeSelf": item["includeSelf"],
         }

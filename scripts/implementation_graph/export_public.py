@@ -15,8 +15,8 @@ import tarfile
 from build import GROUPS, INFRA, REGISTRY, VENDOR_SHA, digest
 
 
-PUBLIC_SOURCE = "e2d19f164a2923b67ef99868b88981967867ec62"
-PUBLIC_ARCHIVE_SHA = "89e251e874ecf9c25ac1f8c902d641b8c6a16b2825b566d5734f70f6a142bfed"
+PUBLIC_SOURCE = "0b24db4f7924250065e6bfde8fb68b4c06e6fcd7"
+PUBLIC_ARCHIVE_SHA = "045a554edb4f8631eac2ac3b8add5d38eb93ec6f3474295ff435151000cd8e19"
 PUBLIC_PREFIX = "OpenEPM-" + PUBLIC_SOURCE + "/"
 FILES = {"module", "file"}
 SYMBOLS = {"function", "method", "class"}
@@ -146,13 +146,33 @@ def public_viewer(data):
             .replace("Evidence & coverage", "Snapshot & scope")
             .replace('<div class="header-tools">', '<div class="header-tools"><a href="/">Open EPM</a>')
             .replace('<script>/*__VENDOR__*/</script>', '<script defer src="/knowledge-graph/renderer.js"></script>'))
-    raw = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
-    if SECRET.search(raw):
+    uncompressed = json.dumps(data, ensure_ascii=True, separators=(",", ":"))
+    if SECRET.search(uncompressed):
         raise ValueError("Sensitive identifier or local path detected in graph projection")
+    layers = sorted({node["layer"] for node in data["nodes"]})
+    paths = sorted({node["path"] for node in data["nodes"]})
+    layer_index = {value: index for index, value in enumerate(layers)}
+    path_index = {value: index for index, value in enumerate(paths)}
+    packed = {"format": "openepm-public-graph-compact-v1", "meta": data["meta"],
+              "layers": layers, "paths": paths,
+              "nodes": [[node["id"], node["name"], node["kind"],
+                         layer_index[node["layer"]], path_index[node["path"]],
+                         node.get("line"), node.get("status"), node.get("perspective")]
+                        for node in data["nodes"]],
+              "links": data["links"]}
+    raw = json.dumps(packed, ensure_ascii=True, separators=(",", ":"))
     page = page.replace("/*__DATA__*/", raw.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026"))
     script = ("'use strict';" + script)
     script = script.replace("const DATA=JSON.parse(document.getElementById('graph-data').textContent);", """
-const DATA=JSON.parse(document.getElementById('graph-data').textContent);
+const packed=JSON.parse(document.getElementById('graph-data').textContent);
+if(packed.format!=='openepm-public-graph-compact-v1')throw Error('Unknown public graph data');
+const DATA={meta:packed.meta,links:packed.links,nodes:packed.nodes.map(([id,name,kind,layer,path,line,status,perspective])=>{
+  const node={id,name,kind,layer:packed.layers[layer],path:packed.paths[path]};
+  if(line!==null)node.line=line;
+  if(status!==null)node.status=status;
+  if(perspective!==null)node.perspective=perspective;
+  return node;
+})};
 DATA.links = DATA.links.map(([source, target, kind, certainty]) => ({
   source: DATA.nodes[source].id, target: DATA.nodes[target].id, kind, certainty,
   detail: certainty === 'syntax'

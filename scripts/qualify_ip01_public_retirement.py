@@ -1,16 +1,18 @@
 """Qualify public numeric-sequence retirement with preserved historical reads.
 
-The fixture owns a disposable database upgraded to the current migration head and an owned host. It never modifies a
+The fixture owns a disposable schema-394 database and host. It never modifies a
 shared application. The retained producer job and receipt are read through the
 real Browser and MCP adapters after public admission has been closed.
 """
 from argparse import ArgumentParser
 from hashlib import sha256
+import inspect
 import json
 from pathlib import Path
 from runpy import run_path
 import sys
 from tempfile import TemporaryDirectory
+from textwrap import dedent
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -155,20 +157,35 @@ def check_public_retirement(case, legacy, router, browser, ids, snapshot, dsn):
 
 def run_owned_cases(output):
     from scripts import qualify_native_member_selection as qualification
+    from tests import test_definition_owner_lifecycle_postgres as fixtures
+
+    original = getattr(fixtures.DefinitionOwnerLifecyclePostgresTests, METHOD)
+    source = dedent(inspect.getsource(original))
+    start = "        self.__class__.producer_upgrade_proof={'sourceSchema':367,'targetSchema':current,"
+    end = "            'beforeRowsSha256':sha256(json.dumps(before,sort_keys=True).encode()).hexdigest()}\n"
+    assert source.count(start) == source.count(end) == 1
+    source = source.replace(start, "        history_auth = check_history_authority(self, legacy, router, browser,\n"
+                            "            ids, history, receipt_request, job_by_id, receipt, snapshot, migrated, dsn)\n"
+                            "        retirement = check_public_retirement(self, legacy, router, browser,\n"
+                            "            ids, snapshot, dsn)\n"
+                            + start)
+    source = source.replace(end, end
+        + "        self.__class__.producer_upgrade_proof['historyAuthority'] = history_auth\n"
+        + "        self.__class__.producer_upgrade_proof['publicRetirement'] = retirement\n")
+    namespace = {**vars(fixtures), 'check_history_authority': check_history_authority,
+                 'check_public_retirement': check_public_retirement}
+    exec(compile(source, str(Path(__file__).resolve()), 'exec'), namespace)
 
     def bind(proof):
-        observed = proof['populatedProducerUpgrade']
-        if (observed.get('targetSchema') != proof['freshMigrationCount']
-                or not observed.get('publicRetirement') or not observed.get('historyAuthority')):
-            raise ValueError('RETIREMENT_HISTORY_OBSERVATIONS_MISSING')
         script = Path(__file__).resolve()
         proof['fixtureExtension'] = {
             'sha256': sha256(script.read_bytes()).hexdigest(), 'file': script.name,
-            'baseMethod': METHOD,
+            'baseMethod': METHOD, 'extendedMethodSha256': sha256(source.encode()).hexdigest(),
         }
 
-    qualification.qualify(output=output, database_image=DATABASE,
-                          test_suite='legacy-sequence-upgrade', finalize_proof=bind)
+    with patch.object(fixtures.DefinitionOwnerLifecyclePostgresTests, METHOD, namespace[METHOD]):
+        qualification.qualify(output=output, database_image=DATABASE,
+                              test_suite='legacy-sequence-upgrade', finalize_proof=bind)
 
 
 def run_replay(output):

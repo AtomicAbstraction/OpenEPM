@@ -5,9 +5,11 @@ from decimal import Decimal
 from hashlib import sha256
 import json
 
-from .cube_view_contract import canonical_cube_view, cube_view_digest
+from .cube_view_contract import SAVED_VIEW_ID_PATTERN, canonical_cube_view, cube_view_digest
+from .current_object_contract import require_state_token
 
 FORMAT = "openepm-cube-view-read-v1"
+SAVED_VIEW_READ_FORMAT = "openepm-saved-view-read-v1"
 
 
 def compile_cube_view_read(value, *, active_dimensions, expected_metadata_revision=None):
@@ -17,12 +19,40 @@ def compile_cube_view_read(value, *, active_dimensions, expected_metadata_revisi
         raise ValueError("CUBE_VIEW_READ_INVALID")
     view = canonical_cube_view(value["view"], active_dimensions=active_dimensions,
         expected_metadata_revision=expected_metadata_revision)
+    policy, limits = _read_options(value)
+    if policy["semantics"] == "own" and view["dataSource"]["kind"] != "raw":
+        raise ValueError("CUBE_VIEW_READ_SOURCE_POLICY_MISMATCH")
+    if view["pageSize"] > limits["maxRows"]:
+        raise ValueError("CUBE_VIEW_READ_LIMITS_INVALID")
+    return {"format": FORMAT, "view": view,
+            "readPolicy": policy, "limits": limits}
+
+
+def compile_saved_view_read(value):
+    """An exact persisted definition evaluated against current metadata.
+
+    The token pins the authored object. This intent neither accepts a replacement
+    definition nor changes its authoring revision; resolution is an ephemeral read.
+    """
+    if (not isinstance(value, dict)
+            or set(value) != {"format", "gridId", "expectedStateToken", "readPolicy", "limits"}
+            or value.get("format") != SAVED_VIEW_READ_FORMAT):
+        raise ValueError("CUBE_VIEW_READ_INVALID")
+    if (not isinstance(value["gridId"], str)
+            or not SAVED_VIEW_ID_PATTERN.fullmatch(value["gridId"])):
+        raise ValueError("SAVED_GRID_ID_INVALID")
+    require_state_token(value["expectedStateToken"], error="SAVED_GRID_STATE_TOKEN_INVALID")
+    policy, limits = _read_options(value)
+    return {"format": SAVED_VIEW_READ_FORMAT, "gridId": value["gridId"],
+            "expectedStateToken": value["expectedStateToken"],
+            "readPolicy": policy, "limits": limits}
+
+
+def _read_options(value):
     policy = value["readPolicy"]
     if (not isinstance(policy, dict) or set(policy) != {"semantics"}
             or policy["semantics"] not in {"stored", "own"}):
         raise ValueError("CUBE_VIEW_READ_POLICY_UNSUPPORTED_USE_RESOLVED_BINDING")
-    if policy["semantics"] == "own" and view["dataSource"]["kind"] != "raw":
-        raise ValueError("CUBE_VIEW_READ_SOURCE_POLICY_MISMATCH")
     limits = value["limits"]
     if (not isinstance(limits, dict)
             or set(limits) != {"maxRows", "maxSourceRows", "timeoutMs"}
@@ -31,11 +61,9 @@ def compile_cube_view_read(value, *, active_dimensions, expected_metadata_revisi
             or type(limits["maxSourceRows"]) is not int
             or not 1 <= limits["maxSourceRows"] <= 100_000
             or type(limits["timeoutMs"]) is not int
-            or not 100 <= limits["timeoutMs"] <= 30_000
-            or view["pageSize"] > limits["maxRows"]):
+            or not 100 <= limits["timeoutMs"] <= 30_000):
         raise ValueError("CUBE_VIEW_READ_LIMITS_INVALID")
-    return {"format": FORMAT, "view": view,
-            "readPolicy": dict(policy), "limits": dict(limits)}
+    return dict(policy), dict(limits)
 
 
 def cube_view_read_digest(value):

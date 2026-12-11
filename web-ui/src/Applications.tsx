@@ -1,3 +1,5 @@
+import { useViewMemory } from "./view-memory";
+import "./entry-workspaces.css";
 import {
   useEffect,
   useId,
@@ -42,19 +44,23 @@ function applicationKey(application: ApplicationSummary) {
   return `${application.workspaceId}/${application.applicationId}`;
 }
 
-export function applicationPreferenceKey(subject: string) {
-  return `openepm:applications:${subject}`;
+export function applicationPreferenceKey(identityBinding: string) {
+  return `openepm:applications:v2:${identityBinding}`;
 }
 
 export function readApplicationPreferences(
-  subject: string,
+  identityBinding: string,
 ): ApplicationPreferences {
-  if (!subject || typeof window === "undefined") {
+  if (
+    !/^[0-9a-f]{64}$/.test(identityBinding) ||
+    typeof window === "undefined"
+  ) {
     return EMPTY_APPLICATION_PREFERENCES;
   }
   try {
     const value = JSON.parse(
-      window.localStorage.getItem(applicationPreferenceKey(subject)) || "{}",
+      window.localStorage.getItem(applicationPreferenceKey(identityBinding)) ||
+        "{}",
     ) as Partial<ApplicationPreferences>;
     const bounded = (items: unknown) =>
       Array.isArray(items)
@@ -74,13 +80,14 @@ export function readApplicationPreferences(
 }
 
 function writeApplicationPreferences(
-  subject: string,
+  identityBinding: string,
   preferences: ApplicationPreferences,
 ) {
-  if (!subject || typeof window === "undefined") return;
+  if (!/^[0-9a-f]{64}$/.test(identityBinding) || typeof window === "undefined")
+    return;
   try {
     window.localStorage.setItem(
-      applicationPreferenceKey(subject),
+      applicationPreferenceKey(identityBinding),
       JSON.stringify(preferences),
     );
   } catch {
@@ -161,12 +168,15 @@ export function Applications({
   catalog,
   issuer = "",
   subject = "",
+  identityBinding = "",
   choose,
   created,
   deleted,
   selectWorkspace,
   managedWorkspaceId = "",
   selectManagedWorkspace,
+  section,
+  onNavigateSection,
   onRequestTransition = (action) => action(),
 }: {
   applications: ApplicationSummary[];
@@ -174,6 +184,7 @@ export function Applications({
   catalog: ApplicationCatalog | null;
   issuer?: string;
   subject?: string;
+  identityBinding?: string;
   choose: (index: number) => void;
   created: (
     application: CreatedApplication,
@@ -184,13 +195,23 @@ export function Applications({
   selectWorkspace?: (index: number) => void;
   managedWorkspaceId?: string;
   selectManagedWorkspace?: (workspaceId: string) => void;
+  section?: "applications" | "workspace";
+  onNavigateSection?: (section: "applications" | "workspace") => void;
   onRequestTransition?: (action: () => void) => void;
 }) {
   const selectedApp = applications[selected];
+  const [localSection, setLocalSection] = useState<
+    "applications" | "workspace"
+  >("applications");
+  const activeSection = section || localSection;
+  const workspaceView = activeSection === "workspace";
+  const pageHeading = useRef<HTMLHeadingElement>(null);
+  const previousSection = useRef(activeSection);
+  const [visitedWorkspace, setVisitedWorkspace] = useState(workspaceView);
   const [locallyChosen, setLocallyChosen] = useState("");
   const managed = useManagedWorkspaces(
     JSON.stringify([issuer, subject]),
-    !selectedApp,
+    !selectedApp || Boolean(issuer && subject),
     managedWorkspaceId || locallyChosen,
     selectedApp?.workspaceId || "",
   );
@@ -233,7 +254,7 @@ export function Applications({
   const blueprintHelpRef = useRef<HTMLDivElement | null>(null);
   const [applicationId, setApplicationId] = useState("");
   const [name, setName] = useState("");
-  const [reviewed, setReviewed] = useState(false);
+
   const [submitting, setSubmitting] = useState(false);
   const [savedCreation, setSavedCreation] = useState<OriginalCreation | null>(
     null,
@@ -255,7 +276,19 @@ export function Applications({
     useState<RecordedCreation | null>(null);
   const [opening, setOpening] = useState(false);
   const [openingError, setOpeningError] = useState("");
-  const [message, setMessage] = useState("");
+  const [completedCreation, setCompletedCreation] = useState<
+    (RecordedCreation & { owner: string }) | null
+  >(null);
+  const completion =
+    completedCreation?.owner === creationOwner ? completedCreation : null;
+  const completedIndex =
+    completion && !completion.open
+      ? applications.findIndex(
+          (application) =>
+            application.workspaceId === completion.application.workspaceId &&
+            application.applicationId === completion.application.applicationId,
+        )
+      : -1;
   const creationDraftId = `application-create:${workspaceId || "none"}`;
   useUnsavedWork(
     creationDraftId,
@@ -263,10 +296,21 @@ export function Applications({
     Boolean(createOpen && !pendingCreation && (applicationId || name || group)),
   );
   const [error, setError] = useState("");
-  const [query, setQuery] = useState("");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [directoryView, setDirectoryView] = useViewMemory<{
+    query: string;
+    favoritesOnly: boolean;
+    returnApplication: string;
+  }>(creationOwner, "application-directory", {
+    query: "",
+    favoritesOnly: false,
+    returnApplication: "",
+  });
+  const { query, favoritesOnly } = directoryView;
+  const searchInput = useRef<HTMLInputElement>(null);
+  const catalogue = useRef<HTMLElement>(null);
+  const restoredOwner = useRef<string | null>(null);
   const [preferences, setPreferences] = useState(() =>
-    readApplicationPreferences(subject),
+    readApplicationPreferences(identityBinding),
   );
 
   const workspaces = useMemo(() => {
@@ -287,10 +331,42 @@ export function Applications({
   const currentWorkspace = workspaces.find(
     (workspace) => workspace.workspaceId === workspaceId,
   );
-
+  const canInspectWorkspace = Boolean(
+    workspaceAdministrator &&
+      currentWorkspace &&
+      ((workspaceFunctions.includes(workspacePeople) &&
+        workspaceFunctions.includes(personApplications)) ||
+        (current && deleted)),
+  );
+  useLayoutEffect(() => {
+    if (workspaceView || previousSection.current !== activeSection)
+      pageHeading.current?.scrollIntoView?.({
+        block: "start",
+        inline: "nearest",
+      });
+    previousSection.current = activeSection;
+  }, [activeSection, workspaceView]);
   useEffect(() => {
-    setPreferences(readApplicationPreferences(subject));
-  }, [subject]);
+    if (!workspaceView) return;
+    setVisitedWorkspace(true);
+    // Section navigation uses the host's existing draft guard. After an
+    // approved departure, discard only the ordinary creation form; retained
+    // creation requests and their recovery leases remain untouched.
+    setCreateOpen(false);
+    setApplicationId("");
+    setName("");
+    setGroupChoice(null);
+    setBlueprintHelpOpen(false);
+  }, [workspaceView]);
+  function navigateSection(next: "applications" | "workspace") {
+    if (next === activeSection) return;
+    if (onNavigateSection) onNavigateSection(next);
+    else onRequestTransition(() => setLocalSection(next));
+  }
+
+  useLayoutEffect(() => {
+    setPreferences(readApplicationPreferences(identityBinding));
+  }, [identityBinding, issuer, subject]);
 
   useLayoutEffect(() => {
     setSubmitting(false);
@@ -361,6 +437,36 @@ export function Applications({
     query,
   ]);
 
+  const workspaceApplications = applications.filter(
+    (application) =>
+      !currentWorkspace ||
+      application.workspaceId === currentWorkspace.workspaceId,
+  );
+  const favoriteCount = workspaceApplications.filter((application) =>
+    preferences.favorites.includes(applicationKey(application)),
+  ).length;
+  useLayoutEffect(() => {
+    if (restoredOwner.current === creationOwner) return;
+    restoredOwner.current = creationOwner;
+    if (!directoryView.returnApplication || createOpen || pendingCreation)
+      return;
+    const origin = Array.from(
+      catalogue.current?.querySelectorAll<HTMLButtonElement>(
+        "[data-application-key]",
+      ) || [],
+    ).find(
+      (button) =>
+        button.dataset.applicationKey === directoryView.returnApplication,
+    );
+    (origin || searchInput.current)?.focus();
+  }, [
+    creationOwner,
+    catalogEntries,
+    directoryView.returnApplication,
+    createOpen,
+    pendingCreation,
+  ]);
+
   function chooseWorkspace(workspaceId: string) {
     const index = applications.findIndex(
       (application) => application.workspaceId === workspaceId,
@@ -376,10 +482,11 @@ export function Applications({
 
   function remember(preference: ApplicationPreferences) {
     setPreferences(preference);
-    writeApplicationPreferences(subject, preference);
+    writeApplicationPreferences(identityBinding, preference);
   }
 
   function openApplication(index: number, key: string) {
+    setDirectoryView((current) => ({ ...current, returnApplication: key }));
     remember({
       ...preferences,
       recent: [key, ...preferences.recent.filter((item) => item !== key)].slice(
@@ -412,9 +519,8 @@ export function Applications({
     [currentWorkspace, canCreate, trimmedId, trimmedName, guidedGroup, group],
   );
 
-  function invalidateReview() {
-    setReviewed(false);
-    setMessage("");
+  function clearCreationFeedback() {
+    setCompletedCreation(null);
     setError("");
   }
 
@@ -422,16 +528,9 @@ export function Applications({
     if (
       !currentWorkspace ||
       !valid ||
-      !reviewed ||
       pendingCreation ||
       activeCreation.current ||
       committedApplication
-    )
-      return;
-    if (
-      !window.confirm(
-        `Create ${trimmedName} (${trimmedId}) in ${workspaceId}${group ? ` with administrator group ${group.displayName || group.groupName || group.groupId} (${group.groupId})` : ""}?`,
-      )
     )
       return;
     const original: OriginalCreation = {
@@ -492,7 +591,7 @@ export function Applications({
     activeCreation.current = controller;
     setSubmitting(true);
     setError("");
-    setMessage("");
+    setCompletedCreation(null);
     try {
       const result = await request<unknown>(
         "/api/workspace-application",
@@ -515,7 +614,7 @@ export function Applications({
       setCommittedApplication(committed);
       setApplicationId("");
       setName("");
-      setReviewed(false);
+
       setCreateOpen(false);
       setBlueprintHelpOpen(false);
       // The write is committed. Settle this editor before navigation can read
@@ -531,7 +630,7 @@ export function Applications({
       ) {
         creationRecovery.release(lease, null);
         setSavedCreation(null);
-        setReviewed(false);
+
         setError(reason.message);
       } else {
         setError("The original application creation is still unconfirmed.");
@@ -554,11 +653,7 @@ export function Applications({
       await created(application, controller.signal, open);
       if (controller.signal.aborted) return;
       setCommittedApplication(null);
-      setMessage(
-        open
-          ? `${application.name} was created and opened.`
-          : `Creation of ${application.name} (${application.applicationId}) was recorded. The application catalogue is current.`,
-      );
+      setCompletedCreation({ owner: creationOwner, application, open });
     } catch (reason) {
       if (!controller.signal.aborted)
         setOpeningError(
@@ -578,14 +673,17 @@ export function Applications({
     <div className="page applications-page">
       <div className="page-heading application-heading">
         <div>
-          <span>Workspace</span>
-          <h1>Applications</h1>
+          <h1 ref={pageHeading}>
+            {workspaceView ? "Workspace administration" : "Applications"}
+          </h1>
           <p>
-            Choose the model you want to work in. Access is determined by your
-            current grants.
+            {workspaceView
+              ? "Review workspace access and application lifecycle operations."
+              : "Choose a model in your workspace."}
           </p>
         </div>
         <button
+          hidden={workspaceView || !canCreate}
           className="primary-action"
           onClick={() =>
             onRequestTransition(() => {
@@ -594,7 +692,6 @@ export function Applications({
               setApplicationId("");
               setName("");
               setGroupChoice(null);
-              setReviewed(false);
             })
           }
           disabled={
@@ -613,23 +710,11 @@ export function Applications({
         </button>
       </div>
 
-      <section
-        className="workspace-context"
-        aria-labelledby="workspace-context-title"
-      >
-        <div>
-          <span>Current workspace</span>
-          <h2 id="workspace-context-title">
-            {currentWorkspace?.workspaceName || "No accessible workspace"}
-          </h2>
-          <p>
-            Stable workspace ID:{" "}
-            <code>{currentWorkspace?.workspaceId || "—"}</code>
-          </p>
-        </div>
+      <section className="workspace-context" aria-label="Workspace selection">
         <label>
           Workspace selector
           <select
+            aria-label="Workspace selector"
             value={currentWorkspace?.workspaceId || ""}
             disabled={!workspaces.length}
             onChange={(event) => chooseWorkspace(event.target.value)}
@@ -641,15 +726,15 @@ export function Applications({
             ))}
           </select>
         </label>
-        <div>
+        <div className="workspace-refresh">
           <button
             type="button"
             disabled={managed.busy}
             onClick={managed.refresh}
           >
-            Find managed workspaces
+            Refresh workspaces
           </button>
-          {managed.busy && <p role="status">Reading workspace access…</p>}
+          {managed.busy && <p role="status">Reading workspaces…</p>}
           {managed.error && <p role="status">{managed.error}</p>}
           {managed.missing && (
             <p role="status">
@@ -657,12 +742,16 @@ export function Applications({
             </p>
           )}
         </div>
-        <div className="workspace-authority">
-          <strong>
+        <details className="workspace-context-details">
+          <summary>Workspace details</summary>
+          <p>
+            Workspace ID: <code>{currentWorkspace?.workspaceId || "—"}</code>
+          </p>
+          <p>
             {workspaceAdministrator
               ? "Workspace Administrator"
               : "Application access"}
-          </strong>
+          </p>
           <p>
             {workspaceAdministrator
               ? canCreate
@@ -670,425 +759,496 @@ export function Applications({
                 : "You can review access in this workspace."
               : "Open any application granted to your account."}
           </p>
-        </div>
+        </details>
       </section>
 
-      {workspaceAdministrator &&
-        currentWorkspace &&
-        workspaceFunctions.includes(workspacePeople) &&
-        workspaceFunctions.includes(personApplications) && (
-          <WorkspaceAccessReview
-            key={JSON.stringify([
-              creationOwner,
-              applicationCatalog?.accessContext,
-              applicationCatalog?.revisions.security,
-            ])}
-            workspaceId={workspaceId}
-          />
-        )}
-      {workspaceAdministrator && current && currentWorkspace && deleted && (
-        <ApplicationPurge
-          workspaceId={currentWorkspace.workspaceId}
-          applicationId={current?.applicationId || ""}
-          issuer={issuer}
-          subject={subject}
-          deleted={deleted}
-        />
-      )}
-
-      {!workspaceAdministrator && current && (
-        <p className="application-guidance">
-          Creating applications requires Workspace Administrator access. You can
-          continue opening every application granted to you.
-        </p>
-      )}
-
-      {createOpen && !pendingCreation && (
-        <section
-          className="create-application-panel"
-          id="create-application-panel"
-          aria-labelledby="create-application-title"
-        >
-          <div className="section-title">
-            <div>
-              <span>Governed lifecycle</span>
-              <h2 id="create-application-title">
-                Create a programmable multidimensional application
-              </h2>
-              <p>
-                Start with eight empty dimensions: Account, Entity, Year,
-                Period, View, Value, Scenario and Data Type.{" "}
-                {guidedGroup
-                  ? "The selected group will manage application access. Business data permissions are assigned separately."
-                  : "You will be the application's administrator and can define its members, attributes and calculations."}
-              </p>
-            </div>
-            <span className="workspace-pill">
-              Workspace · {currentWorkspace?.workspaceName} (
-              {currentWorkspace?.workspaceId})
-            </span>
-          </div>
-          <div className="application-create-fields">
-            <label>
-              Stable application ID
-              <input
-                aria-label="Stable application ID"
-                value={applicationId}
-                maxLength={200}
-                disabled={submitting}
-                placeholder="operating-model"
-                onChange={(event) => {
-                  setApplicationId(event.target.value);
-                  invalidateReview();
-                }}
-              />
-              <small>Letters, numbers, dots, underscores and hyphens.</small>
-            </label>
-            <label>
-              Application name
-              <input
-                aria-label="Application name"
-                value={name}
-                maxLength={500}
-                disabled={submitting}
-                placeholder="Operating Model"
-                onChange={(event) => {
-                  setName(event.target.value);
-                  invalidateReview();
-                }}
-              />
-              <small>Human-readable display name.</small>
-            </label>
-          </div>
-          {guidedGroup && (
-            <BootstrapGroupPicker
-              key={groupContext}
-              workspaceId={workspaceId}
-              disabled={submitting}
-              selected={group}
-              choose={(value) => {
-                setGroupChoice(
-                  value ? { context: groupContext, group: value } : null,
-                );
-                invalidateReview();
-              }}
-            />
-          )}
-          <div className={valid ? "creation-review ready" : "creation-review"}>
-            <strong>
-              {valid ? "Ready for review" : "Complete the required fields"}
-            </strong>
-            <p>
-              {valid
-                ? `Create ${trimmedName} (${trimmedId}) in ${workspaceId}.`
-                : guidedGroup
-                  ? "Provide a stable ID, an application name and an eligible administrator group."
-                  : "Use a valid stable ID and an application name of 1 to 200 characters."}
-            </p>
-          </div>
-          <div className="application-blueprint-help" ref={blueprintHelpRef}>
-            <button
-              type="button"
-              className="secondary"
-              aria-expanded={blueprintHelpOpen}
-              aria-controls={blueprintHelpId}
-              onClick={() => setBlueprintHelpOpen((value) => !value)}
-              onKeyDown={(event) => {
-                if (!blueprintHelpOpen || event.key !== "Escape") return;
-                event.preventDefault();
-                event.stopPropagation();
-                setBlueprintHelpOpen(false);
-              }}
-            >
-              What is created automatically?
-            </button>
-            <div
-              id={blueprintHelpId}
-              role="region"
-              aria-label="Automatic application blueprint"
-              hidden={!blueprintHelpOpen}
-            >
-              {blueprintDimensions?.length ? (
-                <>
-                  <p>
-                    Each axis below is created automatically. A fact’s
-                    coordinate will include a member on each axis.
-                  </p>
-                  <dl className="application-blueprint-dimensions">
-                    {blueprintDimensions.map((dimension) => (
-                      <div key={dimension.dimensionId}>
-                        <dt>{dimension.name}</dt>
-                        <dd>{dimension.shortDescription}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                  <p>
-                    Add business members, hierarchies, formulas and custom
-                    attributes after creation.
-                  </p>
-                </>
-              ) : (
-                <p>
-                  The current workspace did not provide a blueprint preview.
-                </p>
-              )}
-            </div>
-          </div>
-          <label className="review-check">
-            <input
-              type="checkbox"
-              checked={reviewed}
-              disabled={!valid || submitting}
-              onChange={(event) => setReviewed(event.target.checked)}
-            />
-            <span>I reviewed the workspace and application identity.</span>
-          </label>
-          <div className="application-create-actions">
-            <button
-              className="primary-action"
-              disabled={!valid || !reviewed || submitting}
-              onClick={submit}
-            >
-              {submitting
-                ? "Creating…"
-                : guidedGroup && !group?.actorMember
-                  ? "Create for selected group"
-                  : "Create and open"}
-            </button>
-          </div>
-          {error && (
-            <p className="inline-error" role="alert">
-              {error}
-            </p>
-          )}
-        </section>
-      )}
-
-      {pendingCreation && (
-        <section
-          className="create-application-panel"
-          aria-labelledby="pending-creation-title"
-        >
-          <h2 id="pending-creation-title">Application creation unconfirmed</h2>
-          <p role="status">
-            {submitting
-              ? "Waiting for the original application creation."
-              : "The outcome is still unconfirmed."}
-          </p>
-          <p>
-            {pendingCreation.request.program.arguments.name} (
-            {pendingCreation.request.program.arguments.applicationId})
-          </p>
-          <p>
-            Workspace {pendingCreation.request.workspaceId}. Retry the same
-            request to recover an existing result or finish the confirmed
-            creation.
-          </p>
-          {!workspaceAdministrator && (
-            <p>Retry requires current Workspace Administrator access.</p>
-          )}
-          {error && (
-            <p className="inline-error" role="alert">
-              {error}
-            </p>
-          )}
+      {(canInspectWorkspace || workspaceView) && (
+        <nav className="workspace-directory-nav" aria-label="Workspace views">
           <button
             type="button"
-            className="primary-action"
-            onClick={retryCreation}
-            disabled={
-              submitting || !workspaceAdministrator || !creationRecovery.lease
-            }
+            aria-current={!workspaceView ? "page" : undefined}
+            onClick={() => navigateSection("applications")}
           >
-            Retry original creation
+            Applications
           </button>
-          <details className="context-note">
-            <summary>Original MCP request</summary>
-            <p>
-              Use the workspace listener for{" "}
-              {pendingCreation.request.workspaceId} with the account that
-              approved the request.
-            </p>
-            <pre className="creation-request">
-              {JSON.stringify(
-                {
-                  tool: "execute_v2_workspace_program",
-                  arguments: {
-                    program: pendingCreation.request.program,
-                    idempotency_key: pendingCreation.request.idempotencyKey,
-                  },
-                },
-                null,
-                2,
-              )}
-            </pre>
-          </details>
-        </section>
-      )}
-
-      {committedApplication && (
-        <section
-          className="create-application-panel"
-          aria-labelledby="created-application-title"
-        >
-          <h2 id="created-application-title">
-            {committedApplication.open
-              ? "Application created"
-              : "Application creation recorded"}
-          </h2>
-          <p role="status">
-            {committedApplication.application.name} (
-            {committedApplication.application.workspaceId} /{" "}
-            {committedApplication.application.applicationId}) was created
-            successfully.
-            {opening
-              ? " Refreshing your application catalogue…"
-              : committedApplication.open
-                ? " Refresh the catalogue to open the model."
-                : " Refresh the catalogue to see current applications."}
-          </p>
-          {openingError && (
-            <p className="inline-error" role="alert">
-              {committedApplication.open
-                ? "The application was created, but it could not be opened: "
-                : "The catalogue could not be refreshed: "}
-              {openingError}
-            </p>
+          {canInspectWorkspace && (
+            <button
+              type="button"
+              aria-current={workspaceView ? "page" : undefined}
+              onClick={() => navigateSection("workspace")}
+            >
+              Workspace administration
+            </button>
           )}
-          <button
-            className="primary-action"
-            disabled={opening}
-            onClick={() => void refreshCreation(committedApplication)}
-          >
-            {opening
-              ? "Refreshing…"
-              : committedApplication.open
-                ? "Refresh and open"
-                : "Refresh catalogue"}
-          </button>
-        </section>
+        </nav>
       )}
 
-      {message && (
-        <p className="write-result" role="status">
-          {message}
-        </p>
-      )}
-      <section className="application-catalog" aria-labelledby="catalog-title">
-        <div className="application-catalog-toolbar">
-          <div>
-            <span>Personal catalogue</span>
-            <h2 id="catalog-title">Your accessible applications</h2>
-            <p>
-              {catalogEntries.length} of {applications.length} applications
-              shown. Favorites and recent ordering are personal to this browser.
+      <div className="application-directory-content" hidden={workspaceView}>
+        {createOpen && !pendingCreation && (
+          <section
+            className="create-application-panel"
+            id="create-application-panel"
+            aria-labelledby="create-application-title"
+          >
+            <div className="section-title">
+              <div>
+                <h2 id="create-application-title">Create application</h2>
+                <p>
+                  Start with eight empty dimensions: Account, Entity, Year,
+                  Period, View, Value, Scenario and Data Type.{" "}
+                  {guidedGroup
+                    ? "The selected group will manage application access. Business data permissions are assigned separately."
+                    : "You will be the application's administrator and can define its members, attributes and calculations."}
+                </p>
+              </div>
+              <span className="workspace-pill">
+                Workspace · {currentWorkspace?.workspaceName} (
+                {currentWorkspace?.workspaceId})
+              </span>
+            </div>
+            <div className="application-create-fields">
+              <label>
+                Application name
+                <input
+                  aria-label="Application name"
+                  autoFocus
+                  value={name}
+                  maxLength={200}
+                  disabled={submitting}
+                  placeholder="Operating Model"
+                  onChange={(event) => {
+                    setName(event.target.value);
+                    clearCreationFeedback();
+                  }}
+                />
+                <small>Name shown in navigation and application lists.</small>
+              </label>
+              <label>
+                Stable application ID
+                <input
+                  aria-label="Stable application ID"
+                  value={applicationId}
+                  maxLength={200}
+                  disabled={submitting}
+                  placeholder="operating-model"
+                  onChange={(event) => {
+                    setApplicationId(event.target.value);
+                    clearCreationFeedback();
+                  }}
+                />
+                <small>Letters, numbers, dots, underscores and hyphens.</small>
+              </label>
+            </div>
+            {guidedGroup && (
+              <BootstrapGroupPicker
+                key={groupContext}
+                workspaceId={workspaceId}
+                disabled={submitting}
+                selected={group}
+                choose={(value) => {
+                  setGroupChoice(
+                    value ? { context: groupContext, group: value } : null,
+                  );
+                  clearCreationFeedback();
+                }}
+              />
+            )}
+            <div className="application-blueprint-help" ref={blueprintHelpRef}>
+              <button
+                type="button"
+                className="secondary"
+                aria-expanded={blueprintHelpOpen}
+                aria-controls={blueprintHelpId}
+                onClick={() => setBlueprintHelpOpen((value) => !value)}
+                onKeyDown={(event) => {
+                  if (!blueprintHelpOpen || event.key !== "Escape") return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setBlueprintHelpOpen(false);
+                }}
+              >
+                What is created automatically?
+              </button>
+              <div
+                id={blueprintHelpId}
+                role="region"
+                aria-label="Automatic application blueprint"
+                hidden={!blueprintHelpOpen}
+              >
+                {blueprintDimensions?.length ? (
+                  <>
+                    <p>
+                      Each axis below is created automatically. A fact’s
+                      coordinate will include a member on each axis.
+                    </p>
+                    <dl className="application-blueprint-dimensions">
+                      {blueprintDimensions.map((dimension) => (
+                        <div key={dimension.dimensionId}>
+                          <dt>{dimension.name}</dt>
+                          <dd>{dimension.shortDescription}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    <p>
+                      Add business members, hierarchies, formulas and custom
+                      attributes after creation.
+                    </p>
+                  </>
+                ) : (
+                  <p>
+                    The current workspace did not provide a blueprint preview.
+                  </p>
+                )}
+              </div>
+            </div>
+
+            <div className="application-create-actions">
+              <button
+                className="primary-action"
+                disabled={!valid || submitting}
+                onClick={submit}
+              >
+                {submitting
+                  ? "Creating…"
+                  : guidedGroup && !group
+                    ? "Create application"
+                    : guidedGroup && !group?.actorMember
+                      ? "Create for selected group"
+                      : "Create and open"}
+              </button>
+            </div>
+            {error && (
+              <p className="inline-error" role="alert">
+                {error}
+              </p>
+            )}
+          </section>
+        )}
+
+        {pendingCreation && (
+          <section
+            className="create-application-panel"
+            aria-labelledby="pending-creation-title"
+          >
+            <h2 id="pending-creation-title">
+              Application creation unconfirmed
+            </h2>
+            <p role="status">
+              {submitting
+                ? "Waiting for the original application creation."
+                : "The outcome is still unconfirmed."}
             </p>
-          </div>
-          <label className="application-search">
-            <span>Search applications</span>
-            <input
-              type="search"
-              value={query}
-              placeholder="Name, workspace or application ID"
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-        </div>
-        <div
-          className="application-catalog-filters"
-          aria-label="Catalogue filters"
-        >
-          <button
-            className={!favoritesOnly ? "active" : ""}
-            aria-pressed={!favoritesOnly}
-            onClick={() => setFavoritesOnly(false)}
-          >
-            All applications
-          </button>
-          <button
-            className={favoritesOnly ? "active" : ""}
-            aria-pressed={favoritesOnly}
-            onClick={() => setFavoritesOnly(true)}
-          >
-            Favorites ({preferences.favorites.length})
-          </button>
-        </div>
+            <p>
+              {pendingCreation.request.program.arguments.name} (
+              {pendingCreation.request.program.arguments.applicationId})
+            </p>
+            <p>
+              Workspace {pendingCreation.request.workspaceId}. Retry the same
+              request to recover an existing result or finish the confirmed
+              creation.
+            </p>
+            {!workspaceAdministrator && (
+              <p>Retry requires current Workspace Administrator access.</p>
+            )}
+            {error && (
+              <p className="inline-error" role="alert">
+                {error}
+              </p>
+            )}
+            <button
+              type="button"
+              className="primary-action"
+              onClick={retryCreation}
+              disabled={
+                submitting || !workspaceAdministrator || !creationRecovery.lease
+              }
+            >
+              Retry original creation
+            </button>
+            <details className="context-note">
+              <summary>Original MCP request</summary>
+              <p>
+                Use the workspace listener for{" "}
+                {pendingCreation.request.workspaceId} with the account that
+                approved the request.
+              </p>
+              <pre className="creation-request">
+                {JSON.stringify(
+                  {
+                    tool: "execute_v2_workspace_program",
+                    arguments: {
+                      program: pendingCreation.request.program,
+                      idempotency_key: pendingCreation.request.idempotencyKey,
+                    },
+                  },
+                  null,
+                  2,
+                )}
+              </pre>
+            </details>
+          </section>
+        )}
 
-        {catalogEntries.length ? (
-          <div className="application-grid">
-            {catalogEntries.map(
-              ({ application: app, index, key, favorite, recentRank }) => (
-                <article
-                  key={key}
-                  className={
-                    index === selected
-                      ? "application-card selected"
-                      : "application-card"
-                  }
-                >
-                  <button
-                    className="application-card-open"
-                    onClick={() => openApplication(index, key)}
-                    aria-label={`Open ${app.name}`}
-                  >
-                    <span className="app-logo">{app.name.slice(0, 1)}</span>
-                    <span className="application-card-copy">
-                      <small>
-                        {app.kind === "multidimensional"
-                          ? "Programmable multidimensional"
-                          : "Legacy application"}
-                      </small>
-                      <strong>{app.name}</strong>
-                      <span>
-                        {app.workspaceId} / {app.applicationId}
-                      </span>
-                    </span>
-                    <span className="status">
-                      <i />
-                      {app.status}
-                    </span>
-                    {recentRank !== undefined && (
-                      <span className="recent-application">
-                        {recentRank === 0 ? "Most recent" : "Recent"}
-                      </span>
-                    )}
-                    <em>Open →</em>
-                  </button>
-                  <button
-                    className={
-                      favorite ? "favorite-button active" : "favorite-button"
-                    }
-                    aria-pressed={favorite}
-                    aria-label={`${favorite ? "Remove" : "Add"} ${app.name} ${
-                      favorite ? "from" : "to"
-                    } favorites`}
-                    onClick={() => toggleFavorite(key)}
-                  >
-                    <span aria-hidden="true">{favorite ? "★" : "☆"}</span>
-                  </button>
-                </article>
-              ),
+        {committedApplication && (
+          <section
+            className="create-application-panel"
+            aria-labelledby="created-application-title"
+          >
+            <h2 id="created-application-title">
+              {committedApplication.open
+                ? "Application created"
+                : "Application creation recorded"}
+            </h2>
+            <p role="status">
+              {committedApplication.application.name} (
+              {committedApplication.application.workspaceId} /{" "}
+              {committedApplication.application.applicationId}) was created
+              successfully.
+              {opening
+                ? " Refreshing your application catalogue…"
+                : committedApplication.open
+                  ? " Refresh the catalogue to open the model."
+                  : " Refresh the catalogue to see current applications."}
+            </p>
+            {openingError && (
+              <p className="inline-error" role="alert">
+                {committedApplication.open
+                  ? "The application was created, but it could not be opened: "
+                  : "The catalogue could not be refreshed: "}
+                {openingError}
+              </p>
+            )}
+            <button
+              className="primary-action"
+              disabled={opening}
+              onClick={() => void refreshCreation(committedApplication)}
+            >
+              {opening
+                ? "Refreshing…"
+                : committedApplication.open
+                  ? "Refresh and open"
+                  : "Refresh catalogue"}
+            </button>
+          </section>
+        )}
+
+        {completion && (
+          <div className="application-creation-result">
+            <p className="write-result" role="status">
+              {completion.open
+                ? `${completion.application.name} was created and opened.`
+                : `${completion.application.name} was created.`}
+            </p>
+            {completedIndex >= 0 && (
+              <button
+                type="button"
+                aria-label={`Open application: ${applications[completedIndex].name}`}
+                onClick={() =>
+                  openApplication(
+                    completedIndex,
+                    applicationKey(applications[completedIndex]),
+                  )
+                }
+              >
+                Open application
+              </button>
             )}
           </div>
-        ) : (
-          <div className="empty-state application-catalog-empty">
-            <span aria-hidden="true">⌕</span>
-            <strong>
-              {favoritesOnly
-                ? "No favorite applications"
-                : "No applications found"}
-            </strong>
-            <p>
-              {favoritesOnly
-                ? "Star an accessible application to keep it at the top of your personal catalogue."
-                : currentWorkspace &&
-                    !applications.some((a) => a.workspaceId === workspaceId)
-                  ? "Your account has no admitted applications in this workspace."
-                  : "Try a different name, workspace or application ID."}
-            </p>
-          </div>
         )}
-      </section>
+        <section
+          ref={catalogue}
+          className="application-catalog"
+          aria-labelledby="catalog-title"
+        >
+          <div className="application-catalog-toolbar">
+            <div>
+              <h2 id="catalog-title">Applications in this workspace</h2>
+              <p>
+                {catalogEntries.length} of {workspaceApplications.length}{" "}
+                applications shown. Favorites and recent ordering are personal
+                to this browser.
+              </p>
+            </div>
+            <label className="application-search">
+              <span>Search applications</span>
+              <input
+                ref={searchInput}
+                type="search"
+                value={query}
+                placeholder="Name, workspace or application ID"
+                onChange={(event) =>
+                  setDirectoryView((current) => ({
+                    ...current,
+                    query: event.target.value,
+                  }))
+                }
+              />
+            </label>
+          </div>
+          <div
+            className="application-catalog-filters"
+            role="group"
+            aria-label="Catalogue filters"
+          >
+            <button
+              className={!favoritesOnly ? "active" : ""}
+              aria-pressed={!favoritesOnly}
+              onClick={() =>
+                setDirectoryView((current) => ({
+                  ...current,
+                  favoritesOnly: false,
+                }))
+              }
+            >
+              All applications
+            </button>
+            <button
+              className={favoritesOnly ? "active" : ""}
+              aria-pressed={favoritesOnly}
+              onClick={() =>
+                setDirectoryView((current) => ({
+                  ...current,
+                  favoritesOnly: true,
+                }))
+              }
+            >
+              Favorites ({favoriteCount})
+            </button>
+          </div>
+
+          {catalogEntries.length ? (
+            <div className="application-grid">
+              {catalogEntries.map(
+                ({ application: app, index, key, favorite, recentRank }) => (
+                  <article
+                    key={key}
+                    className={
+                      index === selected
+                        ? "application-card selected"
+                        : "application-card"
+                    }
+                  >
+                    <button
+                      className="application-card-open"
+                      data-application-key={key}
+                      onClick={() => openApplication(index, key)}
+                    >
+                      <span className="sr-only">Open</span>{" "}
+                      <span className="app-logo" aria-hidden="true">
+                        {app.name.slice(0, 1)}
+                      </span>
+                      <span className="application-card-copy">
+                        <strong>{app.name}</strong>{" "}
+                        <span>
+                          {app.workspaceId} / {app.applicationId}
+                        </span>
+                      </span>{" "}
+                      <span className="status">
+                        <i />
+                        {app.status}
+                      </span>{" "}
+                      {recentRank !== undefined && (
+                        <span className="recent-application">
+                          {recentRank === 0 ? "Most recent" : "Recent"}
+                        </span>
+                      )}
+                      <em aria-hidden="true">Open →</em>
+                    </button>
+                    <button
+                      className={
+                        favorite ? "favorite-button active" : "favorite-button"
+                      }
+                      aria-pressed={favorite}
+                      aria-label={`${favorite ? "Remove" : "Add"} ${app.name} ${
+                        favorite ? "from" : "to"
+                      } favorites`}
+                      onClick={() => toggleFavorite(key)}
+                    >
+                      <span aria-hidden="true">{favorite ? "★" : "☆"}</span>
+                    </button>
+                  </article>
+                ),
+              )}
+            </div>
+          ) : (
+            <div className="empty-state application-catalog-empty">
+              <span aria-hidden="true">⌕</span>
+              <strong>
+                {!workspaceApplications.length
+                  ? "No applications available"
+                  : query.trim()
+                    ? "No matching applications"
+                    : "No favorite applications"}
+              </strong>
+              <p>
+                {!workspaceApplications.length
+                  ? "No applications are available to you in this workspace."
+                  : query.trim()
+                    ? "Try another search or clear the filters."
+                    : "Star an application in this workspace to add it to Favorites."}
+              </p>
+              {workspaceApplications.length > 0 && (query || favoritesOnly) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDirectoryView((current) => ({
+                      ...current,
+                      query: "",
+                      favoritesOnly: false,
+                    }));
+                    searchInput.current?.focus();
+                  }}
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
+      {workspaceView && !canInspectWorkspace && (
+        <section className="panel" role="status">
+          <p>
+            {managed.busy
+              ? "Reading workspace access…"
+              : "Workspace administration is unavailable under your current access."}
+          </p>
+        </section>
+      )}
+      {canInspectWorkspace && visitedWorkspace && (
+        <div
+          className="application-administration"
+          hidden={!workspaceView}
+          role="region"
+          aria-label="Workspace administration"
+        >
+          {workspaceAdministrator &&
+            currentWorkspace &&
+            workspaceFunctions.includes(workspacePeople) &&
+            workspaceFunctions.includes(personApplications) && (
+              <WorkspaceAccessReview
+                key={JSON.stringify([
+                  creationOwner,
+                  applicationCatalog?.accessContext,
+                  applicationCatalog?.revisions.security,
+                ])}
+                workspaceId={workspaceId}
+                workspaceName={currentWorkspace.workspaceName}
+                autoOpen
+                active={workspaceView}
+              />
+            )}
+          {workspaceAdministrator && current && currentWorkspace && deleted && (
+            <ApplicationPurge
+              workspaceId={currentWorkspace.workspaceId}
+              applicationId={current?.applicationId || ""}
+              issuer={issuer}
+              subject={subject}
+              deleted={deleted}
+            />
+          )}
+        </div>
+      )}
     </div>
   );
 }

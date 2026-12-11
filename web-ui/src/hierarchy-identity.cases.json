@@ -1,0 +1,25 @@
+{
+  "valid": [
+    "primary",
+    "Operating: regional reporting",
+    "A/B",
+    "Bilan \u2014 \u00e9t\u00e9",
+    "\u8ca1\u52d9\u9023\u7d50",
+    "\u00e9",
+    "e\u0301",
+    "x\ufeff"
+  ],
+  "invalid": [
+    null,
+    7,
+    true,
+    "",
+    " leading",
+    "trailing ",
+    "middle\nline",
+    "middle\ttext",
+    "nul\u0000inside",
+    "\u0085wrapped",
+    "wrapped\u2003"
+  ]
+}

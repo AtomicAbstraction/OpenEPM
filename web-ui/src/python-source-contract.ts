@@ -4,6 +4,9 @@ import type { ApplicationCatalog, ApplicationSummary } from "./types";
 export const STALE_PYTHON_SOURCE_DRAFT =
   "The saved source changed. This draft is still available to copy.";
 
+export const PYTHON_ENVIRONMENT_SETUP_REQUIRED =
+  "No active Python environment is configured for this application. Source saving and validation are unavailable.";
+
 export function pythonSourceSaveError(reason: unknown) {
   if (reason instanceof ApiError) {
     if (reason.code === "PYTHON_PROGRAM_STATE_CONFLICT")
@@ -89,12 +92,15 @@ export function pythonProgramActionBody(
   };
 }
 
-export function newAssignedRuleOutput(programId: string) {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(programId))
+export function newDefinitionOutput(
+  kind: "ApplicationRule" | "CalculatedMember",
+  definitionId: string,
+) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(definitionId))
     throw new Error(
-      "Use 1–100 letters, digits, dots, underscores or hyphens for the rule ID.",
+      "Use 1–100 letters, digits, dots, underscores or hyphens for the definition ID.",
     );
-  return { kind: "ApplicationRule", definitionId: programId };
+  return { kind, definitionId };
 }
 
 export function pythonProgramSaveBody(

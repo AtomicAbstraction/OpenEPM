@@ -55,16 +55,34 @@ _RECOVERY_FAILURES = _METER.create_counter("openepm.recovery.failure", unit="{fa
 _DISK_USED_RATIO = _METER.create_histogram("system.filesystem.used_ratio", unit="1")
 _SIGNING_KEY_AVAILABLE = _METER.create_histogram("openepm.signing_key.available", unit="1")
 _QUEUE_OLDEST_AGE = _METER.create_histogram("openepm.queue.oldest_age_seconds", unit="s")
+# Diagnostic vocabulary only: native lifecycle and publication states are not
+# rewritten. Explicit aliases keep capitalized transfer/layout states bounded.
 _WORKER_STATUSES = frozenset((
     "idle", "completed", "published", "checkpoint", "ready", "failed",
-    "cancelled", "needs_inspection", "error"))
+    "cancelled", "needs_inspection", "error", "accepted", "running", "staged",
+    "computed", "sealed", "expired", "cancel_requested", "partially_published",
+    "prepared", "blocked", "retry", "building", "running_program", "skipped",
+    "not_due", "materialized", "claimed", "publishing", "staging", "validated",
+    "validation_failed", "requested", "activating", "activated"))
+_WORKER_STATUS_ALIASES = {
+    "Accepted": "accepted", "Claimed": "claimed", "Publishing": "publishing",
+    "Completed": "completed", "Complete": "completed", "Failed": "failed",
+    "Cancelled": "cancelled", "Blocked": "blocked", "Retry": "retry",
+    "Skipped": "skipped", "NotDue": "not_due", "Materialized": "materialized",
+    "Staging": "staging", "Staged": "staged", "Ready": "ready",
+    "Running": "running", "Validated": "validated",
+    "ValidationFailed": "validation_failed", "Requested": "requested",
+    "Activating": "activating", "Activated": "activated",
+}
 _WORKER_FAMILIES = frozenset((
-    "none", "aggregate", "python_build", "python_workflow",
-    "python_schedule", "sequence", "business", "calculation_impact"))
-_QUEUE_AGE_FAMILIES = (_WORKER_FAMILIES - {"none", "sequence"}) | {
+    "none", "recovery", "aggregate", "python_build", "python_workflow",
+    "python_schedule", "business", "calculation_impact",
     "application_rule", "application_schedule", "import_execution",
-    "export_producer", "layout_replacement_build", "layout_activation",
-    "expression_rule_sequence", "full_aggregate_sequence",
+    "export_producer", "populated_layout", "expression_rule_sequence",
+    "full_aggregate_sequence"))
+_QUEUE_AGE_FAMILIES = (_WORKER_FAMILIES - {
+    "none", "recovery", "populated_layout"}) | {
+    "layout_replacement_build", "layout_activation",
 }
 _CORRELATION = re.compile(r"^[0-9a-f]{32}$")
 _ROUTE = re.compile(r"^/[A-Za-z0-9._:/*-]{1,96}$")
@@ -75,7 +93,7 @@ _EVENT_FIELDS = {
     "worker.tick": frozenset(("status", "family", "durationMs")),
 }
 _ADMISSION_REASONS = frozenset(("identity", "application", "listener", "deadline"))
-_RETRY_FAMILIES = _WORKER_FAMILIES - {"none"}
+_RETRY_FAMILIES = _WORKER_FAMILIES - {"none", "recovery"}
 
 
 def record_operational_signal(signal: str, value: object = 1, *,
@@ -134,6 +152,14 @@ def _worker_label(value: object, allowed: frozenset[str], fallback: str) -> str:
     return value if isinstance(value, str) and value in allowed else fallback
 
 
+def worker_status(value: object) -> str:
+    """Normalize a fixed native outcome for diagnostics, never for execution."""
+    if not isinstance(value, str):
+        return "error"
+    return _worker_label(_WORKER_STATUS_ALIASES.get(value, value),
+                         _WORKER_STATUSES, "error")
+
+
 def extracted_context(headers: dict[str, list[str]]):
     """Extract only W3C trace context; baggage is intentionally ignored."""
     carrier = {}
@@ -174,7 +200,7 @@ def structured_event(logger: logging.Logger, level: int, event: str, **fields) -
             if event_name == "request.completed":
                 value[name] = _http_status(item)
             else:
-                value[name] = _worker_label(item, _WORKER_STATUSES, "error")
+                value[name] = worker_status(item)
         elif name == "family":
             value[name] = _worker_label(item, _WORKER_FAMILIES, "unknown")
         elif name == "durationMs":
@@ -250,10 +276,10 @@ def observe_worker_tick(*, logger: logging.Logger) -> Iterator[object]:
             span.set_status(Status(StatusCode.ERROR))
             raise
         finally:
-            status = _worker_label(
-                outcome.get("status"), _WORKER_STATUSES, "error")
+            status = worker_status(outcome.get("status"))
             family = _worker_label(
                 outcome.get("family"), _WORKER_FAMILIES, "unknown")
+            outcome.update(status=status, family=family)
             span.set_attribute("openepm.worker.status", status)
             span.set_attribute("openepm.worker.family", family)
             attributes = {"openepm.worker.status": status,

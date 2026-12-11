@@ -132,7 +132,7 @@ function ReplacementGuidance({
       guidance: [replacement.inspection],
     },
     {
-      title: "Run the reviewed rule",
+      title: "Run the rule",
       discovery: [replacement.runDiscovery],
       guidance: [replacement.semantics],
     },

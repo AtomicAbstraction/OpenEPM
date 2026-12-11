@@ -1,6 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { ApiError, readProgram } from "./api";
-import { ExactScopeSelector } from "./ExactScopeSelector";
+import {
+  PlanningPolicyRuleTable,
+  PlanningPolicyRuleEditor,
+} from "./PlanningPolicyRules";
+import "./planning-policies.css";
 import { parseParameterJson } from "./exact-parameters";
 import { useGovernedEffectRecovery } from "./governed-effect-recovery";
 import { MetadataReceiptRecovery } from "./MetadataReceiptRecovery";
@@ -22,8 +32,47 @@ import protocol, {
 } from "./planning-policy";
 import type { ApplicationCatalog, ApplicationSummary } from "./types";
 import { useUnsavedWork } from "./unsaved-work";
+import { useViewMemory } from "./view-memory";
+import { outcomeAuthorityKey } from "./ReceiptInspector";
+import type { PolicyCursor } from "./planning-policy";
 
-type Props = { app: ApplicationSummary; catalog: ApplicationCatalog };
+function restoredCursor(value: string): PolicyCursor | undefined {
+  if (!value) return;
+  try {
+    const cursor = JSON.parse(value);
+    if (
+      typeof cursor.collectionToken === "string" &&
+      /^[0-9a-f]{64}$/.test(cursor.collectionToken) &&
+      typeof cursor.nextAfterPolicyId === "string" &&
+      cursor.nextAfterPolicyId.length > 0 &&
+      Array.isArray(cursor.policies) &&
+      cursor.policies.length <= 25 &&
+      cursor.policies.every(
+        (row: { policyId?: unknown }) =>
+          typeof row?.policyId === "string" && row.policyId.length > 0,
+      )
+    )
+      return cursor;
+  } catch {
+    /* A missing presentation hint starts at the first page. */
+  }
+}
+
+function cursorHint(cursor?: PolicyCursor) {
+  return cursor
+    ? JSON.stringify({
+        collectionToken: cursor.collectionToken,
+        nextAfterPolicyId: cursor.nextAfterPolicyId,
+        policies: cursor.policies.map(({ policyId }) => ({ policyId })),
+      })
+    : "";
+}
+
+type Props = {
+  app: ApplicationSummary;
+  catalog: ApplicationCatalog;
+  headingActions?: ReactNode;
+};
 type Draft = {
   definition: Definition;
   expectedStateToken?: string;
@@ -32,56 +81,23 @@ type Draft = {
 function PolicySummary({ title, policy }: { title: string; policy: Policy }) {
   return (
     <section aria-label={title}>
-      <h4>{title}</h4>
-      <p>
-        Effective from {policy.definition.effectiveFrom}{" "}
-        {policy.definition.effectiveTo
-          ? "through " + policy.definition.effectiveTo
-          : "with no end date"}
-        . Last changed by {policy.actor.subjectId} on {policy.updatedAt}.
-      </p>
-      <ul>
-        {policy.definition.rules.map((rule) => (
-          <li key={rule.ruleId}>
-            <strong>{rule.ruleId}</strong> · {rule.effect}{" "}
-            {rule.actions.join(", ")} for {rule.workflowRoles.join(", ")} ·
-            priority {rule.priority}
-            {Object.entries(rule.memberSelectors).map(([axis, members]) => (
-              <span key={axis}>
-                {" "}
-                · {axis} = {members.join(", ")}
-              </span>
-            ))}
-            {rule.levelSelector && (
-              <span>
-                {" "}
-                · {rule.levelSelector.dimensionId} under{" "}
-                {rule.levelSelector.rootMemberId} at depth{" "}
-                {rule.levelSelector.depth}
-              </span>
-            )}
-            {rule.scenarioBound && (
-              <span>
-                {" "}
-                · {rule.scenarioBound.dimensionId} ={" "}
-                {rule.scenarioBound.members.join(", ")}
-              </span>
-            )}
-            {rule.periodBound && (
-              <span>
-                {" "}
-                · {rule.periodBound.dimensionId} from{" "}
-                {rule.periodBound.startMemberId} through{" "}
-                {rule.periodBound.endMemberId}
-              </span>
-            )}
-            {rule.effectiveFrom && <span> · starts {rule.effectiveFrom}</span>}
-            {rule.effectiveTo && <span> · ends {rule.effectiveTo}</span>}
-          </li>
-        ))}
-      </ul>
+      <h3>{title}</h3>
+      <div className="policy-definition-facts">
+        <span>
+          <strong>Effective from</strong> {policy.definition.effectiveFrom}
+        </span>
+        <span>
+          <strong>Through</strong>{" "}
+          {policy.definition.effectiveTo || "No end date"}
+        </span>
+        <span>{policy.definition.rules.length} rules</span>
+      </div>
+      <PlanningPolicyRuleTable rules={policy.definition.rules} />
       <details>
-        <summary>Exact definition and references</summary>
+        <summary>Definition, references and last change</summary>
+        <p>
+          Last changed by {policy.actor.subjectId} on {policy.updatedAt}.
+        </p>
         <p>
           State token <code>{policy.stateToken}</code>
         </p>
@@ -107,14 +123,63 @@ export function PlanningPolicies(props: Props) {
     catalog.revisions.security,
     Object.values(fn).map((f) => Boolean(catalog.functions[f])),
   ]);
-  return <PolicyWorkspace key={context} {...props} context={context} />;
+  return (
+    <PolicyWorkspace
+      key={JSON.stringify([
+        app.workspaceId,
+        app.applicationId,
+        catalog.applicationAccess.issuer,
+        catalog.applicationAccess.subjectId,
+      ])}
+      {...props}
+      context={context}
+    />
+  );
 }
 function PolicyWorkspace({
   app,
   catalog,
   context,
+  headingActions,
 }: Props & { context: string }) {
+  const Heading = headingActions ? "h1" : "h2";
   const [page, setPage] = useState<PolicyPage | null>(null);
+  const currentContext = useRef(context);
+  const previousContext = useRef(context);
+  useLayoutEffect(() => {
+    currentContext.current = context;
+  }, [context]);
+  const viewOwner = JSON.stringify([
+    outcomeAuthorityKey(app, catalog),
+    catalog.applicationAccess.authorizationModel,
+    Object.values(fn).map((functionId) =>
+      Boolean(catalog.functions[functionId]),
+    ),
+  ]);
+  const [view, setView] = useViewMemory(viewOwner, "planning-policies", {
+    query: "",
+    selectedId: "",
+    variant: "active",
+    cursor: "",
+  });
+  const query = view.query;
+  const variant = view.variant === "pending" ? "pending" : "active";
+  function setQuery(query: string) {
+    setView((current) => ({ ...current, query }));
+  }
+  function setVariant(variant: "active" | "pending") {
+    setView((current) => ({ ...current, variant }));
+  }
+  const initialView = useRef(view).current;
+  const catalogueSearch = useRef<HTMLInputElement>(null);
+  const [ruleIndex, setRuleIndex] = useState<number | null>(null);
+  const ruleReturn = useRef<HTMLButtonElement | null>(null);
+  const ruleCatalogue = useRef<HTMLDivElement>(null);
+  const restoreRuleReturn = useRef(false);
+  const catalogueReturn = useRef<HTMLButtonElement | null>(null);
+  const restoreCatalogueReturn = useRef(false);
+  const workspaceHeading = useRef<HTMLHeadingElement>(null);
+
   const [selected, setSelected] = useState<Policy | null>(null);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [advanced, setAdvanced] = useState<string | null>(null);
@@ -159,7 +224,7 @@ function PolicyWorkspace({
       setSelected(null);
       setNotice(
         details.action === "save"
-          ? "Draft saved. It is available for activation review."
+          ? "Draft saved. Activate it to apply its rules."
           : details.action === "activate"
             ? "Policy activation recorded."
             : "Policy deactivation recorded.",
@@ -168,6 +233,34 @@ function PolicyWorkspace({
     },
   );
   const busy = working || recovery.busy || recovery.pending;
+  const locked = busy || stale;
+  useEffect(() => {
+    if (previousContext.current === context) return;
+    previousContext.current = context;
+    controller.current?.abort();
+    setWorking(false);
+    setReview(null);
+    setStale(true);
+    setError(
+      "Application context changed. Reload the current policy before continuing; unsaved fields remain until you discard them.",
+    );
+  }, [context]);
+  useEffect(() => {
+    if (selected || draft || review) workspaceHeading.current?.focus();
+    else if (restoreCatalogueReturn.current) {
+      restoreCatalogueReturn.current = false;
+      if (catalogueReturn.current?.isConnected) catalogueReturn.current.focus();
+      else catalogueSearch.current?.focus();
+    }
+  }, [selected?.policyId, Boolean(draft), Boolean(review)]);
+  useEffect(() => {
+    if (ruleIndex === null && restoreRuleReturn.current) {
+      restoreRuleReturn.current = false;
+      if (ruleReturn.current?.isConnected) ruleReturn.current.focus();
+      else ruleCatalogue.current?.querySelector("input")?.focus();
+    }
+  }, [ruleIndex, advanced]);
+
   useUnsavedWork(
     "planning-policy-definition",
     "Unsubmitted planning policy",
@@ -179,15 +272,29 @@ function PolicyWorkspace({
     controller.current = next;
     setWorking(true);
     setError("");
-    return next.signal;
+    const owner = currentContext.current;
+    return {
+      signal: next.signal,
+      current: () =>
+        !next.signal.aborted &&
+        controller.current === next &&
+        owner === currentContext.current,
+    };
   }
-  async function load(id?: string, next?: PolicyPage) {
+  async function load(id?: string, next?: PolicyCursor, restoring = false) {
     if (!can("list")) return;
-    const signal = begin();
+    const { signal, current } = begin();
     setReview(null);
     setSelected(null);
     setPage(null);
     setStale(false);
+    if (!restoring)
+      setView((current) => ({
+        ...current,
+        selectedId: "",
+        variant: "active",
+        cursor: "",
+      }));
     try {
       const data = await readProgram<unknown>(
         app,
@@ -201,8 +308,9 @@ function PolicyWorkspace({
         },
         signal,
       );
-      if (signal.aborted) return;
+      if (!current()) return;
       setPage(policyPage(data, app, next));
+      setView((current) => ({ ...current, cursor: cursorHint(next) }));
       if (id && can("read")) {
         const row = await readProgram<unknown>(
           app,
@@ -210,10 +318,25 @@ function PolicyWorkspace({
           { policyId: id },
           signal,
         );
-        if (!signal.aborted) setSelected(policyRecord(row, app, id));
+        if (current()) {
+          setSelected(policyRecord(row, app, id));
+          setView((current) => ({ ...current, selectedId: id }));
+        }
       }
     } catch (e) {
-      if (!signal.aborted)
+      if (current()) {
+        if (
+          restoring &&
+          next &&
+          e instanceof ApiError &&
+          e.code === "PLANNING_POLICY_LIST_STALE"
+        ) {
+          setQuery("");
+          setNotice("The policy list changed. Showing its first page.");
+          void load(id);
+          return;
+        }
+        setView((current) => ({ ...current, selectedId: "" }));
         setError(
           e instanceof ApiError && e.code === "PLANNING_POLICY_LIST_STALE"
             ? "The policy collection changed. Refresh to return to its first page."
@@ -221,20 +344,27 @@ function PolicyWorkspace({
               ? e.message
               : "Unable to read policies.",
         );
+      }
     } finally {
-      if (!signal.aborted) setWorking(false);
+      if (current()) setWorking(false);
     }
   }
   useEffect(() => {
-    void load();
+    void load(
+      initialView.selectedId || undefined,
+      restoredCursor(initialView.cursor),
+      true,
+    );
     return () => controller.current?.abort();
   }, []);
   async function open(id: string) {
-    if (busy || draft || !can("read")) return;
-    const signal = begin();
+    if (locked || draft || !can("read")) return;
+    setVariant("active");
+    const { signal, current } = begin();
     setStale(false);
     setReview(null);
     setSelected(null);
+    setView((current) => ({ ...current, selectedId: "" }));
     setNotice("");
     try {
       const data = await readProgram<unknown>(
@@ -243,24 +373,29 @@ function PolicyWorkspace({
         { policyId: id },
         signal,
       );
-      if (!signal.aborted) setSelected(policyRecord(data, app, id));
+      if (current()) {
+        setSelected(policyRecord(data, app, id));
+        setView((current) => ({ ...current, selectedId: id }));
+      }
     } catch (e) {
-      if (!signal.aborted)
+      if (current())
         setError(
           e instanceof Error ? e.message : "Unable to read this policy.",
         );
     } finally {
-      if (!signal.aborted) setWorking(false);
+      if (current()) setWorking(false);
     }
   }
   function edit(row?: Policy) {
-    if (busy || !can("save")) return;
+    if (locked || !can("save")) return;
+    setRuleIndex(row ? null : 0);
     setReview(null);
     setAdvanced(null);
     setNotice("");
     setError("");
     if (!row) {
       setSelected(null);
+      setView((current) => ({ ...current, selectedId: "" }));
       setDraft({ definition: newDefinition(app) });
       return;
     }
@@ -273,7 +408,7 @@ function PolicyWorkspace({
     setDraft({ definition: copy, expectedStateToken: row.stateToken });
   }
   function update(definition: Definition) {
-    if (!draft || busy) return;
+    if (!draft || locked) return;
     setDraft({ ...draft, definition });
     setReview(null);
     setError("");
@@ -287,7 +422,7 @@ function PolicyWorkspace({
       ),
     });
   }
-  const candidate =
+  const savedDraft =
     selected?.pendingDraft ?? (selected?.status === "Saved" ? selected : null);
   function proposed(action: PolicyAction): Review | null {
     if (
@@ -317,7 +452,7 @@ function PolicyWorkspace({
     } else {
       const row =
         action === "activate"
-          ? candidate
+          ? savedDraft
           : selected?.status === "Active"
             ? selected
             : null;
@@ -339,7 +474,7 @@ function PolicyWorkspace({
       previousCommit: catalog.revisions.commit,
     };
   }
-  function prepare(action: PolicyAction) {
+  function prepare(action: Exclude<PolicyAction, "save">) {
     const next = proposed(action);
     if (next) {
       setReview(next);
@@ -347,18 +482,21 @@ function PolicyWorkspace({
       setError("");
     }
   }
-  async function submit() {
+  async function submit(action?: "save") {
+    const operation = action ? proposed(action) : review;
     if (
-      !review ||
-      JSON.stringify(proposed(review.action)) !== JSON.stringify(review)
+      !operation ||
+      JSON.stringify(proposed(operation.action)) !== JSON.stringify(operation)
     )
       return;
     const program = {
       languageVersion: 2,
-      function: fn[review.action],
-      arguments: review.args,
+      function: fn[operation.action],
+      arguments: operation.args,
     };
     setReview(null);
+    setNotice("");
+    setError("");
     await recovery.submit(
       {
         workspaceId: app.workspaceId,
@@ -367,33 +505,79 @@ function PolicyWorkspace({
         confirmed: true,
         idempotencyKey: keyFor([context, program]),
       },
-      review,
+      operation,
     );
   }
   const definition = draft?.definition;
+  const inObject = Boolean(selected || draft || review);
+  function leavePolicy() {
+    if (busy || (draft && !window.confirm("Discard the current policy draft?")))
+      return;
+    setSelected(null);
+    setView((current) => ({ ...current, selectedId: "" }));
+    setDraft(null);
+    setReview(null);
+    setAdvanced(null);
+    setError("");
+    restoreCatalogueReturn.current = true;
+  }
   return (
-    <section className="panel" aria-label="Planning policies">
-      <h2>Planning policies</h2>
-      <p>
-        These policies govern cube writes by action, workflow duty and member
-        selection.
-      </p>
-      <button disabled={busy || Boolean(draft)} onClick={() => void load()}>
-        Refresh policies
-      </button>
-      {can("save") && !draft && (
-        <button disabled={busy || !page} onClick={() => edit()}>
-          New policy draft
-        </button>
-      )}
+    <section
+      className="panel planning-policy-workspace"
+      aria-label="Planning policies"
+    >
+      <div className="section-heading-row">
+        <Heading ref={workspaceHeading} tabIndex={-1}>
+          {draft
+            ? "Policy draft"
+            : selected
+              ? selected.policyId
+              : "Planning policies"}
+        </Heading>
+        <div className="policy-heading-actions">
+          {inObject && (
+            <button type="button" disabled={busy} onClick={leavePolicy}>
+              All policies
+            </button>
+          )}
+          <button
+            disabled={busy || !can("list")}
+            onClick={() => {
+              if (
+                draft &&
+                !window.confirm("Discard the current policy draft and reload?")
+              )
+                return;
+              setDraft(null);
+              setAdvanced(null);
+              void load();
+            }}
+          >
+            Refresh policies
+          </button>
+          {can("save") && !inObject && (
+            <button
+              className="primary"
+              disabled={locked || !page}
+              onClick={(event) => {
+                catalogueReturn.current = event.currentTarget;
+                edit();
+              }}
+            >
+              New policy draft
+            </button>
+          )}
+        </div>
+        {headingActions}
+      </div>
       {working && <p role="status">Reading policies…</p>}
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {stale && (
-        <section aria-label="Policy review expired">
+        <section aria-label="Policy changed">
           <p>
-            The reviewed state changed. Read the current policy before preparing
-            another change.
+            The policy changed. Read the current policy before preparing another
+            change.
           </p>
           <button
             disabled={busy}
@@ -420,72 +604,151 @@ function PolicyWorkspace({
         }}
         copyReceiptCheck={() => recovery.copyReceiptCheck()}
       />
-      {page && (
-        <section aria-label="Policy list">
-          {page.policies.length === 0 ? (
-            <p>No policies were found.</p>
-          ) : (
-            <ul>
-              {page.policies.map((p) => (
-                <li key={p.policyId}>
-                  <button
-                    disabled={busy || Boolean(draft) || !can("read")}
-                    onClick={() => void open(p.policyId)}
-                  >
-                    {p.policyId}
-                  </button>
-                  {" · "}
-                  {p.status === "Active" ? "Active" : "Saved draft"}
-                  {p.pendingDraft ? " · Pending draft" : ""}
-                </li>
-              ))}
-            </ul>
-          )}
-          {page.nextAfterPolicyId && (
-            <button
-              disabled={busy || Boolean(draft)}
-              onClick={() => void load(undefined, page)}
+      <div hidden={inObject}>
+        {page && (
+          <section aria-label="Policy list" className="policy-catalogue">
+            <div className="policy-rule-toolbar">
+              <label>
+                Find a policy on this page
+                <input
+                  ref={catalogueSearch}
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+              </label>
+              <span>{page.policies.length} policies on this page</span>
+            </div>
+            <div
+              className="react-grid-scroll"
+              role="region"
+              aria-label="Planning policy comparison"
+              tabIndex={0}
             >
-              Next policy page
-            </button>
-          )}
-        </section>
-      )}
-      {selected && (
-        <section aria-label="Policy details">
-          <h3>{selected.policyId}</h3>
-          <PolicySummary
-            policy={selected}
-            title={
-              selected.status === "Active" ? "Active policy" : "Saved draft"
-            }
-          />
-          {selected.pendingDraft && (
-            <PolicySummary
-              policy={selected.pendingDraft}
-              title="Pending draft"
-            />
-          )}
-          {!draft && !review && (
-            <>
+              <table className="react-cube-grid policy-catalogue-grid">
+                <thead>
+                  <tr>
+                    <th scope="col">Policy</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Effective period</th>
+                    <th scope="col">Rules</th>
+                    <th scope="col">Pending revision</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {page.policies
+                    .filter((row) =>
+                      row.policyId
+                        .toLocaleLowerCase()
+                        .includes(query.trim().toLocaleLowerCase()),
+                    )
+                    .map((row) => (
+                      <tr key={row.policyId}>
+                        <th scope="row">
+                          <button
+                            disabled={locked || !can("read")}
+                            onClick={(event) => {
+                              catalogueReturn.current = event.currentTarget;
+                              void open(row.policyId);
+                            }}
+                          >
+                            {row.policyId}
+                          </button>
+                        </th>
+                        <td>
+                          <span
+                            className={
+                              row.status === "Active"
+                                ? "policy-state-active"
+                                : "policy-state-saved"
+                            }
+                          >
+                            {row.status === "Active" ? "Active" : "Saved draft"}
+                          </span>
+                        </td>
+                        <td>
+                          {row.definition.effectiveFrom}
+                          <br />
+                          through {row.definition.effectiveTo || "No end date"}
+                        </td>
+                        <td>{row.definition.rules.length}</td>
+                        <td>
+                          {row.pendingDraft
+                            ? `${row.pendingDraft.definition.rules.length} rules · saved draft`
+                            : "None"}
+                        </td>
+                      </tr>
+                    ))}
+                  {!page.policies.some((row) =>
+                    row.policyId
+                      .toLocaleLowerCase()
+                      .includes(query.trim().toLocaleLowerCase()),
+                  ) && (
+                    <tr>
+                      <td colSpan={5}>
+                        {page.policies.length
+                          ? "No policies on this page match this search."
+                          : "No policies were found."}
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+            {page.nextAfterPolicyId && (
+              <button
+                disabled={locked}
+                onClick={() => {
+                  setQuery("");
+                  void load(undefined, page);
+                }}
+              >
+                Next policy page
+              </button>
+            )}
+          </section>
+        )}
+      </div>
+      {selected && !draft && !review && (
+        <section aria-label="Policy details" className="policy-detail">
+          <div className="policy-detail-controls">
+            {selected.pendingDraft && (
+              <nav aria-label="Policy versions">
+                <button
+                  type="button"
+                  aria-current={variant === "active" ? "page" : undefined}
+                  onClick={() => setVariant("active")}
+                >
+                  Active policy
+                </button>
+                <button
+                  type="button"
+                  aria-current={variant === "pending" ? "page" : undefined}
+                  onClick={() => setVariant("pending")}
+                >
+                  Pending draft
+                </button>
+              </nav>
+            )}
+            <div className="policy-heading-actions">
               {can("save") && (
                 <button
-                  disabled={busy}
+                  disabled={locked}
                   onClick={() => edit(selected.pendingDraft ?? selected)}
                 >
                   {!group && selected.status === "Active"
                     ? "Copy to a new policy draft"
-                    : candidate
+                    : savedDraft
                       ? "Edit draft"
                       : "Draft a revision"}
                 </button>
               )}
-              {candidate && can("activate") && (
+              {savedDraft && can("activate") && (
                 <button
                   disabled={!proposed("activate")}
                   onClick={() => prepare("activate")}
                 >
-                  Review activation
+                  Activate policy…
                 </button>
               )}
               {selected.status === "Active" && can("deactivate") && (
@@ -493,162 +756,116 @@ function PolicyWorkspace({
                   disabled={!proposed("deactivate")}
                   onClick={() => prepare("deactivate")}
                 >
-                  Review deactivation
+                  Deactivate policy…
                 </button>
               )}
-            </>
-          )}
+            </div>
+          </div>
+          <PolicySummary
+            policy={
+              variant === "pending" && selected.pendingDraft
+                ? selected.pendingDraft
+                : selected
+            }
+            title={
+              variant === "pending" && selected.pendingDraft
+                ? "Pending draft"
+                : selected.status === "Active"
+                  ? "Active policy"
+                  : "Saved draft"
+            }
+          />
         </section>
       )}
-      {draft && definition && !recovery.pending && (
-        <fieldset disabled={busy}>
+      {draft && definition && !recovery.pending && !review && (
+        <fieldset className="policy-draft" disabled={locked}>
           <legend>Draft policy</legend>
           {draft.sourceId && (
             <p>Choose a new policy ID. The source policy stays active.</p>
           )}
-          <label className="form-field">
-            Policy ID
-            <input
-              value={definition.policyId}
-              readOnly={Boolean(draft.expectedStateToken)}
-              onChange={(e) =>
-                update({ ...definition, policyId: e.target.value })
-              }
-            />
-          </label>
-          <label className="form-field">
-            Effective from
-            <input
-              type="date"
-              value={definition.effectiveFrom}
-              onChange={(e) =>
-                update({ ...definition, effectiveFrom: e.target.value })
-              }
-            />
-          </label>
-          <label className="form-field">
-            Effective through
-            <input
-              type="date"
-              value={definition.effectiveTo ?? ""}
-              onChange={(e) =>
-                update({ ...definition, effectiveTo: e.target.value || null })
-              }
-            />
-          </label>
-          {advanced === null &&
-            definition.rules.map((rule, index) => (
-              <fieldset key={index}>
-                <legend>Rule {index + 1}</legend>
-                <label className="form-field">
-                  Rule ID
-                  <input
-                    value={rule.ruleId}
-                    onChange={(e) =>
-                      updateRule(index, { ruleId: e.target.value })
-                    }
-                  />
-                </label>
-                <label className="form-field">
-                  Priority
-                  <input
-                    type="number"
-                    min={0}
-                    max={10000}
-                    value={rule.priority}
-                    onChange={(e) =>
-                      updateRule(index, { priority: e.target.valueAsNumber })
-                    }
-                  />
-                </label>
-                <label className="form-field">
-                  Effect
-                  <select
-                    value={rule.effect}
-                    onChange={(e) =>
-                      updateRule(index, {
-                        effect: e.target.value as Rule["effect"],
-                      })
-                    }
-                  >
-                    <option>Allow</option>
-                    <option>Deny</option>
-                  </select>
-                </label>
-                <label className="form-field">
-                  Write actions (comma-separated)
-                  <input
-                    value={rule.actions.join(",")}
-                    onChange={(e) =>
-                      updateRule(index, {
-                        actions: e.target.value.split(",").map((s) => s.trim()),
-                      })
-                    }
-                  />
-                </label>
-                <label className="form-field">
-                  Workflow duty IDs (comma-separated)
-                  <input
-                    value={rule.workflowRoles.join(",")}
-                    onChange={(e) =>
-                      updateRule(index, {
-                        workflowRoles: e.target.value
-                          .split(",")
-                          .map((s) => s.trim()),
-                      })
-                    }
-                  />
-                </label>
-                {can("save") &&
-                Boolean(
-                  catalog.functions["metadata.dimension.list"] &&
-                    catalog.functions["metadata.member.list"],
-                ) &&
-                Object.values(rule.memberSelectors).every(
-                  (ids) => ids.length === 1,
-                ) ? (
-                  <ExactScopeSelector
-                    app={app}
-                    catalog={catalog}
-                    value={Object.fromEntries(
-                      Object.entries(rule.memberSelectors).map(([k, v]) => [
-                        k,
-                        v[0],
-                      ]),
-                    )}
-                    onChange={(scope) =>
-                      updateRule(index, {
-                        memberSelectors: Object.fromEntries(
-                          Object.entries(scope).map(([k, v]) => [k, [v]]),
-                        ),
-                      })
-                    }
-                  />
-                ) : null}
-                <p>
-                  {Object.keys(rule.memberSelectors).length === 0
-                    ? "No exact member filter."
-                    : JSON.stringify(rule.memberSelectors)}
-                </p>
-                {definition.rules.length > 1 && (
-                  <button
-                    onClick={() =>
-                      update({
-                        ...definition,
-                        rules: definition.rules.filter((_, i) => i !== index),
-                      })
-                    }
-                  >
-                    Remove rule {index + 1}
-                  </button>
-                )}
-              </fieldset>
-            ))}
+          <div className="policy-draft-identity">
+            <label className="form-field">
+              Policy ID
+              <input
+                value={definition.policyId}
+                readOnly={Boolean(draft.expectedStateToken)}
+                onChange={(e) =>
+                  update({ ...definition, policyId: e.target.value })
+                }
+              />
+            </label>
+            <label className="form-field">
+              Effective from
+              <input
+                type="date"
+                value={definition.effectiveFrom}
+                onChange={(e) =>
+                  update({ ...definition, effectiveFrom: e.target.value })
+                }
+              />
+            </label>
+            <label className="form-field">
+              Effective through
+              <input
+                type="date"
+                value={definition.effectiveTo ?? ""}
+                onChange={(e) =>
+                  update({ ...definition, effectiveTo: e.target.value || null })
+                }
+              />
+            </label>
+          </div>
+          {advanced === null && (
+            <>
+              <div ref={ruleCatalogue} hidden={ruleIndex !== null}>
+                <PlanningPolicyRuleTable
+                  rules={definition.rules}
+                  locked={locked}
+                  onOpen={(index, trigger) => {
+                    ruleReturn.current = trigger;
+                    setRuleIndex(index);
+                  }}
+                />
+              </div>
+              {ruleIndex !== null && definition.rules[ruleIndex] && (
+                <PlanningPolicyRuleEditor
+                  key={ruleIndex}
+                  app={app}
+                  catalog={catalog}
+                  rule={definition.rules[ruleIndex]}
+                  index={ruleIndex}
+                  count={definition.rules.length}
+                  update={(change) => updateRule(ruleIndex, change)}
+                  onBack={() => {
+                    restoreRuleReturn.current = true;
+                    setRuleIndex(null);
+                  }}
+                  onRemove={() => {
+                    ruleReturn.current = null;
+                    restoreRuleReturn.current = true;
+                    update({
+                      ...definition,
+                      rules: definition.rules.filter(
+                        (_, index) => index !== ruleIndex,
+                      ),
+                    });
+                    setRuleIndex(null);
+                  }}
+                  onAdvanced={() => {
+                    setReview(null);
+                    setAdvanced(JSON.stringify(definition.rules, null, 2));
+                  }}
+                />
+              )}
+            </>
+          )}
           {advanced === null ? (
             <>
               <button
                 disabled={definition.rules.length >= 500}
-                onClick={() =>
+                onClick={(event) => {
+                  ruleReturn.current = event.currentTarget;
+                  setRuleIndex(definition.rules.length);
                   update({
                     ...definition,
                     rules: [
@@ -658,8 +875,8 @@ function PolicyWorkspace({
                         ...(definition.format && { levelSelector: null }),
                       },
                     ],
-                  })
-                }
+                  });
+                }}
               >
                 Add rule
               </button>
@@ -669,7 +886,16 @@ function PolicyWorkspace({
                   setAdvanced(JSON.stringify(definition.rules, null, 2));
                 }}
               >
-                Edit full rule definitions
+                {ruleIndex !== null &&
+                definition.rules[ruleIndex] &&
+                (Object.values(
+                  definition.rules[ruleIndex].memberSelectors,
+                ).some((ids) => ids.length !== 1) ||
+                  definition.rules[ruleIndex].scenarioBound ||
+                  definition.rules[ruleIndex].periodBound ||
+                  definition.rules[ruleIndex].levelSelector)
+                  ? "Edit all rules as JSON"
+                  : "Edit full rule definitions"}
               </button>
             </>
           ) : (
@@ -706,6 +932,9 @@ function PolicyWorkspace({
                     };
                     if (value.format === undefined) delete value.format;
                     if (!validDefinition(value, app)) throw new Error();
+                    ruleReturn.current = null;
+                    restoreRuleReturn.current = true;
+                    setRuleIndex(null);
                     setAdvanced(null);
                     update(value);
                   } catch {
@@ -719,6 +948,7 @@ function PolicyWorkspace({
               </button>
               <button
                 onClick={() => {
+                  restoreRuleReturn.current = true;
                   setAdvanced(null);
                   setError("");
                 }}
@@ -727,8 +957,12 @@ function PolicyWorkspace({
               </button>
             </>
           )}
-          <button disabled={!proposed("save")} onClick={() => prepare("save")}>
-            Review draft
+          <button
+            className="primary"
+            disabled={!proposed("save")}
+            onClick={() => void submit("save")}
+          >
+            Save draft
           </button>
           <button
             onClick={() => {
@@ -745,39 +979,47 @@ function PolicyWorkspace({
       {review && (
         <section
           className="metadata-changeset-review"
-          aria-label="Policy change review"
+          aria-label="Policy change"
         >
           <h3>
-            {review.action === "save"
-              ? "Review draft"
-              : review.action === "activate"
-                ? "Activate policy"
-                : "Deactivate policy"}{" "}
+            {review.action === "activate"
+              ? "Activate policy"
+              : "Deactivate policy"}{" "}
             · {review.policyId}
           </h3>
           <p>
-            {review.action === "save"
-              ? "Saving records the draft for an activation review. Current enforcement continues."
-              : review.action === "activate"
-                ? "The reviewed saved rules will govern cube writes when activated."
-                : "Deactivation removes this policy’s restrictions on cube writes. Other access controls still apply."}
+            {review.action === "activate"
+              ? "These saved rules will govern cube writes when activated."
+              : "Deactivation removes this policy’s restrictions on cube writes. Other access controls still apply."}
           </p>
           {review.action === "deactivate" && selected?.pendingDraft && (
             <p>The pending draft will remain available as a saved policy.</p>
           )}
-          <details open>
-            <summary>Reviewed operation</summary>
+          {selected && (
+            <PolicySummary
+              title={
+                review.action === "activate"
+                  ? "Policy to activate"
+                  : "Policy to deactivate"
+              }
+              policy={
+                review.action === "activate" && selected.pendingDraft
+                  ? selected.pendingDraft
+                  : selected
+              }
+            />
+          )}
+          <details>
+            <summary>Operation details</summary>
             <pre>{JSON.stringify(review.args, null, 2)}</pre>
           </details>
           <button disabled={busy} onClick={() => void submit()}>
-            {review.action === "save"
-              ? "Save reviewed draft"
-              : review.action === "activate"
-                ? "Activate reviewed policy"
-                : "Deactivate reviewed policy"}
+            {review.action === "activate"
+              ? "Activate policy"
+              : "Deactivate policy"}
           </button>
           <button disabled={busy} onClick={() => setReview(null)}>
-            Cancel review
+            Back to policy
           </button>
         </section>
       )}

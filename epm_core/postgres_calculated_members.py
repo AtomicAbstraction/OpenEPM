@@ -6,7 +6,7 @@ import re
 
 from .calculated_member_contract import (
     FORMAT as DEFINITION_FORMAT, calculated_member_digest, canonical_calculated_member,
-    validate_calculated_member_graph)
+    validate_calculated_member_graph, CalculatedMemberPublicationError)
 from .postgres_expression_rules import PostgresExpressionRules, _ID
 from .postgres_jobs import _canonical_digest
 from .postgres_selection_preview import PostgresSelectionPreview,PREVIEW
@@ -451,7 +451,7 @@ class PostgresCalculatedMembers(PostgresExpressionRules):
                         or row["metadata_revision"]!=current_metadata
                         or _canonical_digest(row["program"])!=
                            row["program_digest"]):
-                    raise ValueError("CALCULATED_MEMBER_DEPENDENCY_UNAVAILABLE")
+                    raise CalculatedMemberPublicationError("CALCULATED_MEMBER_DEPENDENCY_UNAVAILABLE")
                 from .postgres_python_definitions import assert_source_active
                 assert_source_active(db,scope,row)
                 pending.append((dependency["definitionId"],
@@ -467,7 +467,7 @@ class PostgresCalculatedMembers(PostgresExpressionRules):
             scope.workspace_id,scope.application_id,args["ruleId"],
             STORED_FUNCTION,target["dimensionId"],target["memberId"])).fetchone()
         if conflict is not None:
-            raise ValueError("CALCULATED_MEMBER_TARGET_ALREADY_PUBLISHED")
+            raise CalculatedMemberPublicationError("CALCULATED_MEMBER_TARGET_ALREADY_PUBLISHED")
         # Publication atomically installs the immutable symbolic dependency
         # template.  Resolved member/change tokens remain execution-manifest
         # state and are deliberately not guessed during authoring.

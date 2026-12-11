@@ -39,7 +39,7 @@ COMMON = (
     'test_worker_lease_recovery_preserves_cancel_intent',
 )
 CASE_NAMES = {
-    RULE_CLASS: COMMON,
+    RULE_CLASS: (*COMMON, 'test_run_read_keeps_one_snapshot_during_concurrent_progress'),
     PYTHON_CLASS: (*COMMON, 'test_legacy_exact_and_unprovable_tail_dispositions'),
 }
 SCENARIOS = tuple(MODULE + '.' + owner + '.' + case

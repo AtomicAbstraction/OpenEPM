@@ -1,0 +1,566 @@
+/* The current decision owns the canvas; completed setup remains inspectable. */
+.import-execution-outcome {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid #526c9a;
+  background: var(--surface-soft);
+  overflow-wrap: anywhere;
+}
+.import-execution-outcome :is(p, details) {
+  margin: 0 0 8px;
+}
+.import-execution-outcome .data-field-help {
+  margin: 4px 0 0;
+}
+.data-load-journey.panel {
+  display: block;
+  padding: 16px;
+}
+.data-load-journey .section-heading-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin: 0 0 12px;
+}
+.data-load-journey .section-heading-row :is(h2, p) {
+  margin: 0 0 4px;
+}
+.data-load-journey .section-heading-row .task-state {
+  max-width: 30rem;
+  white-space: normal;
+}
+.data-load-journey .journey-steps {
+  gap: 0;
+  margin: 0 0 14px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.data-load-journey .journey-steps li {
+  flex: 1 1 180px;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: 0;
+  background: var(--surface-soft);
+  font-size: 13px;
+}
+.data-load-journey .journey-steps li.current {
+  background: #eaf1fe;
+  color: #214c9d;
+  box-shadow: inset 0 -3px #3666bb;
+}
+.data-load-journey .journey-steps li.complete {
+  background: #f1f7f4;
+}
+.data-load-journey .transfer-setup {
+  margin: 8px 0;
+  padding: 0;
+  border: 0;
+}
+.data-load-journey .data-load-layout {
+  gap: 14px;
+  align-items: start;
+}
+.data-load-journey .data-load-form {
+  padding: 14px;
+  border-radius: 5px;
+  background: #f5f7fb;
+  border-color: var(--line);
+}
+.data-load-journey .data-section-heading {
+  gap: 8px;
+  margin: 0 0 12px;
+}
+.data-load-journey .data-section-heading > span {
+  display: none;
+}
+.data-load-journey .import-review-heading {
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.import-review-heading > div {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+.data-load-journey
+  :is(
+    .data-field-help,
+    .data-section-heading p,
+    label,
+    input,
+    textarea,
+    select
+  ) {
+  font-size: 13px;
+}
+.data-load-journey textarea {
+  min-height: 112px;
+  line-height: 1.45;
+}
+.data-load-journey .import-recovery {
+  margin: 8px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  background: #f6f7fa;
+  border-radius: 4px;
+}
+.data-load-journey .import-recovery[open] {
+  border-left: 3px solid #6a7d98;
+}
+.data-load-journey .import-recovery summary {
+  min-height: 24px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.data-load-journey .import-recovery h3 {
+  margin: 8px 0;
+}
+.data-load-journey .data-load-review {
+  display: block;
+  margin-top: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+}
+.data-load-journey .kpi-strip.compact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0;
+  margin: 10px 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #f1f5fa;
+}
+.data-load-journey .kpi-strip.compact article {
+  flex: 1 1 105px;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+}
+.data-load-journey .kpi-strip.compact strong {
+  font-size: 18px;
+}
+.data-load-journey .data-review-actions {
+  padding: 10px 0;
+  margin: 6px 0;
+  border-block: 1px solid var(--line);
+  gap: 10px 16px;
+}
+.data-load-journey .data-review-actions > :last-child {
+  margin-left: auto;
+}
+.data-load-journey
+  .data-review-actions
+  button:not([aria-disabled="true"]):last-child {
+  background: #2858cc;
+  border-color: #2858cc;
+  color: #fff;
+}
+.data-load-journey .receipt-facts[hidden] {
+  display: none;
+}
+@media (max-width: 800px) {
+  .data-load-journey .journey-steps {
+    flex-wrap: nowrap;
+  }
+  .data-load-journey .journey-steps li {
+    flex: 1 1 0;
+    min-width: 0;
+    gap: 5px;
+    padding: 8px 6px;
+  }
+  .data-load-journey .journey-steps li > span {
+    flex: 0 0 25px;
+  }
+  .data-load-journey .section-heading-row {
+    flex-wrap: wrap;
+  }
+}
+
+.data-load-journey .import-inspection {
+  display: block;
+  margin: 6px 0;
+}
+.data-load-journey .import-inspection > details {
+  margin: 0;
+}
+.data-load-journey .import-inspection .import-recovery:not([open]) {
+  border: 0;
+  background: transparent;
+  padding: 4px;
+}
+
+/* Editing is the current task. Context remains visible; protocol details do
+   not occupy the route to a source field. Keep the existing readable type. */
+.import-editing .import-journey-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+  margin-bottom: 10px;
+}
+.data-load-journey.import-editing .section-heading-row {
+  flex: 1 1 23rem;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+.data-load-journey.import-editing .journey-steps {
+  flex: 0 1 22rem;
+  margin: 0;
+}
+.data-load-journey.import-editing .journey-steps li {
+  flex: 1 1 0;
+  padding: 4px 10px;
+}
+.data-load-journey .import-inspection .import-correction-workspace {
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.import-correction-workspace > section > h3,
+.import-correction-workspace > h3 {
+  margin: 0 0 4px;
+}
+.import-correction-workspace > section > p,
+.import-correction-workspace > p {
+  margin: 0 0 10px;
+}
+.import-correction-workspace fieldset {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border: 0;
+}
+.import-correction-workspace .import-prefix-context {
+  margin: 0 0 8px;
+  padding: 8px 10px;
+  background: #edf2fa;
+  border-left: 3px solid #6a7d98;
+}
+.import-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.import-recovery-actions > p {
+  flex-basis: 100%;
+  margin: 0;
+}
+.import-technical-details {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.import-technical-details dl {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  margin: 6px 0 0;
+}
+.import-technical-details dl > div {
+  min-width: 0;
+}
+.import-technical-details dt {
+  color: var(--muted);
+}
+.import-technical-details dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+
+/* Bring the reason an import cannot proceed beside its counts. The message
+   keeps the width; exact coordinates are available without a wide JSON cell. */
+.import-diagnostics {
+  margin: 12px 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  overflow: clip;
+  min-width: 0;
+}
+.import-diagnostics-heading,
+.import-diagnostics-tools,
+.import-diagnostics-pages {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 16px;
+  padding: 8px 12px;
+}
+.import-diagnostics-heading {
+  background: #eef2f8;
+  border-bottom: 1px solid var(--line);
+}
+.import-diagnostics-heading h3,
+.import-diagnostics-pages p {
+  margin: 0;
+}
+.import-diagnostics-actions,
+.import-diagnostics-tools > [role="group"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.import-diagnostics-tools button[aria-pressed="true"] {
+  color: #173f82;
+  border-color: #466ca9;
+  background: #e8f0fc;
+}
+.import-diagnostics-tools label {
+  display: grid;
+  gap: 4px;
+  flex: 1 1 210px;
+  max-width: 320px;
+}
+.import-diagnostics-tools input {
+  min-width: 0;
+  width: 100%;
+}
+.import-diagnostics > p {
+  margin: 8px 12px;
+  overflow-wrap: anywhere;
+}
+.import-diagnostics-limit {
+  border-left: 3px solid #9a6711;
+  padding-left: 10px;
+}
+.import-diagnostics .import-diagnostics-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.import-diagnostics-table :is(th, td) {
+  padding: 9px 12px;
+  text-align: left;
+  vertical-align: top;
+  border-block: 1px solid var(--line);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: 13px;
+}
+.import-diagnostics-table thead th {
+  background: #eef2f8;
+  color: var(--ink);
+}
+.import-diagnostics-table :is(th, td):first-child {
+  width: 22%;
+}
+.import-diagnostics-field {
+  display: block;
+  font-weight: 400;
+  color: var(--muted);
+}
+.import-diagnostics-table td p {
+  margin: 3px 0 5px;
+}
+.import-diagnostic-severity {
+  font-weight: 600;
+}
+.import-diagnostic-severity.error {
+  color: #a51d27;
+}
+.import-diagnostic-severity.warning {
+  color: #805300;
+}
+.import-diagnostics-table summary {
+  color: #2455ac;
+  cursor: pointer;
+}
+.import-diagnostics-table dl {
+  margin: 8px 0 0;
+}
+.import-diagnostics-table dl > div {
+  display: grid;
+  grid-template-columns: minmax(72px, 1fr) minmax(0, 3fr);
+  gap: 8px;
+}
+.import-diagnostics-table dt {
+  color: var(--muted);
+}
+.import-diagnostics-table dd {
+  margin: 0;
+}
+.import-diagnostics-pages > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+@media (max-width: 480px) {
+  .import-diagnostics-table :is(th, td) {
+    padding: 8px;
+  }
+  .import-diagnostics-table :is(th, td):first-child {
+    width: 28%;
+  }
+  .import-diagnostics-table dl > div {
+    display: block;
+  }
+  .import-diagnostics-table dd {
+    margin-bottom: 6px;
+  }
+}
+
+.data-load-journey .receipt-facts {
+  margin: 10px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: #f1f5fa;
+  font-size: 13px;
+}
+.data-load-journey .receipt-facts dt {
+  font-size: inherit;
+  color: var(--muted);
+}
+
+/* Keep the confirmed source, target, scope and handling visible in the same
+   disclosure that opens their original controls. Completed setup has one home. */
+.data-load-journey .transfer-setup.import-context-disclosure {
+  margin: 0 0 6px;
+  padding: 8px 10px;
+  background: #f2f5fa;
+  border: 1px solid var(--line);
+}
+.import-context-disclosure > summary {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.import-context-disclosure > summary::before {
+  content: "▸";
+}
+.import-context-disclosure[open] > summary::before {
+  content: "▾";
+}
+.import-context-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.import-context {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  min-width: 0;
+}
+.import-context > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.import-context-label {
+  margin-right: 6px;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--muted);
+}
+.import-context-value {
+  font-weight: 600;
+}
+.import-context-value > span {
+  display: block;
+  font-weight: 400;
+}
+.import-context-target {
+  flex: 1;
+}
+.import-context-target > .import-context-value,
+.import-context-handling > .import-context-value {
+  display: block;
+}
+@media (max-width: 800px) {
+  .import-context {
+    display: grid;
+    gap: 6px;
+  }
+  .import-context > span {
+    display: grid;
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .import-context-value {
+    min-width: 0;
+  }
+}
+
+.import-editing .import-context {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 6px 20px;
+}
+.import-editing .import-context > span {
+  display: block;
+}
+.import-editing .import-context-value,
+.import-editing .import-context-value > span,
+.import-editing .import-context-target > .import-context-value,
+.import-editing .import-context-handling > .import-context-value {
+  display: inline;
+}
+.import-editing .import-context-value > span::before {
+  content: " · ";
+}
+@media (max-width: 800px) {
+  .import-editing .import-context {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .import-editing .import-context > span {
+    display: grid;
+    grid-template-columns: 72px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .data-load-journey.import-editing .journey-steps {
+    flex-basis: 100%;
+  }
+}
+
+.import-correction-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.import-correction-toolbar p {
+  margin: 0;
+  font-weight: 600;
+}
+.import-correction-navigation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px;
+}
+.import-correction-navigation label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.import-correction-navigation input {
+  width: 9em;
+}
+.data-load-journey
+  .import-correction-editor
+  textarea:not(.source-record-field-input, .source-record-value-input) {
+  min-height: 220px;
+  max-height: 65vh;
+  resize: vertical;
+  font-family: var(--font-mono, monospace);
+  overflow-wrap: anywhere;
+}

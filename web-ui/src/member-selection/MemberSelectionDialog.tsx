@@ -1,6 +1,20 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ApiError, readProgram } from "../api";
 import {
+  ParameterFields,
+  definitionParameterSchema,
+  parameterInputError,
+} from "../ParameterFields";
+import { parseParameterJson } from "../exact-parameters";
+import {
+  checkedMemberListDetail,
   collectMemberLists,
   memberListParameters,
   memberListReadInvalidatesCatalogue,
@@ -11,6 +25,7 @@ import {
   type MetadataHierarchy,
 } from "../metadata-hierarchies";
 import type { ApplicationCatalog, ApplicationSummary } from "../types";
+import { useWorkspaceDialog } from "../workspace-interaction";
 import {
   canonicalCubeSelector,
   explicitMemberIds,
@@ -33,7 +48,7 @@ import {
   type NativeScope,
   type NativeSelectionPage,
 } from "./native-selection";
-import { selectorSummary } from "./selection-summary";
+import { selectorSummary, selectionParameterLabel } from "./selection-summary";
 import "./member-selection.css";
 
 export type SelectableMember = {
@@ -59,7 +74,7 @@ type MemberListParameter = {
   dimensionId?: string;
 };
 function description(member: SelectableMember) {
-  return member.short_description?.trim() || "No description";
+  return member.short_description?.trim() || "";
 }
 
 export function MemberSelectionDialog({
@@ -85,9 +100,15 @@ export function MemberSelectionDialog({
     cardinality,
     capability,
   } = request;
-  const canReadHierarchies = Boolean(
-    catalog.functions["metadata.hierarchy.list"],
-  );
+  const listOnly =
+    capability.allowNamedMemberList &&
+    !capability.allowExplicitMembers &&
+    capability.allowNativeBrowse === false &&
+    !capability.allowHierarchySelector &&
+    !capability.allowAttributeSelector &&
+    !capability.allowInlineExpression;
+  const canReadHierarchies =
+    !listOnly && Boolean(catalog.functions["metadata.hierarchy.list"]);
   const canReadMemberLists = Boolean(
     catalog.functions["metadata.member_list.list"],
   );
@@ -150,9 +171,26 @@ export function MemberSelectionDialog({
   } | null>(discoveryRequired ? null : { key: context, ready: true });
   const contextReady = discovery?.key === context && discovery.ready;
   const contextLoading = discovery?.key !== context;
-  const [source, setSource] = useState<Source>("hierarchy");
+  const [source, setSource] = useState<Source>(
+    listOnly ? "lists" : "hierarchy",
+  );
+  const [listSearch, setListSearch] = useState("");
+  const [listVisibleCount, setListVisibleCount] = useState(100);
   const [search, setSearch] = useState("");
-  const [draft, setDraft] = useState(() => ({
+  const [searchVisibleCount, setSearchVisibleCount] = useState(100);
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const [searchRead, setSearchRead] = useState<{
+    key: string;
+    status: "loading" | "complete" | "failed";
+  } | null>(null);
+  const [draft, setDraft] = useState<{
+    selector: CubeSelector | null;
+    add: Set<string>;
+    remove: Set<string>;
+    message: string;
+    error: string;
+    parameterInput?: { listId: string; text: string; error: string | null };
+  }>(() => ({
     selector: request.initial ? canonicalCubeSelector(request.initial) : null,
     add: new Set<string>(),
     remove: new Set<string>(),
@@ -185,9 +223,7 @@ export function MemberSelectionDialog({
   const [selectedList, setSelectedList] = useState<MemberListSummary | null>(
     null,
   );
-  const [listParameters, setListParameters] = useState<
-    Record<string, SelectionParameterValue>
-  >({});
+  const [listParameterText, setListParameterText] = useState("{}");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [nativeRows, setNativeRows] = useState<Map<string, NativeMember>>(
@@ -202,6 +238,7 @@ export function MemberSelectionDialog({
   }
   const closeButton = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const titleId = useId();
   const nativeAvailable =
     Boolean(catalog.functions["metadata.member.select"]) &&
     capability.allowNativeBrowse !== false;
@@ -274,10 +311,16 @@ export function MemberSelectionDialog({
   const checkingSelectedMembers =
     unverifiedMemberIds.length > 0 && nativeAvailable && !currentVerification;
   const multiple = cardinality.kind !== "exactly-one";
+  const directSingleSelection = !multiple && capability.allowExplicitMembers;
   const dynamic = draftSelector !== null && selectedMemberIds.length === 0;
   const selectedIdSet = new Set(selectedMemberIds);
   const canCheckMembers = multiple && capability.allowExplicitMembers;
   const revisionCurrent = catalog.revisions.metadata === metadataRevision;
+  const searchComplete =
+    !nativeAvailable ||
+    (searchRead?.key === context && searchRead.status === "complete");
+  const searchFailed =
+    searchRead?.key === context && searchRead.status === "failed";
   const canTransfer = contextReady && revisionCurrent && !busy && !replacement;
   const canChooseSource = canTransfer && !hierarchyLoading;
   const explicitMaximum = multiple
@@ -300,6 +343,10 @@ export function MemberSelectionDialog({
         ? "Checking the selection context…"
         : "Reopen the picker to confirm the selection context."
       : invalidSelection ||
+        (draftSelector?.kind === "member_list" &&
+        draft.parameterInput?.listId === draftSelector.listId
+          ? draft.parameterInput.error
+          : null) ||
         (draftSelector?.kind === "member_list" &&
         canReadMemberLists &&
         !memberLists.some((item) => item.listId === draftSelector.listId)
@@ -339,27 +386,35 @@ export function MemberSelectionDialog({
   const selectionSummary = draftSelector
     ? selectorSummary(draftSelector, labels)
     : "No selection";
+  const selectedListLabel =
+    draftSelector?.kind === "member_list"
+      ? selectorSummary({ ...draftSelector, parameters: {} }, labels)
+      : null;
+  const selectedListInputCount =
+    draftSelector?.kind === "member_list"
+      ? Object.keys(draftSelector.parameters).length
+      : 0;
+  const footerSummary = selectedListLabel
+    ? `${selectedListLabel}${selectedListInputCount ? ` · ${selectedListInputCount} ${selectedListInputCount === 1 ? "input" : "inputs"}` : ""}`
+    : selectionSummary;
   const exclusionSummary = preservedExclude
     ? selectorSummary(preservedExclude, labels)
     : null;
 
-  useLayoutEffect(() => {
-    const dialog = dialogRef.current;
-    const previousFocus =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    dialog?.showModal();
+  const interactionBlocked = useWorkspaceDialog(dialogRef, () => {
     closeButton.current?.focus();
+  });
+  useLayoutEffect(() => {
     return () => {
       pendingRead.current?.abort();
-      if (dialog?.open) dialog.close();
-      previousFocus?.focus({ preventScroll: true });
     };
   }, []);
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
     const active = document.activeElement;
+    // A parameter picker can be a second native modal. Its focus belongs to it.
+    const activeDialog = active?.closest("dialog[open]");
+    if (activeDialog && activeDialog !== dialog) return;
     if (dialog && (!dialog.contains(active) || active?.matches(":disabled")))
       closeButton.current?.focus({ preventScroll: true });
   });
@@ -377,6 +432,8 @@ export function MemberSelectionDialog({
       setScope(null);
       setHierarchyRead(null);
       setMemberVerification(null);
+      setSearchRead(null);
+      setSearchVisibleCount(100);
       setTree([]);
       setTreeCursor(null);
       setNativeRows(new Map());
@@ -385,6 +442,9 @@ export function MemberSelectionDialog({
       setSelectedList(null);
       setMemberLists([]);
       setMemberListError("");
+      setListSearch("");
+      setListVisibleCount(100);
+      if (listOnly) setSource("lists");
       pendingRead.current?.abort();
       setReplacement(null);
       setReviewChecks(false);
@@ -611,6 +671,53 @@ export function MemberSelectionDialog({
     verificationKey,
   ]);
 
+  // Search covers the whole authorized dimension. A few loaded hierarchy
+  // placements do not form a complete search index. Keep this optional full
+  // read out of the dialog's initial path.
+  useEffect(() => {
+    if (
+      source !== "search" ||
+      !nativeAvailable ||
+      !contextReady ||
+      !revisionCurrent ||
+      hierarchyLoading ||
+      searchComplete
+    )
+      return;
+    const controller = new AbortController();
+    const current = () =>
+      !controller.signal.aborted && contextRef.current === context;
+    setSearchRead({ key: context, status: "loading" });
+    void collectSelectionRows(
+      app,
+      dimensionId,
+      selectionRevisions,
+      navigation("all", null),
+      100_000,
+      controller.signal,
+      { expectedContextToken: expectedContextToken() },
+    )
+      .then((result) => {
+        if (!current()) return;
+        if (result.selectionContextToken)
+          rememberContext(result.selectionContextToken);
+        rememberRows(result.rows);
+        setSearchRead({ key: context, status: "complete" });
+      })
+      .catch(() => {
+        if (current()) setSearchRead({ key: context, status: "failed" });
+      });
+    return () => controller.abort();
+  }, [
+    source,
+    context,
+    nativeAvailable,
+    contextReady,
+    revisionCurrent,
+    hierarchyLoading,
+    searchAttempt,
+  ]);
+
   function cancelRead() {
     pendingRead.current?.abort();
     ++epoch.current;
@@ -775,9 +882,11 @@ export function MemberSelectionDialog({
           ? { kind: "members", memberIds: [...next] }
           : { kind: "member", memberId: memberIds[0] },
         add: new Set([...current.add].filter((id) => !next.has(id))),
-        message: convert
-          ? `Converted to ${next.size} explicit members.`
-          : `Added ${next.size - previousIds.length} of ${memberIds.length} members.`,
+        message: !multiple
+          ? `${memberById.get(memberIds[0])?.name ?? memberIds[0]} selected.`
+          : convert
+            ? `Converted to ${next.size} explicit members.`
+            : `Added ${next.size - previousIds.length} of ${memberIds.length} members.`,
         error: "",
       };
     });
@@ -880,53 +989,76 @@ export function MemberSelectionDialog({
     });
   }
 
-  function listParameterError(item: MemberListSummary) {
+  function listParameterError(
+    item: MemberListSummary,
+    text = listParameterText,
+  ) {
+    const validation = parameterInputError(
+      text,
+      definitionParameterSchema(memberListParameters(item), item.dimensionId),
+    );
+    if (validation) return validation;
+    const parameters = parseParameterJson(text) as Record<
+      string,
+      SelectionParameterValue
+    >;
     for (const parameter of parameterDeclarations(item)) {
-      if (parameter.type === "MemberList")
-        return `${parameter.name} requires a nested member-list value, which this selector does not yet support.`;
-      if (
-        parameter.required &&
-        (listParameters[parameter.name] === undefined ||
-          listParameters[parameter.name] === "")
-      )
+      if (parameter.required && parameters[parameter.name] === "")
         return `Provide ${parameter.name}.`;
     }
     return null;
   }
 
-  function setListParameter(
-    name: string,
-    value: SelectionParameterValue | undefined,
-  ) {
+  function changeListParameters(value: string) {
     cancelRead();
-    setListParameters((current) => {
-      const next = { ...current };
-      if (value === undefined) delete next[name];
-      else next[name] = value;
-      return next;
-    });
+    setListParameterText(value);
     setEvaluatedList(null);
+    setError("");
+    if (selectedList) {
+      const validation = listParameterError(selectedList, value);
+      setDraft((current) => {
+        if (
+          current.selector?.kind !== "member_list" ||
+          current.selector.listId !== selectedList.listId
+        )
+          return current;
+        return {
+          ...current,
+          selector: validation
+            ? current.selector
+            : canonicalCubeSelector({
+                ...current.selector,
+                parameters: parseParameterJson(value),
+              }),
+          parameterInput: {
+            listId: selectedList.listId,
+            text: value,
+            error: validation,
+          },
+          message: validation
+            ? "Correct the list inputs before applying."
+            : "List inputs updated. Apply selection to use them.",
+        };
+      });
+    }
   }
 
   async function exactMemberList(item: MemberListSummary, signal: AbortSignal) {
     let exact = item;
     if (catalog.functions["metadata.member_list.read"]) {
-      exact = await readProgram<MemberListSummary>(
-        app,
-        "metadata.member_list.read",
-        { listId: item.listId },
-        signal,
+      exact = checkedMemberListDetail(
+        await readProgram<MemberListSummary>(
+          app,
+          "metadata.member_list.read",
+          { listId: item.listId },
+          signal,
+        ),
+        item,
+        { metadata: metadataRevision, policy: catalog.revisions.policy },
       );
-      if (
-        exact.listId !== item.listId ||
-        exact.dimensionId !== dimensionId ||
-        exact.stateToken !== item.stateToken ||
-        exact.canonicalDigest !== item.canonicalDigest ||
-        exact.currentMetadataRevision !== metadataRevision ||
-        exact.policyRevision !== catalog.revisions.policy
-      )
+      if (exact.dimensionId !== dimensionId)
         throw new Error(
-          "The selected member list changed while it was opening.",
+          "The selected member list belongs to a different dimension.",
         );
     } else if (!item.definition) {
       throw new Error(
@@ -974,14 +1106,44 @@ export function MemberSelectionDialog({
     setError("");
     setSelectedList(null);
     setEvaluatedList(null);
-    setListParameters({});
+    setListParameterText("{}");
     choose("");
     try {
       const exact = await exactMemberList(item, read.signal);
       if (!read.current()) return;
       setSelectedList(exact);
-      if (!parameterDeclarations(exact).length && canEvaluateLists) {
-        const result = await evaluateMemberList(exact, {}, read.signal);
+      const parameters =
+        draftSelector?.kind === "member_list" &&
+        draftSelector.listId === exact.listId
+          ? draftSelector.parameters
+          : {};
+      const text =
+        draft.parameterInput?.listId === exact.listId &&
+        draftSelector?.kind === "member_list" &&
+        draftSelector.listId === exact.listId
+          ? draft.parameterInput.text
+          : JSON.stringify(parameters);
+      setListParameterText(text);
+      if (listOnly) {
+        setDraft({
+          selector: canonicalCubeSelector({
+            kind: "member_list",
+            listId: exact.listId,
+            parameters,
+          }),
+          add: new Set(),
+          remove: new Set(),
+          message: "",
+          error: "",
+          parameterInput: {
+            listId: exact.listId,
+            text,
+            error: listParameterError(exact, text),
+          },
+        });
+      }
+      if (canEvaluateLists && !listParameterError(exact, text)) {
+        const result = await evaluateMemberList(exact, parameters, read.signal);
         if (read.current()) setEvaluatedList(result);
       }
     } catch (reason) {
@@ -1009,7 +1171,10 @@ export function MemberSelectionDialog({
     try {
       const result = await evaluateMemberList(
         selectedList,
-        listParameters,
+        parseParameterJson(listParameterText) as Record<
+          string,
+          SelectionParameterValue
+        >,
         read.signal,
       );
       if (read.current()) setEvaluatedList(result);
@@ -1028,7 +1193,7 @@ export function MemberSelectionDialog({
       setMemberLists([]);
       setSelectedList(null);
       setEvaluatedList(null);
-      setListParameters({});
+      setListParameterText("{}");
       setMemberListError(
         "Close and reopen the picker to check current saved selections.",
       );
@@ -1161,7 +1326,7 @@ export function MemberSelectionDialog({
       canonicalCubeSelector({
         kind: "member_list",
         listId: selectedList.listId,
-        parameters: listParameters,
+        parameters: parseParameterJson(listParameterText),
       }),
     );
   }
@@ -1175,6 +1340,18 @@ export function MemberSelectionDialog({
     const member = memberById.get(id);
     return member ? [member] : [];
   });
+  const listFilter = listSearch.trim().toLocaleLowerCase();
+  const matchingLists = memberLists.filter((item) =>
+    [item.name, item.listId].some((value) =>
+      value.toLocaleLowerCase().includes(listFilter),
+    ),
+  );
+  const listNameCounts = new Map<string, number>();
+  for (const item of memberLists)
+    listNameCounts.set(item.name, (listNameCounts.get(item.name) ?? 0) + 1);
+  const repeatedListNames = new Set(
+    [...listNameCounts].filter(([, count]) => count > 1).map(([name]) => name),
+  );
   const filter = search.trim().toLocaleLowerCase();
   const availableRows = activeMembers.filter((member) =>
     [member.member_id, member.name, member.short_description ?? ""].some(
@@ -1222,7 +1399,9 @@ export function MemberSelectionDialog({
       treeChildren.get(key)?.forEach(includeVisibleBranch);
   }
   if (source === "search")
-    availableRows.forEach((row) => visibleIds.add(row.member_id));
+    availableRows
+      .slice(0, searchVisibleCount)
+      .forEach((row) => visibleIds.add(row.member_id));
   else if (source === "lists")
     evaluatedMembers.forEach((row) => visibleIds.add(row.member_id));
   else if (preview)
@@ -1255,15 +1434,21 @@ export function MemberSelectionDialog({
   ) {
     const needsIdentity =
       ambiguousMemberNames.has(name) || (placementCounts.get(id) ?? 0) > 1;
+    const details = [
+      id !== name || needsIdentity ? id : "",
+      detail?.trim(),
+      needsIdentity && pathLabel ? `placement ${pathLabel}` : "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
     const label = (
       <>
         <strong>{name}</strong>
-        {detail && <small>{detail}</small>}
-        {needsIdentity && (
-          <small>
-            Member {id}
-            {pathLabel ? ` · placement ${pathLabel}` : ""}
-          </small>
+        {details && (
+          <>
+            {" "}
+            <small>{details}</small>
+          </>
         )}
       </>
     );
@@ -1271,21 +1456,37 @@ export function MemberSelectionDialog({
       return (
         <button
           type="button"
-          aria-pressed={focused}
+          aria-pressed={directSingleSelection ? selectedIdSet.has(id) : focused}
           aria-label={
             needsIdentity
               ? `Choose ${name} (${id})${pathLabel ? ` · ${pathLabel}` : ""}`
               : undefined
           }
-          className={`member-source-choice${focused ? " selected" : ""}`}
+          className={`member-source-choice${(directSingleSelection ? selectedIdSet.has(id) : focused) ? " selected" : ""}`}
           disabled={!canChooseSource}
-          onClick={focus}
+          onClick={() => {
+            focus();
+            if (directSingleSelection && canChooseSource) addMembers([id]);
+          }}
           onDoubleClick={() => {
-            if (canChooseSource && capability.allowExplicitMembers)
+            if (
+              !directSingleSelection &&
+              canChooseSource &&
+              capability.allowExplicitMembers
+            )
               addMembers([id]);
           }}
         >
-          {label}
+          {directSingleSelection ? (
+            <>
+              <span className="member-single-check" aria-hidden="true">
+                {selectedIdSet.has(id) ? "✓" : ""}
+              </span>
+              <span className="member-source-label">{label}</span>
+            </>
+          ) : (
+            label
+          )}
         </button>
       );
     const alreadySelected = selectedIdSet.has(id);
@@ -1390,9 +1591,10 @@ export function MemberSelectionDialog({
 
   return (
     <dialog
-      className="member-selection-backdrop"
-      aria-labelledby="member-selection-title"
+      className={`member-selection-backdrop${directSingleSelection ? " member-single-backdrop" : listOnly ? " member-list-backdrop" : ""}`}
+      aria-labelledby={titleId}
       ref={dialogRef}
+      inert={interactionBlocked || undefined}
       onCancel={(event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -1424,16 +1626,31 @@ export function MemberSelectionDialog({
         }
       }}
     >
-      <section className="member-selection-dialog">
+      <section
+        className={`member-selection-dialog${directSingleSelection ? " member-single" : ""}${listOnly ? " member-list-only" : ""}`}
+      >
         <header>
           <div>
-            <small>MEMBER SELECTION · {dimensionName}</small>
-            <h2 id="member-selection-title">{dialogTitle}</h2>
-            <p>
-              {canCheckMembers
-                ? "Check members, then use the arrow to add them to the selected set."
-                : "Browse the hierarchy, use native selections, or choose a saved business list."}
-            </p>
+            <small>
+              {listOnly ? "MEMBER LIST" : "MEMBER SELECTION"} · {dimensionName}
+            </small>
+            <h2 id={titleId}>{dialogTitle}</h2>
+            {!directSingleSelection && (
+              <p>
+                {listOnly
+                  ? "Choose a saved list and provide its inputs."
+                  : source === "lists"
+                    ? selectedList &&
+                      draftSelector?.kind === "member_list" &&
+                      draftSelector.listId === selectedList.listId &&
+                      parameterDeclarations(selectedList).length > 0
+                      ? "Edit the list inputs, then apply your selection."
+                      : "Choose a saved list, or choose individual members from its results."
+                    : canCheckMembers
+                      ? "Check members, then use the arrow to add them to the selected set."
+                      : "Browse the hierarchy, use native selections, or choose a saved business list."}
+              </p>
+            )}
           </div>
           <button
             ref={closeButton}
@@ -1461,77 +1678,84 @@ export function MemberSelectionDialog({
               className="member-source-pane"
               aria-label={`Available ${dimensionName} members`}
             >
-              <nav aria-label="Member sources">
-                {(["hierarchy", "lists", "search"] as Source[]).map((item) => (
-                  <button
-                    type="button"
-                    key={item}
-                    className={source === item ? "active" : ""}
-                    aria-pressed={source === item}
-                    onClick={() => {
-                      if (source === item) return;
-                      cancelRead();
-                      setSource(item);
-                      setReplacement(null);
-                      setPreview(null);
-                      choose("");
-                    }}
-                  >
-                    {item === "hierarchy"
-                      ? "Hierarchy"
-                      : item === "lists"
-                        ? "Member lists"
-                        : "Search"}
-                  </button>
-                ))}
-              </nav>
-              {canCheckMembers && (
-                <div className="member-check-toolbar">
-                  <span>
-                    {checkedMembers.size} checked
-                    {hiddenChecks ? ` · ${hiddenChecks} outside this view` : ""}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={!hasCheckedMembers}
-                    aria-expanded={reviewChecks}
-                    onClick={() => setReviewChecks((value) => !value)}
-                  >
-                    Review checks
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!hasCheckedMembers || !canTransfer}
-                    onClick={() => {
-                      setDraft((current) => ({
-                        ...current,
-                        add: new Set(),
-                        error: "",
-                      }));
-                      setReviewChecks(false);
-                    }}
-                  >
-                    Clear checks
-                  </button>
-                  {reviewChecks && hasCheckedMembers && (
-                    <ul>
-                      {[...checkedMembers].map((id) => (
-                        <li key={id}>
-                          <button
-                            type="button"
-                            disabled={!canTransfer}
-                            onClick={() => toggleCheck("add", id, false)}
-                          >
-                            Uncheck{" "}
-                            {memberById.get(id)?.name ?? "unavailable member"} (
-                            {id})
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
+              {!listOnly && (
+                <nav aria-label="Member sources">
+                  {(["hierarchy", "lists", "search"] as Source[]).map(
+                    (item) => (
+                      <button
+                        type="button"
+                        key={item}
+                        className={source === item ? "active" : ""}
+                        aria-pressed={source === item}
+                        onClick={() => {
+                          if (source === item) return;
+                          cancelRead();
+                          setSource(item);
+                          setReplacement(null);
+                          setPreview(null);
+                          choose("");
+                        }}
+                      >
+                        {item === "hierarchy"
+                          ? "Hierarchy"
+                          : item === "lists"
+                            ? "Member lists"
+                            : "Search"}
+                      </button>
+                    ),
                   )}
-                </div>
+                </nav>
               )}
+              {canCheckMembers &&
+                (source !== "lists" || checkedMembers.size > 0) && (
+                  <div className="member-check-toolbar">
+                    <span>
+                      {checkedMembers.size} checked
+                      {hiddenChecks
+                        ? ` · ${hiddenChecks} outside this view`
+                        : ""}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={!hasCheckedMembers}
+                      aria-expanded={reviewChecks}
+                      onClick={() => setReviewChecks((value) => !value)}
+                    >
+                      Review checks
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasCheckedMembers || !canTransfer}
+                      onClick={() => {
+                        setDraft((current) => ({
+                          ...current,
+                          add: new Set(),
+                          error: "",
+                        }));
+                        setReviewChecks(false);
+                      }}
+                    >
+                      Clear checks
+                    </button>
+                    {reviewChecks && hasCheckedMembers && (
+                      <ul>
+                        {[...checkedMembers].map((id) => (
+                          <li key={id}>
+                            <button
+                              type="button"
+                              disabled={!canTransfer}
+                              onClick={() => toggleCheck("add", id, false)}
+                            >
+                              Uncheck{" "}
+                              {memberById.get(id)?.name ?? "unavailable member"}{" "}
+                              ({id})
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               {canCheckMembers && eligibleResultIds.length > 0 && !dynamic && (
                 <button
                   type="button"
@@ -1772,23 +1996,56 @@ export function MemberSelectionDialog({
               )}
               {source === "lists" && contextReady && (
                 <div className="member-list-source">
-                  {memberLists.map((item) => (
+                  <label className="member-list-search">
+                    Find a member list
+                    <input
+                      value={listSearch}
+                      onChange={(event) => {
+                        setListSearch(event.target.value);
+                        setListVisibleCount(100);
+                      }}
+                    />
+                  </label>
+                  <div className="member-list-choices">
+                    {matchingLists.slice(0, listVisibleCount).map((item) => (
+                      <button
+                        type="button"
+                        key={item.listId}
+                        className={
+                          selectedList?.listId === item.listId ? "selected" : ""
+                        }
+                        onClick={() => void openMemberList(item)}
+                      >
+                        <strong>{item.name}</strong>{" "}
+                        {repeatedListNames.has(item.name) && (
+                          <small>{item.listId} </small>
+                        )}
+                        <small>
+                          {memberListParameters(item).length
+                            ? parameterDeclarations(item).some(
+                                (parameter) => parameter.required,
+                              )
+                              ? "Parameters required"
+                              : "Optional inputs"
+                            : "Saved member list"}
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                  {matchingLists.length > listVisibleCount && (
                     <button
                       type="button"
-                      key={item.listId}
-                      className={
-                        selectedList?.listId === item.listId ? "selected" : ""
+                      onClick={() =>
+                        setListVisibleCount((count) => count + 100)
                       }
-                      onClick={() => void openMemberList(item)}
                     >
-                      <strong>{item.name}</strong>
-                      <small>
-                        {memberListParameters(item).length
-                          ? "Parameters required"
-                          : "Governed saved member list"}
-                      </small>
+                      Show more lists ({listVisibleCount} of{" "}
+                      {matchingLists.length})
                     </button>
-                  ))}
+                  )}
+                  {!matchingLists.length && memberLists.length > 0 && (
+                    <p>No member lists match this search.</p>
+                  )}
                   {memberListError ? (
                     <p role="status">{memberListError}</p>
                   ) : (
@@ -1801,55 +2058,29 @@ export function MemberSelectionDialog({
                   )}
                   {selectedList &&
                     parameterDeclarations(selectedList).length > 0 && (
-                      <fieldset className="member-list-parameters">
-                        <legend>{selectedList.name} parameters</legend>
-                        {parameterDeclarations(selectedList).map(
-                          (parameter) => (
-                            <label key={parameter.name}>
-                              <span>
-                                {parameter.name}
-                                {parameter.required ? " · required" : ""}
-                              </span>
-                              {parameter.type === "Boolean" ? (
-                                <select
-                                  value={String(
-                                    listParameters[parameter.name] ?? "",
-                                  )}
-                                  onChange={(event) =>
-                                    setListParameter(
-                                      parameter.name,
-                                      event.target.value
-                                        ? event.target.value === "true"
-                                        : undefined,
-                                    )
-                                  }
-                                >
-                                  <option value="">Choose</option>
-                                  <option value="true">True</option>
-                                  <option value="false">False</option>
-                                </select>
-                              ) : (
-                                <input
-                                  value={String(
-                                    listParameters[parameter.name] ?? "",
-                                  )}
-                                  disabled={parameter.type === "MemberList"}
-                                  placeholder={
-                                    parameter.dimensionId
-                                      ? `${parameter.dimensionId} member`
-                                      : parameter.type
-                                  }
-                                  onChange={(event) =>
-                                    setListParameter(
-                                      parameter.name,
-                                      event.target.value,
-                                    )
-                                  }
-                                />
-                              )}
-                            </label>
-                          ),
-                        )}
+                      <section
+                        className="member-list-parameters"
+                        aria-label={`${selectedList.name} parameters`}
+                      >
+                        <ParameterFields
+                          label="List inputs"
+                          advancedLabel="Member-list selection parameters"
+                          value={listParameterText}
+                          schema={definitionParameterSchema(
+                            memberListParameters(selectedList),
+                            selectedList.dimensionId,
+                          )}
+                          memberContext={{
+                            app,
+                            catalog,
+                            ownerKey: JSON.stringify([
+                              selectedList.listId,
+                              selectedList.stateToken,
+                              selectedList.canonicalDigest,
+                            ]),
+                          }}
+                          onChange={changeListParameters}
+                        />
                         <div>
                           {Boolean(
                             catalog.functions["metadata.member_list.evaluate"],
@@ -1862,32 +2093,45 @@ export function MemberSelectionDialog({
                               Preview members
                             </button>
                           )}
-                          {capability.allowNamedMemberList && (
-                            <button
-                              type="button"
-                              disabled={Boolean(
-                                listParameterError(selectedList),
-                              )}
-                              onClick={useSelectedMemberList}
-                            >
-                              Use dynamic member list
-                            </button>
-                          )}
+                          {!listOnly &&
+                            capability.allowNamedMemberList &&
+                            !(
+                              draftSelector?.kind === "member_list" &&
+                              draftSelector.listId === selectedList.listId
+                            ) && (
+                              <button
+                                type="button"
+                                disabled={
+                                  !canTransfer ||
+                                  Boolean(listParameterError(selectedList))
+                                }
+                                onClick={useSelectedMemberList}
+                              >
+                                Use dynamic member list
+                              </button>
+                            )}
                         </div>
-                      </fieldset>
+                      </section>
                     )}
-                  {selectedList &&
+                  {!listOnly &&
+                    selectedList &&
                     parameterDeclarations(selectedList).length === 0 &&
+                    !(
+                      draftSelector?.kind === "member_list" &&
+                      draftSelector.listId === selectedList.listId
+                    ) &&
                     capability.allowNamedMemberList && (
                       <button
                         type="button"
                         className="member-use-symbolic"
+                        disabled={!canTransfer}
                         onClick={useSelectedMemberList}
                       >
                         Use {selectedList.name} dynamically
                       </button>
                     )}
-                  {evaluatedList &&
+                  {!listOnly &&
+                    evaluatedList &&
                     evaluatedMembers.length !==
                       evaluatedList.memberIds.length && (
                       <p role="status">
@@ -1898,11 +2142,15 @@ export function MemberSelectionDialog({
                   {evaluatedList && (
                     <div className="member-list-results">
                       <strong>
-                        {evaluatedList.memberIds.length} available members
+                        {evaluatedList.memberIds.length} available{" "}
+                        {evaluatedList.memberIds.length === 1
+                          ? "member"
+                          : "members"}
                       </strong>
-                      {evaluatedMembers.map((member) =>
-                        renderFlat(member.member_id, member.name),
-                      )}
+                      {!listOnly &&
+                        evaluatedMembers.map((member) =>
+                          renderFlat(member.member_id, member.name),
+                        )}
                     </div>
                   )}
                 </div>
@@ -1914,228 +2162,289 @@ export function MemberSelectionDialog({
                     <input
                       autoFocus
                       value={search}
-                      onChange={(event) => setSearch(event.target.value)}
+                      onChange={(event) => {
+                        setSearch(event.target.value);
+                        setSearchVisibleCount(100);
+                      }}
                       placeholder="Name, code or description"
                     />
                   </label>
+                  {!searchComplete &&
+                    (searchFailed ? (
+                      <div role="status">
+                        <p>
+                          Search could not read all members. Results below cover
+                          only loaded members.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setSearchAttempt((value) => value + 1)}
+                        >
+                          Retry member search
+                        </button>
+                      </div>
+                    ) : (
+                      <p role="status">
+                        Reading members for search… Results below cover only
+                        loaded members.
+                      </p>
+                    ))}
                   <div className="member-flat-source">
-                    {!availableRows.length && (
+                    {searchComplete && !availableRows.length && (
                       <p>No members match this search.</p>
                     )}
-                    {availableRows.map((member) =>
-                      renderFlat(
-                        member.member_id,
-                        member.name,
-                        description(member),
-                      ),
+                    {availableRows
+                      .slice(0, searchVisibleCount)
+                      .map((member) =>
+                        renderFlat(
+                          member.member_id,
+                          member.name,
+                          description(member),
+                        ),
+                      )}
+                    {availableRows.length > searchVisibleCount && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSearchVisibleCount((count) => count + 100)
+                        }
+                      >
+                        Show more matches ({searchVisibleCount} of{" "}
+                        {availableRows.length}
+                        {searchComplete ? "" : " loaded"})
+                      </button>
                     )}
                   </div>
                 </>
               )}
             </section>
-            <div
-              className="member-transfer"
-              role="group"
-              aria-label="Selection transfer"
-            >
-              <button
-                type="button"
-                onClick={() =>
-                  addMembers(multiple ? [...checkedMembers] : [sourceMemberId])
-                }
-                disabled={
-                  !canChooseSource ||
-                  !capability.allowExplicitMembers ||
-                  dynamic ||
-                  (multiple ? !hasCheckedMembers : !sourceMemberId)
-                }
-                aria-label={transferLabel}
-                title={transferLabel}
+            {!directSingleSelection && !listOnly && (
+              <div
+                className="member-transfer"
+                role="group"
+                aria-label="Selection transfer"
               >
-                →
-                {multiple && hasCheckedMembers && (
-                  <small>{checkedMembers.size}</small>
-                )}
-              </button>
-              {canCheckMembers && !dynamic && loadedResultIds.length > 0 && (
                 <button
                   type="button"
-                  className="member-add-all"
-                  disabled={!canChooseSource}
-                  onClick={() => void materialize(false)}
+                  onClick={() =>
+                    addMembers(
+                      multiple ? [...checkedMembers] : [sourceMemberId],
+                    )
+                  }
+                  disabled={
+                    !canChooseSource ||
+                    !capability.allowExplicitMembers ||
+                    dynamic ||
+                    (multiple ? !hasCheckedMembers : !sourceMemberId)
+                  }
+                  aria-label={transferLabel}
+                  title={transferLabel}
                 >
-                  Add all results
+                  →
+                  {multiple && hasCheckedMembers && (
+                    <small>{checkedMembers.size}</small>
+                  )}
                 </button>
-              )}
-              {canCheckMembers && (
-                <button
-                  type="button"
-                  disabled={!canTransfer || !draft.remove.size}
-                  onClick={() => removeMembers(draft.remove)}
-                  aria-label="Remove checked members"
-                  title="Remove checked members"
-                >
-                  ←{draft.remove.size > 0 && <small>{draft.remove.size}</small>}
-                </button>
-              )}
-            </div>
-            <section
-              className="member-selection-pane"
-              aria-label={`Selected ${dimensionName} ${multiple ? "members" : "member"}`}
-            >
-              <div className="member-selection-pane-heading">
-                <strong>
-                  {multiple ? "Selected members" : "Selected member"}
-                </strong>
-                <span>
-                  {draftSelector
-                    ? selectedMemberIds.length
-                      ? `${selectedMemberIds.length} selected`
-                      : "Dynamic selection"
-                    : cardinality.kind === "zero-or-more"
-                      ? "None selected"
-                      : "Selection required"}
-                </span>
-              </div>
-              {exclusionSummary && (
-                <section aria-label="Preserved selection exclusion">
-                  <strong>Excludes: {exclusionSummary}</strong>
-                  <p>
-                    Existing exclusion is kept when editing includes. This
-                    dialog does not change it.
-                  </p>
-                </section>
-              )}
-              {!dynamic && draftSelector && (
-                <button
-                  className="member-clear-selection"
-                  type="button"
-                  disabled={!canTransfer}
-                  onClick={() => {
-                    setDraft((current) => ({
-                      ...current,
-                      selector: null,
-                      remove: new Set(),
-                      message: "Selection cleared.",
-                      error: "",
-                    }));
-                  }}
-                >
-                  Clear selection
-                </button>
-              )}
-              {selectedMemberIds.length ? (
-                <div className="member-selection-items">
-                  {selectedMemberIds.map((id, index) => {
-                    const member = memberById.get(id);
-                    const name = member?.name ?? id;
-                    return (
-                      <article key={id} data-member-id={id}>
-                        {canCheckMembers && (
-                          <input
-                            type="checkbox"
-                            checked={draft.remove.has(id)}
-                            aria-label={`Mark ${name} (${id}) for removal`}
-                            disabled={!canTransfer}
-                            onChange={(event) =>
-                              toggleCheck(
-                                "remove",
-                                id,
-                                event.currentTarget.checked,
-                              )
-                            }
-                          />
-                        )}
-                        <div>
-                          <strong>{name}</strong>
-                          <small>
-                            {member
-                              ? `${id} · ${description(member)}`
-                              : checkingSelectedMembers
-                                ? "Checking this member…"
-                                : "Member not confirmed"}
-                          </small>
-                        </div>
-                        <div className="member-selection-item-actions">
-                          {capability.orderMatters &&
-                            selectedMemberIds.length > 1 && (
-                              <>
-                                <button
-                                  type="button"
-                                  disabled={!canTransfer || index === 0}
-                                  onClick={() => moveMember(id, -1)}
-                                  aria-label={`Move ${name} up`}
-                                >
-                                  ↑
-                                </button>
-                                <button
-                                  type="button"
-                                  disabled={
-                                    !canTransfer ||
-                                    index === selectedMemberIds.length - 1
-                                  }
-                                  onClick={() => moveMember(id, 1)}
-                                  aria-label={`Move ${name} down`}
-                                >
-                                  ↓
-                                </button>
-                              </>
-                            )}
-                          <button
-                            type="button"
-                            disabled={!canTransfer}
-                            onClick={() => removeMembers([id])}
-                            aria-label={`Remove ${name}`}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              ) : draftSelector ? (
-                <article className="member-symbolic-selection">
-                  <div>
-                    <strong>{selectionSummary}</strong>
-                    <small>Dynamic selection · evaluated when used</small>
-                    {canConvert ? (
-                      <button
-                        type="button"
-                        className="member-convert"
-                        disabled={!canTransfer}
-                        onClick={() => setReplacement(draftSelector)}
-                      >
-                        Convert current results to explicit members
-                      </button>
-                    ) : (
-                      canCheckMembers && (
-                        <small>
-                          Conversion to explicit members is unavailable for this
-                          selection.
-                        </small>
-                      )
-                    )}
-                  </div>
+                {canCheckMembers && !dynamic && loadedResultIds.length > 0 && (
                   <button
                     type="button"
-                    disabled={!canTransfer}
-                    onClick={() =>
-                      resetDraft(null, "Dynamic selection cleared.")
-                    }
-                    aria-label={`Remove ${selectionSummary}`}
+                    className="member-add-all"
+                    disabled={!canChooseSource}
+                    onClick={() => void materialize(false)}
                   >
-                    ×
+                    Add all results
                   </button>
-                </article>
-              ) : (
-                <div className="member-selection-empty">
-                  {multiple
-                    ? "Check members on the left, then add them here."
-                    : "Choose a member on the left and move it here."}
+                )}
+                {canCheckMembers && (
+                  <button
+                    type="button"
+                    disabled={!canTransfer || !draft.remove.size}
+                    onClick={() => removeMembers(draft.remove)}
+                    aria-label="Remove checked members"
+                    title="Remove checked members"
+                  >
+                    ←
+                    {draft.remove.size > 0 && (
+                      <small>{draft.remove.size}</small>
+                    )}
+                  </button>
+                )}
+              </div>
+            )}
+            {!directSingleSelection && !listOnly && (
+              <section
+                className="member-selection-pane"
+                aria-label={`Selected ${dimensionName} ${multiple ? "members" : "member"}`}
+              >
+                <div className="member-selection-pane-heading">
+                  <strong>
+                    {multiple ? "Selected members" : "Selected member"}
+                  </strong>
+                  <span>
+                    {draftSelector
+                      ? selectedMemberIds.length
+                        ? `${selectedMemberIds.length} selected`
+                        : "Dynamic selection"
+                      : cardinality.kind === "zero-or-more"
+                        ? "None selected"
+                        : "Selection required"}
+                  </span>
                 </div>
-              )}
-            </section>
+                {exclusionSummary && (
+                  <section aria-label="Preserved selection exclusion">
+                    <strong>Excludes: {exclusionSummary}</strong>
+                    <p>
+                      Existing exclusion is kept when editing includes. This
+                      dialog does not change it.
+                    </p>
+                  </section>
+                )}
+                {!dynamic && draftSelector && (
+                  <button
+                    className="member-clear-selection"
+                    type="button"
+                    disabled={!canTransfer}
+                    onClick={() => {
+                      setDraft((current) => ({
+                        ...current,
+                        selector: null,
+                        remove: new Set(),
+                        message: "Selection cleared.",
+                        error: "",
+                      }));
+                    }}
+                  >
+                    Clear selection
+                  </button>
+                )}
+                {selectedMemberIds.length ? (
+                  <div className="member-selection-items">
+                    {selectedMemberIds.map((id, index) => {
+                      const member = memberById.get(id);
+                      const name = member?.name ?? id;
+                      return (
+                        <article key={id} data-member-id={id}>
+                          {canCheckMembers && (
+                            <input
+                              type="checkbox"
+                              checked={draft.remove.has(id)}
+                              aria-label={`Mark ${name} (${id}) for removal`}
+                              disabled={!canTransfer}
+                              onChange={(event) =>
+                                toggleCheck(
+                                  "remove",
+                                  id,
+                                  event.currentTarget.checked,
+                                )
+                              }
+                            />
+                          )}
+                          <div>
+                            <strong>{name}</strong>
+                            <small>
+                              {member
+                                ? [id, description(member)]
+                                    .filter(Boolean)
+                                    .join(" · ")
+                                : checkingSelectedMembers
+                                  ? "Checking this member…"
+                                  : "Member not confirmed"}
+                            </small>
+                          </div>
+                          <div className="member-selection-item-actions">
+                            {capability.orderMatters &&
+                              selectedMemberIds.length > 1 && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={!canTransfer || index === 0}
+                                    onClick={() => moveMember(id, -1)}
+                                    aria-label={`Move ${name} up`}
+                                  >
+                                    ↑
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={
+                                      !canTransfer ||
+                                      index === selectedMemberIds.length - 1
+                                    }
+                                    onClick={() => moveMember(id, 1)}
+                                    aria-label={`Move ${name} down`}
+                                  >
+                                    ↓
+                                  </button>
+                                </>
+                              )}
+                            <button
+                              type="button"
+                              disabled={!canTransfer}
+                              onClick={() => removeMembers([id])}
+                              aria-label={`Remove ${name}`}
+                            >
+                              ×
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                ) : draftSelector ? (
+                  <article className="member-symbolic-selection">
+                    <div>
+                      <strong>{selectedListLabel ?? selectionSummary}</strong>
+                      {draftSelector.kind === "member_list" &&
+                        selectedListInputCount > 0 && (
+                          <dl className="member-list-selected-inputs">
+                            {Object.entries(draftSelector.parameters).map(
+                              ([name, value]) => (
+                                <div key={name}>
+                                  <dt>{name}</dt>
+                                  <dd>{selectionParameterLabel(value)}</dd>
+                                </div>
+                              ),
+                            )}
+                          </dl>
+                        )}
+                      <small>Dynamic selection · evaluated when used</small>
+                      {canConvert ? (
+                        <button
+                          type="button"
+                          className="member-convert"
+                          disabled={!canTransfer}
+                          onClick={() => setReplacement(draftSelector)}
+                        >
+                          Convert current results to explicit members
+                        </button>
+                      ) : (
+                        canCheckMembers && (
+                          <small>
+                            Conversion to explicit members is unavailable for
+                            this selection.
+                          </small>
+                        )
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!canTransfer}
+                      onClick={() =>
+                        resetDraft(null, "Dynamic selection cleared.")
+                      }
+                      aria-label={`Remove ${selectionSummary}`}
+                    >
+                      ×
+                    </button>
+                  </article>
+                ) : (
+                  <div className="member-selection-empty">
+                    {multiple
+                      ? "Check members on the left, then add them here."
+                      : "Choose a member on the left and move it here."}
+                  </div>
+                )}
+              </section>
+            )}
           </div>
         )}
         {replacement && contextReady && (
@@ -2167,20 +2476,58 @@ export function MemberSelectionDialog({
           </div>
         )}
         <footer>
+          {directSingleSelection && contextReady && revisionCurrent && (
+            <section
+              className="member-single-summary"
+              aria-label={`Selected ${dimensionName} member`}
+            >
+              <div>
+                <small>Selected member</small>
+                <strong>
+                  {draftSelector ? selectionSummary : "Choose a member"}
+                </strong>
+                {draftSelector?.kind === "member" &&
+                  selectionSummary !== draftSelector.memberId && (
+                    <code>{draftSelector.memberId}</code>
+                  )}
+                {exclusionSummary && (
+                  <small>Excludes: {exclusionSummary}</small>
+                )}
+              </div>
+              {draftSelector && (
+                <button
+                  type="button"
+                  disabled={!canTransfer}
+                  onClick={() => resetDraft(null, "Selection cleared.")}
+                >
+                  Clear selection
+                </button>
+              )}
+            </section>
+          )}
           <div className="member-selection-status">
-            <p>
-              {selectionError ||
-                (dynamic
-                  ? selectionSummary
-                  : `${selectedMemberIds.length} selected`)}
-            </p>
+            {(!directSingleSelection ||
+              (selectionError &&
+                (draftSelector || !contextReady || !revisionCurrent))) && (
+              <p>
+                {selectionError ||
+                  (dynamic
+                    ? footerSummary
+                    : `${selectedMemberIds.length} selected`)}
+              </p>
+            )}
             {hasCheckedMembers && (
               <p>
                 {checkedMembers.size} checked on the left will only be included
                 after Add checked.
               </p>
             )}
-            <p role="status">{busy ? "Reading selection…" : draft.message}</p>
+            <p
+              className={directSingleSelection && !busy ? "sr-only" : undefined}
+              role="status"
+            >
+              {busy ? "Reading selection…" : draft.message}
+            </p>
             {currentVerification?.state === "unconfirmed" && (
               <button type="button" onClick={() => setMemberVerification(null)}>
                 Retry member check
@@ -2194,7 +2541,7 @@ export function MemberSelectionDialog({
                 </button>
               )}
           </div>
-          <div>
+          <div className="member-selection-footer-actions">
             <button type="button" onClick={onCancel}>
               Cancel
             </button>
@@ -2224,7 +2571,7 @@ export function MemberSelectionDialog({
                 });
               }}
             >
-              Apply selection
+              {listOnly ? "Use member list" : "Apply selection"}
             </button>
           </div>
         </footer>

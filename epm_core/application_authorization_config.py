@@ -18,6 +18,7 @@ APPLY = 'security.application.authorization.apply'
 INVALID = 'APPLICATION_AUTHORIZATION_CHANGE_INVALID'
 REVISION = 'APPLICATION_AUTHORIZATION_REVISION_STALE'
 REVIEW = 'APPLICATION_AUTHORIZATION_REVIEW_STALE'
+ADMISSION_EXPIRED = 'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED'
 COLLECTIONS = ('roles', 'scopes', 'assignments', 'eligibleGroups')
 ID = {'type': 'string', 'pattern':r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\s\S])'}
 REFERENCE = {'type':'string','minLength':1,'maxLength':300,'pattern':r'^[^\x00-\x1f*]+(?![\s\S])'}
@@ -215,6 +216,15 @@ def catalog():
                            **structural}
         if effect:
             entries[function]['idempotencyScope']='workspace security-operation namespace with exact application and actor'
+            entries[function]['programContract']['recovery']=(
+                'Replay the exact signed program and operation ID under current authority. '
+                'The native writer authenticates the original intent and, under its security locks, '
+                'returns a matching committed result even after admission expires. '
+                'With no matching receipt, it rechecks expiry before any new effect. '
+                'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED means this original change was not applied '
+                'and cannot later apply. Read current configuration and preview the proposed changes again '
+                'before requesting a new admission. A missing receipt or generic admission error alone '
+                'does not establish that outcome.')
     return entries
 
 

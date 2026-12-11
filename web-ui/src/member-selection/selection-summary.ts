@@ -4,7 +4,24 @@ import type {
   HierarchyOperator,
   MemberListExpression,
   NavigationExpression,
+  SelectionParameterValue,
 } from "./selection-types";
+
+export function selectionParameterLabel(
+  value: SelectionParameterValue,
+): string {
+  return value === null
+    ? "No value (null)"
+    : typeof value === "boolean"
+      ? value
+        ? "True"
+        : "False"
+      : typeof value === "string"
+        ? value === ""
+          ? "Empty text"
+          : `“${value}”`
+        : String(value);
+}
 
 export type SelectionLabels = {
   members?: Record<string, string>;
@@ -136,6 +153,49 @@ export function memberExpressionSummary(
   return expressionSummary(expression, disambiguate(labels));
 }
 
+/** Literal members displayed in a summary, without evaluating its selection. */
+export function selectorMemberReferences(selector: CubeSelector): string[] {
+  const references = new Set<string>();
+  const expression = (node: MemberListExpression): void => {
+    switch (node.kind) {
+      case "explicit":
+        node.memberIds.forEach((id) => references.add(id));
+        break;
+      case "navigation":
+        if (node.anchor) references.add(node.anchor.memberId);
+        break;
+      case "union":
+      case "intersection":
+        node.items.forEach(expression);
+        break;
+      case "difference":
+        expression(node.source);
+        expression(node.subtract);
+        break;
+      case "order":
+        expression(node.source);
+        break;
+      case "attribute":
+        break;
+      default:
+        references.add(node.memberId);
+    }
+  };
+  switch (selector.kind) {
+    case "member":
+    case "hierarchy":
+      references.add(selector.memberId);
+      break;
+    case "members":
+      selector.memberIds.slice(0, 3).forEach((id) => references.add(id));
+      break;
+    case "inline_expression":
+      expression(selector.expression);
+      break;
+  }
+  return [...references];
+}
+
 export function selectorSummary(
   selector: CubeSelector,
   labels: SelectionLabels = {},
@@ -157,7 +217,12 @@ export function selectorSummary(
     case "attribute":
       return attributeSummary(selector, labels);
     case "member_list":
-      return `${label(labels.memberLists, selector.listId)}${Object.keys(selector.parameters).length ? ` · parameters ${JSON.stringify(selector.parameters)}` : ""}`;
+      return [
+        label(labels.memberLists, selector.listId),
+        ...Object.entries(selector.parameters).map(
+          ([name, value]) => `${name}: ${selectionParameterLabel(value)}`,
+        ),
+      ].join(" · ");
     case "inline_expression":
       return expressionSummary(selector.expression, labels);
   }

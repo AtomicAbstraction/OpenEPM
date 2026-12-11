@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MetadataTextInput, MetadataTextArea } from "./MetadataTextField";
+import { useEffect, useRef, useState } from "react";
 import { requestAdmittedEffect } from "./api";
-import { validMetadataText } from "./MetadataCreate";
+import { validMetadataText, validMetadataDescription } from "./metadata-create";
 import {
   focusWhenInteractive,
   MetadataReceiptRecovery,
@@ -59,7 +60,7 @@ type MaintenanceDraft = {
   values: DraftValues;
 };
 
-const reviewedFields: Record<Action, readonly DraftField[]> = {
+const actionFields: Record<Action, readonly DraftField[]> = {
   "dimension-rename": ["dimensionName"],
   "dimension-describe": ["dimensionShort", "dimensionDetailed"],
   "dimension-status": [],
@@ -119,8 +120,19 @@ export const metadataMaintenanceBody = (
   },
 });
 
-function validDescription(value: string, limit: number) {
-  return value.length <= limit;
+function PropertyValue({
+  label,
+  value,
+}: {
+  label: string;
+  value?: string | null;
+}) {
+  return (
+    <dl className="metadata-property-value">
+      <dt>{label}</dt>
+      <dd>{value || "Not set"}</dd>
+    </dl>
+  );
 }
 
 export function MetadataMaintenance({
@@ -149,11 +161,6 @@ export function MetadataMaintenance({
   );
   const [memberId, setMemberId] = useState("");
   const [savedDraft, setSavedDraft] = useState<MaintenanceDraft | null>(null);
-  const [review, setReview] = useState<{
-    owner: string;
-    revision: number | null;
-    action: Action;
-  } | null>(null);
   const [recorded, setRecorded] = useState<{
     owner: string;
     revision: number;
@@ -215,10 +222,6 @@ export function MetadataMaintenance({
     memberDetailed,
     memberNumericKind,
   } = fields;
-  const reviewedAction =
-    review?.owner === owner && review.revision === metadataRevision
-      ? review.action
-      : null;
   const result = recorded?.owner === owner ? recorded : null;
   const resultStatus = useRef<HTMLParagraphElement>(null);
   const receiptFocusOwner = useRef<string | null>(null);
@@ -259,6 +262,12 @@ export function MetadataMaintenance({
     (mode !== "member" && canDimensionDelete) ||
     functions.some((name) => Boolean(catalog?.functions[name]));
   const snapshotAvailable = Boolean(dimension && metadataRevision !== null);
+  const canInspectDimension = Boolean(
+    app && snapshotAvailable && catalog?.functions["metadata.dimension.list"],
+  );
+  const canInspectMember = Boolean(
+    app && snapshotAvailable && catalog?.functions["metadata.member.list"],
+  );
   const recovery = useMetadataMutationRecovery<{
     actorId: string;
     metadataRevision: number;
@@ -293,7 +302,7 @@ export function MetadataMaintenance({
         }
         return Object.keys(values).length ? { ...current, values } : null;
       });
-      setReview(null);
+
       if (source === "receipt") receiptFocusOwner.current = attempt.owner;
       setRecorded({
         owner: attempt.owner,
@@ -311,8 +320,6 @@ export function MetadataMaintenance({
   const snapshotCurrent =
     snapshotAvailable && draftRevision === metadataRevision && !needsRefresh;
 
-  useLayoutEffect(() => setReview(null), [authority, metadataRevision]);
-
   usePreservedDraft(
     app?.workspaceId || "none",
     app?.applicationId || "none",
@@ -322,7 +329,6 @@ export function MetadataMaintenance({
     draft,
     (restored) => {
       if (restored?.owner === owner) setSavedDraft(restored);
-      setReview(null);
     },
   );
 
@@ -362,7 +368,7 @@ export function MetadataMaintenance({
           }
         : null;
     });
-    setReview(null);
+
     setDeletionError(null);
     if (!needsRefresh) setRecorded(null);
   }
@@ -382,15 +388,20 @@ export function MetadataMaintenance({
     action: Action,
     functionName: string,
     args: Record<string, unknown>,
-    confirmation: string,
   ) {
     if (
       !app ||
       metadataRevision === null ||
       !snapshotCurrent ||
       busy ||
-      reviewedAction !== action ||
-      !window.confirm(confirmation)
+      !actionValid(action)
+    )
+      return;
+    if (
+      action === "dimension-delete" &&
+      !window.confirm(
+        `Permanently delete inactive dimension ${dimension?.dimension_id}? A dimension still in use cannot be deleted.`,
+      )
     )
       return;
     const body = metadataMaintenanceBody(
@@ -407,7 +418,7 @@ export function MetadataMaintenance({
     if (action !== "dimension-delete") {
       if (!actorId) return;
       const submittedFields = Object.fromEntries(
-        reviewedFields[action].map((field) => [field, fields[field]]),
+        actionFields[action].map((field) => [field, fields[field]]),
       );
       await recovery.submit(body, {
         actorId,
@@ -423,7 +434,7 @@ export function MetadataMaintenance({
       await requestAdmittedEffect("/api/metadata-action", body);
       if (currentOwner.current !== owner) return;
       setRecorded({ owner, revision: metadataRevision, source: "reply" });
-      setReview(null);
+
       setSavedDraft(null);
       await onChanged();
     } catch (reason) {
@@ -439,27 +450,39 @@ export function MetadataMaintenance({
     }
   }
 
-  function reviewAction(action: Action, valid: boolean, label: string) {
-    return (
-      <label className="review-check">
-        <input
-          type="checkbox"
-          checked={reviewedAction === action}
-          disabled={!valid || busy}
-          onChange={(event) =>
-            setReview(
-              event.target.checked
-                ? { owner, revision: metadataRevision, action }
-                : null,
-            )
-          }
-        />
-        {label}
-      </label>
-    );
+  function actionValid(action: Action) {
+    switch (action) {
+      case "dimension-rename":
+        return canDimensionRename && dimensionRenameValid;
+      case "dimension-describe":
+        return canDimensionDescribe && dimensionDescribeValid;
+      case "dimension-status":
+        return canDimensionStatus && snapshotCurrent;
+      case "dimension-delete":
+        return (
+          canDimensionDelete &&
+          dimension?.status === "Inactive" &&
+          dimensionDeleteText === dimension.dimension_id
+        );
+      case "member-rename":
+        return canMemberRename && memberRenameValid;
+      case "member-describe":
+        return canMemberDescribe && memberDescribeValid;
+      case "member-numeric-kind":
+        return canMemberNumericKind && memberNumericValid;
+      case "member-status":
+        return canMemberStatus && snapshotCurrent;
+    }
   }
 
-  if (!hasAnyAction && !recovery.pending && !result) return null;
+  if (
+    !hasAnyAction &&
+    !canInspectDimension &&
+    !canInspectMember &&
+    !recovery.pending &&
+    !result
+  )
+    return null;
 
   const dimensionRenameValid = Boolean(
     snapshotCurrent &&
@@ -468,8 +491,8 @@ export function MetadataMaintenance({
   );
   const dimensionDescribeValid = Boolean(
     snapshotCurrent &&
-      validDescription(dimensionShort, 500) &&
-      validDescription(dimensionDetailed, 10000) &&
+      validMetadataDescription(dimensionShort, 500) &&
+      validMetadataDescription(dimensionDetailed, 10000) &&
       (dimensionShort !== (dimension?.short_description || "") ||
         dimensionDetailed !== (dimension?.detailed_description || "")),
   );
@@ -482,8 +505,8 @@ export function MetadataMaintenance({
   const memberDescribeValid = Boolean(
     snapshotCurrent &&
       member &&
-      validDescription(memberShort, 500) &&
-      validDescription(memberDetailed, 10000) &&
+      validMetadataDescription(memberShort, 500) &&
+      validMetadataDescription(memberDetailed, 10000) &&
       (memberShort !== (member.short_description || "") ||
         memberDetailed !== (member.detailed_description || "")),
   );
@@ -493,42 +516,43 @@ export function MetadataMaintenance({
       memberNumericKind !== (member.numeric_value_kind || ""),
   );
 
+  const Heading = mode === "dimension" ? "h2" : "h3";
   return (
     <section
-      className="metadata-create"
+      className="metadata-create metadata-property-sheet"
       aria-labelledby="metadata-maintenance-heading"
     >
-      <div>
-        <small>REVIEWED MAINTENANCE</small>
-        <h3 id="metadata-maintenance-heading">
+      <div
+        className={
+          mode === "member" ? "sr-only" : "metadata-property-sheet-heading"
+        }
+      >
+        <Heading id="metadata-maintenance-heading">
           {mode === "dimension"
-            ? "Dimension properties"
+            ? "Properties"
             : mode === "member"
               ? "Member properties"
               : "Inline metadata editor"}
-        </h3>
-        <p>
-          Rename, describe and change lifecycle state only against the current
-          model. Dependency guards remain server-owned.
-        </p>
+        </Heading>
       </div>
       <MetadataReceiptRecovery
         object="metadata"
         recovery={recovery}
         onClose={() => {
           if (recovery.closeRecovery()) {
-            setReview(null);
             void refreshModel();
           }
         }}
       />
       {hasAnyAction &&
+        !recovery.busy &&
+        !recovery.pending &&
         snapshotAvailable &&
         draftRevision !== metadataRevision && (
           <div className="inline-error" role="status">
             <p>
               Metadata changed since this draft began. Your entries are
-              retained; review them against the current model before saving.
+              retained. Update this draft to the current model before saving.
             </p>
             <button
               type="button"
@@ -539,10 +563,9 @@ export function MetadataMaintenance({
                     ? { ...current, revision: metadataRevision }
                     : current,
                 );
-                setReview(null);
               }}
             >
-              Review against current metadata
+              Update draft to current model
             </button>
           </div>
         )}
@@ -551,374 +574,388 @@ export function MetadataMaintenance({
           Read the current dimension catalogue before maintaining metadata.
         </p>
       )}
-      {mode !== "member" && dimension && (
-        <details className="metadata-edit-grid" open>
-          <summary>Dimension row · {dimension.dimension_id}</summary>
-          {canDimensionRename && (
-            <div className="maintenance-action">
-              <label>
-                Dimension display name
-                <input
-                  value={dimensionName}
-                  maxLength={200}
-                  onChange={(event) => {
-                    setField("dimensionName", event.target.value);
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "dimension-rename",
-                  dimensionRenameValid,
-                  "I reviewed this exact dimension name against the current model.",
-                )}
-                <button
-                  disabled={
-                    busy ||
-                    !dimensionRenameValid ||
-                    reviewedAction !== "dimension-rename"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "dimension-rename",
-                      "metadata.dimension.rename",
-                      {
-                        dimensionId: dimension.dimension_id,
-                        name: dimensionName,
-                        expectedMetadataRevision: metadataRevision,
-                      },
-                      `Rename ${dimension.dimension_id} to ${dimensionName}?`,
-                    )
-                  }
-                >
-                  Rename dimension
-                </button>
+      {mode !== "member" &&
+        dimension &&
+        (canInspectDimension ||
+          canDimensionRename ||
+          canDimensionDescribe ||
+          canDimensionStatus ||
+          canDimensionDelete) && (
+          <div className="metadata-edit-grid">
+            <dl className="metadata-property-identity">
+              <div>
+                <dt>Dimension ID</dt>
+                <dd>{dimension.dimension_id}</dd>
               </div>
-            </div>
-          )}
-          {canDimensionDescribe && (
-            <div className="maintenance-action">
-              <label>
-                Dimension short description
-                <textarea
-                  value={dimensionShort}
-                  maxLength={500}
-                  onChange={(event) => {
-                    setField("dimensionShort", event.target.value);
-                  }}
-                />
-              </label>
-              <label>
-                Dimension detailed description
-                <textarea
-                  value={dimensionDetailed}
-                  maxLength={10000}
-                  onChange={(event) => {
-                    setField("dimensionDetailed", event.target.value);
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "dimension-describe",
-                  dimensionDescribeValid,
-                  "I reviewed these exact dimension descriptions against the current model.",
-                )}
-                <button
-                  disabled={
-                    busy ||
-                    !dimensionDescribeValid ||
-                    reviewedAction !== "dimension-describe"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "dimension-describe",
-                      "metadata.dimension.describe",
-                      {
-                        dimensionId: dimension.dimension_id,
-                        shortDescription: dimensionShort,
-                        detailedDescription: dimensionDetailed,
-                        expectedMetadataRevision: metadataRevision,
-                      },
-                      `Save reviewed descriptions for ${dimension.dimension_id}?`,
-                    )
-                  }
-                >
-                  Save dimension descriptions
-                </button>
+              <div>
+                <dt>Model role</dt>
+                <dd>{dimension.model_role}</dd>
               </div>
-            </div>
-          )}
-          {canDimensionStatus && (
-            <div className="reviewed-inline-action">
-              {reviewAction(
-                "dimension-status",
-                snapshotCurrent,
-                `I reviewed changing this dimension to ${dimension.status === "Active" ? "Inactive" : "Active"} in the current model.`,
-              )}
-              <button
-                disabled={busy || reviewedAction !== "dimension-status"}
-                onClick={() =>
-                  void execute(
-                    "dimension-status",
-                    "metadata.dimension.status.set",
-                    {
-                      dimensionId: dimension.dimension_id,
-                      status:
-                        dimension.status === "Active" ? "Inactive" : "Active",
-                      expectedMetadataRevision: metadataRevision,
-                    },
-                    `Set dimension ${dimension.dimension_id} to ${dimension.status === "Active" ? "Inactive" : "Active"}? The fixed core will reject live dependencies.`,
-                  )
-                }
-              >
-                Set dimension{" "}
-                {dimension.status === "Active" ? "inactive" : "active"}
-              </button>
-            </div>
-          )}
-          {canDimensionDelete && dimension.status === "Inactive" && (
-            <div className="maintenance-action danger-zone">
-              <label>
-                Type {dimension.dimension_id} to delete this inactive dimension
-                <input
-                  value={dimensionDeleteText}
-                  onChange={(event) => {
-                    setField("dimensionDeleteText", event.target.value);
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "dimension-delete",
-                  dimensionDeleteText === dimension.dimension_id,
-                  "I reviewed this exact inactive dimension deletion against the current model.",
-                )}
-                <button
-                  className="danger-button"
-                  disabled={
-                    busy ||
-                    dimensionDeleteText !== dimension.dimension_id ||
-                    reviewedAction !== "dimension-delete"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "dimension-delete",
-                      "metadata.dimension.delete",
-                      {
-                        dimensionId: dimension.dimension_id,
-                        expectedMetadataRevision: metadataRevision,
-                      },
-                      `Permanently delete inactive dimension ${dimension.dimension_id}? The fixed core will reject any dependency.`,
-                    )
-                  }
+            </dl>
+            {(canDimensionStatus || canInspectDimension) && (
+              <div className="metadata-property-status">
+                <span>Status</span>
+                <span
+                  className={`status-chip ${dimension.status.toLowerCase()}`}
                 >
-                  Delete inactive dimension
-                </button>
-              </div>
-            </div>
-          )}
-        </details>
-      )}
-      {mode !== "dimension" && members.length > 0 && (
-        <details
-          className="metadata-edit-grid"
-          open={mode === "member" ? true : undefined}
-        >
-          <summary>Member rows</summary>
-          {!(mode === "member" && selectedMemberId !== undefined) && (
-            <label>
-              Member
-              <select
-                value={effectiveMemberId}
-                onChange={(event) => {
-                  if (selectedMemberId === undefined)
-                    setMemberId(event.target.value);
-                  onSelectedMemberIdChange?.(event.target.value);
-                  setReview(null);
-                }}
-              >
-                {members.map((item) => (
-                  <option key={item.member_id} value={item.member_id}>
-                    {item.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {member && canMemberRename && (
-            <div className="maintenance-action">
-              <label>
-                Member display name
-                <input
-                  value={memberName}
-                  maxLength={200}
-                  onChange={(event) => {
-                    setField("memberName", event.target.value);
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "member-rename",
-                  memberRenameValid,
-                  "I reviewed this exact member name against the current model.",
+                  {dimension.status}
+                </span>
+                {canDimensionStatus && (
+                  <button
+                    disabled={busy || !snapshotCurrent}
+                    onClick={() =>
+                      void execute(
+                        "dimension-status",
+                        "metadata.dimension.status.set",
+                        {
+                          dimensionId: dimension.dimension_id,
+                          status:
+                            dimension.status === "Active"
+                              ? "Inactive"
+                              : "Active",
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Set dimension{" "}
+                    {dimension.status === "Active" ? "inactive" : "active"}
+                  </button>
                 )}
-                <button
-                  disabled={
-                    busy ||
-                    !memberRenameValid ||
-                    reviewedAction !== "member-rename"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "member-rename",
-                      "metadata.member.rename",
-                      {
+              </div>
+            )}
+            {!canDimensionRename && canInspectDimension && (
+              <PropertyValue
+                label="Dimension display name"
+                value={dimension.name}
+              />
+            )}
+            {canDimensionRename && (
+              <div className="maintenance-action">
+                <label>
+                  Dimension display name
+                  <MetadataTextInput
+                    aria-label="Dimension display name"
+                    value={dimensionName}
+                    limit={200}
+                    onValueChange={(value) => {
+                      setField("dimensionName", value);
+                    }}
+                  />
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    disabled={busy || !dimensionRenameValid}
+                    onClick={() =>
+                      void execute(
+                        "dimension-rename",
+                        "metadata.dimension.rename",
+                        {
+                          dimensionId: dimension.dimension_id,
+                          name: dimensionName,
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Rename dimension
+                  </button>
+                </div>
+              </div>
+            )}
+            {!canDimensionDescribe && canInspectDimension && (
+              <div className="metadata-property-descriptions">
+                <PropertyValue
+                  label="Dimension short description"
+                  value={dimension.short_description}
+                />
+                <PropertyValue
+                  label="Dimension detailed description"
+                  value={dimension.detailed_description}
+                />
+              </div>
+            )}
+            {canDimensionDescribe && (
+              <div className="maintenance-action">
+                <label>
+                  Dimension short description
+                  <MetadataTextArea
+                    value={dimensionShort}
+                    aria-label="Dimension short description"
+                    limit={500}
+                    onValueChange={(value) => {
+                      setField("dimensionShort", value);
+                    }}
+                  />
+                </label>
+                <label>
+                  Dimension detailed description
+                  <MetadataTextArea
+                    value={dimensionDetailed}
+                    aria-label="Dimension detailed description"
+                    limit={10000}
+                    onValueChange={(value) => {
+                      setField("dimensionDetailed", value);
+                    }}
+                  />
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    disabled={busy || !dimensionDescribeValid}
+                    onClick={() =>
+                      void execute(
+                        "dimension-describe",
+                        "metadata.dimension.describe",
+                        {
+                          dimensionId: dimension.dimension_id,
+                          shortDescription: dimensionShort,
+                          detailedDescription: dimensionDetailed,
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Save dimension descriptions
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {canDimensionDelete && dimension.status === "Inactive" && (
+              <div className="maintenance-action danger-zone">
+                <label>
+                  Type {dimension.dimension_id} to delete this inactive
+                  dimension
+                  <input
+                    value={dimensionDeleteText}
+                    onChange={(event) => {
+                      setField("dimensionDeleteText", event.target.value);
+                    }}
+                  />
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    className="danger-button"
+                    disabled={
+                      busy ||
+                      !snapshotCurrent ||
+                      dimensionDeleteText !== dimension.dimension_id
+                    }
+                    onClick={() =>
+                      void execute(
+                        "dimension-delete",
+                        "metadata.dimension.delete",
+                        {
+                          dimensionId: dimension.dimension_id,
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Delete inactive dimension
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      {mode !== "dimension" &&
+        members.length > 0 &&
+        (canInspectMember ||
+          canMemberRename ||
+          canMemberDescribe ||
+          canMemberNumericKind ||
+          canMemberStatus) && (
+          <div className="metadata-edit-grid">
+            {!(mode === "member" && selectedMemberId !== undefined) && (
+              <label>
+                Member
+                <select
+                  value={effectiveMemberId}
+                  onChange={(event) => {
+                    if (selectedMemberId === undefined)
+                      setMemberId(event.target.value);
+                    onSelectedMemberIdChange?.(event.target.value);
+                  }}
+                >
+                  {members.map((item) => (
+                    <option key={item.member_id} value={item.member_id}>
+                      {item.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {member && (canMemberStatus || canInspectMember) && (
+              <div className="metadata-property-status">
+                <span>Status</span>
+                <span className={`status-chip ${member.status.toLowerCase()}`}>
+                  {member.status}
+                </span>
+                {canMemberStatus && (
+                  <button
+                    disabled={busy || !snapshotCurrent}
+                    onClick={() =>
+                      void execute(
+                        "member-status",
+                        "metadata.member.status.set",
+                        {
+                          dimensionId: dimension?.dimension_id,
+                          memberId: member.member_id,
+                          status:
+                            member.status === "Active" ? "Inactive" : "Active",
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Set member{" "}
+                    {member.status === "Active" ? "inactive" : "active"}
+                  </button>
+                )}
+              </div>
+            )}
+            {member && !canMemberRename && canInspectMember && (
+              <PropertyValue label="Member display name" value={member.name} />
+            )}
+            {member && canMemberRename && (
+              <div className="maintenance-action">
+                <label>
+                  Member display name
+                  <MetadataTextInput
+                    aria-label="Member display name"
+                    value={memberName}
+                    limit={200}
+                    onValueChange={(value) => {
+                      setField("memberName", value);
+                    }}
+                  />
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    disabled={busy || !memberRenameValid}
+                    onClick={() =>
+                      void execute("member-rename", "metadata.member.rename", {
                         dimensionId: dimension?.dimension_id,
                         memberId: member.member_id,
                         name: memberName,
                         expectedMetadataRevision: metadataRevision,
-                      },
-                      `Rename member ${member.member_id} to ${memberName}?`,
-                    )
-                  }
-                >
-                  Rename member
-                </button>
+                      })
+                    }
+                  >
+                    Rename member
+                  </button>
+                </div>
               </div>
-            </div>
-          )}
-          {member && canMemberDescribe && (
-            <div className="maintenance-action">
-              <label>
-                Member short description
-                <textarea
-                  value={memberShort}
-                  maxLength={500}
-                  onChange={(event) => {
-                    setField("memberShort", event.target.value);
-                  }}
-                />
-              </label>
-              <label>
-                Member detailed description
-                <textarea
-                  value={memberDetailed}
-                  maxLength={10000}
-                  onChange={(event) => {
-                    setField("memberDetailed", event.target.value);
-                  }}
-                />
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "member-describe",
-                  memberDescribeValid,
-                  "I reviewed these exact member descriptions against the current model.",
-                )}
-                <button
-                  disabled={
-                    busy ||
-                    !memberDescribeValid ||
-                    reviewedAction !== "member-describe"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "member-describe",
-                      "metadata.member.describe",
-                      {
-                        dimensionId: dimension?.dimension_id,
-                        memberId: member.member_id,
-                        shortDescription: memberShort,
-                        detailedDescription: memberDetailed,
-                        expectedMetadataRevision: metadataRevision,
-                      },
-                      `Save reviewed descriptions for member ${member.member_id}?`,
-                    )
-                  }
-                >
-                  Save member descriptions
-                </button>
-              </div>
-            </div>
-          )}
-          {member && canMemberNumericKind && (
-            <div className="maintenance-action">
-              <label>
-                Numeric value kind
-                <select
-                  value={memberNumericKind}
-                  onChange={(event) => {
-                    setField("memberNumericKind", event.target.value);
-                  }}
-                >
-                  <option value="">Unspecified</option>
-                  <option value="amount">Amount</option>
-                  <option value="ratio">Ratio</option>
-                </select>
-              </label>
-              <div className="reviewed-inline-action">
-                {reviewAction(
-                  "member-numeric-kind",
-                  memberNumericValid,
-                  "I reviewed this exact member numeric kind against the current model.",
-                )}
-                <button
-                  disabled={
-                    busy ||
-                    !memberNumericValid ||
-                    reviewedAction !== "member-numeric-kind"
-                  }
-                  onClick={() =>
-                    void execute(
-                      "member-numeric-kind",
-                      "metadata.member.numeric-kind.set",
-                      {
-                        dimensionId: dimension?.dimension_id,
-                        memberId: member.member_id,
-                        numericValueKind: memberNumericKind || null,
-                        expectedMetadataRevision: metadataRevision,
-                      },
-                      `Set ${member.member_id} numeric kind to ${memberNumericKind || "Unspecified"}?`,
-                    )
-                  }
-                >
-                  Set numeric kind
-                </button>
-              </div>
-            </div>
-          )}
-          {member && canMemberStatus && (
-            <div className="reviewed-inline-action">
-              {reviewAction(
-                "member-status",
-                snapshotCurrent,
-                `I reviewed changing this member to ${member.status === "Active" ? "Inactive" : "Active"} in the current model.`,
-              )}
-              <button
-                disabled={busy || reviewedAction !== "member-status"}
-                onClick={() =>
-                  void execute(
-                    "member-status",
-                    "metadata.member.status.set",
-                    {
-                      dimensionId: dimension?.dimension_id,
-                      memberId: member.member_id,
-                      status:
-                        member.status === "Active" ? "Inactive" : "Active",
-                      expectedMetadataRevision: metadataRevision,
-                    },
-                    `Set member ${member.member_id} to ${member.status === "Active" ? "Inactive" : "Active"}? The fixed core will reject live references.`,
-                  )
+            )}
+            {member && !canMemberNumericKind && canInspectMember && (
+              <PropertyValue
+                label="Numeric value kind"
+                value={
+                  member.numeric_value_kind === "amount"
+                    ? "Amount"
+                    : member.numeric_value_kind === "ratio"
+                      ? "Ratio"
+                      : "Unspecified"
                 }
-              >
-                Set member {member.status === "Active" ? "inactive" : "active"}
-              </button>
-            </div>
-          )}
-        </details>
-      )}
+              />
+            )}
+            {member && canMemberNumericKind && (
+              <div className="maintenance-action">
+                <label>
+                  Numeric value kind
+                  <select
+                    value={memberNumericKind}
+                    onChange={(event) => {
+                      setField("memberNumericKind", event.target.value);
+                    }}
+                  >
+                    <option value="">Unspecified</option>
+                    <option value="amount">Amount</option>
+                    <option value="ratio">Ratio</option>
+                  </select>
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    disabled={busy || !memberNumericValid}
+                    onClick={() =>
+                      void execute(
+                        "member-numeric-kind",
+                        "metadata.member.numeric-kind.set",
+                        {
+                          dimensionId: dimension?.dimension_id,
+                          memberId: member.member_id,
+                          numericValueKind: memberNumericKind || null,
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Set numeric kind
+                  </button>
+                </div>
+              </div>
+            )}
+            {member && !canMemberDescribe && canInspectMember && (
+              <div className="metadata-property-descriptions">
+                <PropertyValue
+                  label="Member short description"
+                  value={member.short_description}
+                />
+                <PropertyValue
+                  label="Member detailed description"
+                  value={member.detailed_description}
+                />
+              </div>
+            )}
+            {member && canMemberDescribe && (
+              <div className="maintenance-action">
+                <label>
+                  Member short description
+                  <MetadataTextArea
+                    value={memberShort}
+                    aria-label="Member short description"
+                    limit={500}
+                    onValueChange={(value) => {
+                      setField("memberShort", value);
+                    }}
+                  />
+                </label>
+                <label>
+                  Member detailed description
+                  <MetadataTextArea
+                    value={memberDetailed}
+                    aria-label="Member detailed description"
+                    limit={10000}
+                    onValueChange={(value) => {
+                      setField("memberDetailed", value);
+                    }}
+                  />
+                </label>
+                <div className="reviewed-inline-action">
+                  <button
+                    disabled={busy || !memberDescribeValid}
+                    onClick={() =>
+                      void execute(
+                        "member-describe",
+                        "metadata.member.describe",
+                        {
+                          dimensionId: dimension?.dimension_id,
+                          memberId: member.member_id,
+                          shortDescription: memberShort,
+                          detailedDescription: memberDetailed,
+                          expectedMetadataRevision: metadataRevision,
+                        },
+                      )
+                    }
+                  >
+                    Save member descriptions
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       {deletionMessage && (
         <div className="inline-error" role="alert">
           {deletionMessage}
@@ -932,7 +969,7 @@ export function MetadataMaintenance({
         >
           {result.source === "receipt"
             ? "The original metadata change was recorded."
-            : "The reviewed metadata change was applied."}
+            : "The metadata change was applied."}
         </p>
       )}
       {hasAnyAction && needsRefresh && (
@@ -949,10 +986,6 @@ export function MetadataMaintenance({
           </button>
         </div>
       )}
-      <p className="authority-note">
-        Referential integrity, populated-data guards and all lifecycle effects
-        remain fixed-core responsibilities.
-      </p>
     </section>
   );
 }

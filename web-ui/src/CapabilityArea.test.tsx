@@ -12,6 +12,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
@@ -50,6 +51,8 @@ import {
   pythonScheduleMutationBody,
   pythonOccurrenceBody,
   pythonOccurrenceListBody,
+  utcDateTimeInput,
+  utcDateTimeValue,
 } from "./CapabilityArea";
 import type { PythonProgramSummary } from "./CapabilityArea";
 import type { ApplicationCatalog } from "./types";
@@ -83,6 +86,30 @@ vi.mock("./PythonRuleEditor", () => ({
     </div>
   ),
 }));
+
+function sdkGuidance(environmentId: string, environmentStateToken: string) {
+  return {
+    environmentId,
+    environmentStateToken,
+    available: true,
+    inventory: {
+      format: "openepm-sdk-authoring-inventory-v1",
+      digest: "e".repeat(64),
+      sourceDigest: "f".repeat(64),
+      classes: {
+        Dimension: {
+          members: {
+            parents: {
+              kind: "method",
+              signature: "(member)",
+              documentation: "Parent members.",
+            },
+          },
+        },
+      },
+    },
+  };
+}
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -442,7 +469,7 @@ it.each([
     ).not.toBeInTheDocument();
     expect(screen.queryByText("python.program.save")).not.toBeInTheDocument();
     expect(screen.queryByText("Save reviewed source.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Run the reviewed rule")).not.toBeInTheDocument();
+    expect(screen.queryByText("Run the rule")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText(target, { selector: "summary code" }));
     const current = screen.getByText(target, { selector: "summary code" });
     expect(current.closest("details")).toHaveProperty("open", true);
@@ -633,7 +660,7 @@ it("explains typed Python output lifecycle and rejects contradictory summaries",
       result: { programs: [program], nextAfterProgramId: null },
     }));
   expect(pythonProgramAvailabilityLabel((await collect(base)).rows[0])).toBe(
-    "Current definition validation required",
+    "Awaiting activation",
   );
   for (const [reason, explanation] of [
     ["metadata_stale", "application metadata changed"],
@@ -1243,6 +1270,7 @@ it("uses governed user names for execution authorities while keeping identity ke
     name: /planning-operator/,
   });
   const pendingLabel = pendingRow.textContent;
+  fireEvent.click(screen.getByRole("button", { name: "Create an authority" }));
   const userPickerDisabled = screen.getByRole<HTMLSelectElement>("combobox", {
     name: "Execution authority user",
   }).disabled;
@@ -1281,13 +1309,11 @@ it("uses governed user names for execution authorities while keeping identity ke
   fireEvent.change(screen.getByLabelText("Execution authority valid until"), {
     target: { value: "2027-12-01T00:00" },
   });
-  const review = screen.getByRole("checkbox", {
-    name: /I reviewed this authority, authorized user/,
-  });
+  const review = screen.getByRole("button", { name: "Create authority" });
   expect(review).toBeEnabled();
-  fireEvent.click(review);
+
   fireEvent.click(screen.getByRole("button", { name: "Create authority" }));
-  await screen.findByText("Authority creation was recorded.");
+  await screen.findByText("Authority saved.");
 
   const createCall = calls.find(
     (call) => call.body.program.function === "execution.delegation.create",
@@ -1298,10 +1324,12 @@ it("uses governed user names for execution authorities while keeping identity ke
       issuer: issuerKey,
       subjectId: subjectKey,
       operationScope: ["python.program.build", "python.program.run"],
+      validFrom: "2026-12-01T00:00:00.000Z",
+      validUntil: "2027-12-01T00:00:00.000Z",
     }),
   );
   expect(confirm).toHaveBeenCalledWith(
-    "Create this current execution authority?",
+    "Create month-end-builder with these permissions and validity dates?",
   );
   expect(screen.queryByText(issuerKey)).not.toBeInTheDocument();
   expect(screen.queryByText(subjectKey)).not.toBeInTheDocument();
@@ -1417,20 +1445,15 @@ it("recovers an exact revoked authority across remount, application and account 
     );
   setDraftIdentity("administrator");
   const first = mount();
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Use authority details" }),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Open authority" }));
-  await screen.findByText(/Current active authority/);
-  fireEvent.click(
-    screen.getByRole("checkbox", { name: /I freshly read and reviewed/ }),
-  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  await screen.findByRole("heading", { name: "monthly-close", level: 3 });
+
   fireEvent.click(screen.getByRole("button", { name: "Revoke authority" }));
   await screen.findByText(
     "The original authority change is still unconfirmed.",
   );
   expect(
-    screen.getByRole("button", { name: "Create authority" }),
+    screen.getByRole("button", { name: "Create an authority" }),
   ).toBeDisabled();
   expect(effectBodies).toHaveLength(1);
   first.unmount();
@@ -1503,7 +1526,7 @@ it("recovers an exact revoked authority across remount, application and account 
   fireEvent.click(retry);
   await screen.findByText("Authority revocation was recorded.");
   expect(
-    screen.getByRole("heading", { name: "Execution authorities", level: 3 }),
+    screen.getByRole("heading", { name: "Execution authorities", level: 1 }),
   ).toHaveFocus();
   expect(
     screen.queryByRole("region", { name: "Original authority change" }),
@@ -1528,6 +1551,17 @@ it("keeps an expired authority request unconfirmed until recovery is explicitly 
     applicationAccess: { role: "Administrator", workspaceAdministrator: false },
     enabledCapabilities: [],
     functions: { "execution.delegation.create": {} },
+    operationContracts: {
+      "execution.delegation.create": {
+        replay: {
+          expiredAdmission: {
+            supported: true,
+            strategy: "lookup_original_accepted_intent_only",
+            transports: { browserPath: "/api/execution-delegation" },
+          },
+        },
+      },
+    },
     revisions: {
       metadata: 1,
       data: 0,
@@ -1825,6 +1859,8 @@ it("retains a reviewed schedule start through remount and gives a later delibera
             occurrence: {
               occurrence_id: occurrenceId,
               schedule_id: schedule.schedule_id,
+              workspace_id: "ws",
+              application_id: "app",
               schedule_state_token: schedule.state_token,
               due_at: schedule.first_due_at,
               status: "ready",
@@ -1878,23 +1914,23 @@ it("retains a reviewed schedule start through remount and gives a later delibera
     />
   );
   async function reviewedStart() {
-    fireEvent.change(
-      screen.getByRole("textbox", { name: "Python schedule code" }),
-      {
-        target: { value: schedule.schedule_id },
-      },
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Open schedule" }));
-    await screen.findByText(/Current schedule · Active/);
-    fireEvent.click(screen.getByRole("radio", { name: "Review run" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Schedules" }));
+    const reload = screen.queryByRole("button", {
+      name: "Reload saved schedule",
+    });
     fireEvent.click(
-      screen.getByRole("button", { name: "Apply reviewed schedule action" }),
+      reload ?? (await screen.findByRole("button", { name: "Open" })),
     );
+    await screen.findByText(/Saved program: forecast · Active/);
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch due run…" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dispatch due run" }));
   }
   const original = render(area);
   await reviewedStart();
   await screen.findByText("The original schedule change is still unconfirmed.");
-  expect(screen.getByRole("radio", { name: "Review run" })).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Dispatch due run…" }),
+  ).toBeDisabled();
   original.unmount();
   render(area);
   const retry = await screen.findByRole("button", {
@@ -1906,7 +1942,7 @@ it("retains a reviewed schedule start through remount and gives a later delibera
   fireEvent.click(retry);
   await screen.findByText("No occurrence was due for the original request.");
   expect(
-    screen.getByRole("heading", { name: "Program schedules", level: 3 }),
+    screen.getByRole("heading", { name: "Program schedules", level: 1 }),
   ).toHaveFocus();
   expect(effects).toHaveLength(2);
   expect(effects[0]).toBe(effects[1]);
@@ -1921,9 +1957,7 @@ it("retains a reviewed schedule start through remount and gives a later delibera
     JSON.parse(effects[2]).idempotencyKey,
   );
   expect(await screen.findByText("Run Ready")).toBeVisible();
-  expect(screen.getByLabelText("Python schedule run")).toHaveValue(
-    occurrenceId,
-  );
+  expect(screen.getByText("Run Ready")).toBeVisible();
 });
 
 it("selects schedule runs by business meaning without exposing occurrence keys", async () => {
@@ -1955,6 +1989,8 @@ it("selects schedule runs by business meaning without exposing occurrence keys",
                 occurrence: {
                   occurrence_id: reads === 2 ? "f".repeat(32) : occurrenceId,
                   schedule_id: "nightly-plan",
+                  workspace_id: "ws",
+                  application_id: "app",
                   schedule_state_token: "a".repeat(64),
                   ...(reads > 1 ? { due_at: "2026-11-13T12:00:00Z" } : {}),
                   status: "running",
@@ -2003,16 +2039,15 @@ it("selects schedule runs by business meaning without exposing occurrence keys",
     />,
   );
 
-  const run = await screen.findByRole("option", {
-    name: /nightly-plan · Running · due/,
-  });
+  fireEvent.click(screen.getByRole("tab", { name: "Scheduled runs" }));
+  const run = await screen.findByRole("button", { name: "Inspect run" });
   expect(screen.queryByText(occurrenceId)).not.toBeInTheDocument();
   expect(
     screen.queryByLabelText("Python schedule occurrence ID"),
   ).not.toBeInTheDocument();
-  const picker = screen.getByLabelText("Python schedule run");
+  const picker = run;
   for (const failure of [1, 2]) {
-    fireEvent.change(picker, { target: { value: occurrenceId } });
+    fireEvent.click(picker);
     expect(
       await screen.findByText(/The schedule run could not be verified/),
     ).toBeVisible();
@@ -2020,16 +2055,13 @@ it("selects schedule runs by business meaning without exposing occurrence keys",
     expect(
       screen.queryByRole("button", { name: "Cancel occurrence" }),
     ).toBeNull();
-    fireEvent.change(picker, { target: { value: "" } });
   }
-  fireEvent.change(picker, {
-    target: { value: occurrenceId },
-  });
+  fireEvent.click(picker);
   await screen.findByText("Run Running");
   expect(
     screen.getByRole("button", { name: "Cancel occurrence" }),
-  ).toBeDisabled();
-  expect(run).toHaveValue(occurrenceId);
+  ).toBeEnabled();
+  expect(run.closest("tr")).toHaveAttribute("aria-selected", "true");
   expect(screen.queryByText(occurrenceId)).not.toBeInTheDocument();
   expect(
     calls.some(
@@ -2044,6 +2076,9 @@ it("requires a fresh schedule run review after the application catalogue changes
   vi.spyOn(window, "confirm").mockReturnValue(true);
   const occurrenceId = "e".repeat(32);
   const occurrence = {
+    workspace_id: "ws",
+    application_id: "app",
+    schedule_state_token: "a".repeat(64),
     occurrence_id: occurrenceId,
     schedule_id: "nightly-plan",
     due_at: "2026-11-13T12:00:00Z",
@@ -2121,17 +2156,12 @@ it("requires a fresh schedule run review after the application catalogue changes
     />
   );
   const { rerender } = render(area(3));
-  await screen.findByRole("option", { name: /nightly-plan · Running/ });
-  const picker = screen.getByRole("combobox", { name: "Python schedule run" });
-  const review = () =>
-    screen.getByRole("checkbox", {
-      name: /reviewed this freshly read occurrence/,
-    });
+  fireEvent.click(screen.getByRole("tab", { name: "Scheduled runs" }));
+  const picker = await screen.findByRole("button", { name: "Inspect run" });
   const cancel = () =>
     screen.getByRole("button", { name: "Cancel occurrence" });
-  fireEvent.change(picker, { target: { value: occurrenceId } });
+  fireEvent.click(picker);
   await screen.findByText("Run Running");
-  fireEvent.click(review());
   expect(cancel()).toBeEnabled();
 
   rerender(area(4));
@@ -2139,24 +2169,24 @@ it("requires a fresh schedule run review after the application catalogue changes
     screen.queryByRole("button", { name: "Cancel occurrence" }),
   ).toBeNull();
   await waitFor(() => expect(readSignals).toHaveLength(2));
-  expect(picker).toHaveValue(occurrenceId);
+  expect(
+    screen.getByRole("button", { name: "Inspect run" }).closest("tr"),
+  ).toHaveAttribute("aria-selected", "true");
   expect(admission).not.toHaveBeenCalled();
 
   rerender(area(5));
   await screen.findByText("Run Running");
   expect(readSignals).toHaveLength(3);
   expect(readSignals[1].aborted).toBe(true);
-  expect(review()).not.toBeChecked();
-  expect(cancel()).toBeDisabled();
+  expect(cancel()).toBeEnabled();
   await act(async () => {
     finishSecondRead(
       Response.json({ error: "LATE_GATEWAY_ERROR" }, { status: 503 }),
     );
   });
   expect(screen.queryByText("LATE_GATEWAY_ERROR")).not.toBeInTheDocument();
-  expect(cancel()).toBeDisabled();
+  expect(cancel()).toBeEnabled();
 
-  fireEvent.click(review());
   fireEvent.click(cancel());
   await screen.findByText("The original schedule change is still unconfirmed.");
   rerender(area(6));
@@ -2185,6 +2215,13 @@ it("requires an approved environment and saves Python source without routine ack
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body));
       calls.push({ path: String(input), ...body });
+      if (body.program.function === "python.environment.authoring.read")
+        return Response.json({
+          result: sdkGuidance(
+            body.program.arguments.environmentId,
+            body.program.arguments.environmentStateToken,
+          ),
+        });
       if (body.program.function === "python.environment.list")
         return new Response(
           JSON.stringify({
@@ -2233,6 +2270,7 @@ it("requires an approved environment and saves Python source without routine ack
           "python.program.read": {},
           "python.program.save": {},
           "python.environment.list": {},
+          "python.environment.authoring.read": {},
         },
         revisions: {
           metadata: 12,
@@ -2246,20 +2284,36 @@ it("requires an approved environment and saves Python source without routine ack
       index={0}
     />,
   );
+  const create = screen.getByRole("button", { name: "Create a program" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
   const save = screen.getByRole("button", { name: "Save and validate" });
   expect(save).toBeDisabled();
-  await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Refresh programs" }),
-    ).toBeEnabled(),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Read environments" }));
   await waitFor(() =>
     expect(screen.getByLabelText("Python program environment")).toHaveValue(
       `["approved-python","${"c".repeat(64)}"]`,
     ),
   );
-  fireEvent.click(screen.getByText("Create a program"));
+  await waitFor(() =>
+    expect(screen.getByLabelText("Python program source")).toHaveAttribute(
+      "data-completions",
+      expect.stringContaining('"label":"parents"'),
+    ),
+  );
+  expect(
+    calls.find(
+      (call) =>
+        (call.program as { function: string }).function ===
+        "python.environment.authoring.read",
+    ),
+  ).toMatchObject({
+    program: {
+      arguments: {
+        environmentId: "approved-python",
+        environmentStateToken: "c".repeat(64),
+      },
+    },
+  });
   fireEvent.change(screen.getByLabelText("Python rule key"), {
     target: { value: "forecast-builder" },
   });
@@ -2298,6 +2352,16 @@ it("requires an approved environment and saves Python source without routine ack
       }),
     }),
     expect.objectContaining({
+      program: {
+        languageVersion: 2,
+        function: "python.environment.authoring.read",
+        arguments: {
+          environmentId: "approved-python",
+          environmentStateToken: "c".repeat(64),
+        },
+      },
+    }),
+    expect.objectContaining({
       path: "/api/python-program",
       confirmed: true,
       program: expect.objectContaining({
@@ -2321,9 +2385,24 @@ it("requires an approved environment and saves Python source without routine ack
   ]);
 });
 
-it.each([false, true])(
-  "reads current Python source and honors a keyboard focus change (%s)",
-  async (movedFocus) => {
+it.each([
+  [false, false, false],
+  [true, false, false],
+  [false, true, false],
+  [true, true, false],
+  [true, false, true],
+])(
+  "reads current Python source and honors a keyboard focus change (moved=%s, frameBeforeCommit=%s, library=%s)",
+  async (movedFocus, frameBeforeCommit, libraryFocus) => {
+    if (frameBeforeCommit)
+      vi.stubGlobal(
+        "requestAnimationFrame",
+        (callback: FrameRequestCallback) => {
+          // React's asynchronous commit need not precede the next browser frame.
+          callback(performance.now());
+          return 0;
+        },
+      );
     const calls: Array<Record<string, unknown>> = [];
     let releaseRead: () => void = () => {};
     const reading = new Promise<void>((resolve) => {
@@ -2437,7 +2516,11 @@ it.each([false, true])(
     expect(screen.queryByText("approved-python")).not.toBeInTheDocument();
     viewCode.focus();
     fireEvent.click(viewCode);
-    if (movedFocus) anotherAction.focus();
+    if (movedFocus)
+      (libraryFocus
+        ? screen.getByLabelText("Find a program")
+        : anotherAction
+      ).focus();
     await act(async () => releaseRead());
     await waitFor(() =>
       expect(screen.getByLabelText("Authorized Python source")).toHaveValue(
@@ -2448,16 +2531,13 @@ it.each([false, true])(
     expect(
       screen.getByText("This program does not require parameters."),
     ).toBeInTheDocument();
-    await act(async () => {
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => resolve()),
-      );
-    });
-    expect(
-      movedFocus
-        ? anotherAction
-        : screen.getByLabelText("Python program detail"),
-    ).toHaveFocus();
+    await waitFor(() =>
+      expect(
+        movedFocus && !libraryFocus
+          ? anotherAction
+          : screen.getByLabelText("Python program detail"),
+      ).toHaveFocus(),
+    );
     expect(calls).toEqual([
       expect.objectContaining({
         workspaceId: "ws",
@@ -2597,6 +2677,15 @@ it.each([
     expect(
       screen.getByText(/Use its current definition in Rules/),
     ).toBeInTheDocument();
+    const validationPanel = screen.getByRole("region", {
+      name: "Validate saved source",
+    });
+    expect(within(validationPanel).getByRole("status")).toBeVisible();
+    expect(within(validationPanel).getByRole("status")).toHaveTextContent(
+      currentValidation || state === "inactive-stale-validation"
+        ? "Validation: passed"
+        : "Validation: expired",
+    );
     const activation = screen.getByRole("button", { name: "Activate source" });
     if (currentValidation) expect(activation).toBeEnabled();
     else expect(activation).toBeDisabled();
@@ -2606,25 +2695,17 @@ it.each([
         .hasAttribute("disabled"),
     ).toBe(!active);
     expect(
-      screen.getByText(/An expired build does not itself deactivate/),
+      screen.getByText(/An expired validation result does not deactivate/),
     ).toBeInTheDocument();
     expect(
       screen.getAllByText(pythonProgramAvailabilityLabel(program)),
     ).toHaveLength(2);
-    // jsdom does not implement the browser's scrollIntoView method.
-    Object.defineProperty(
-      screen.getByLabelText("New Python program"),
-      "scrollIntoView",
-      { value: vi.fn() },
-    );
     fireEvent.click(
       screen.getByRole("button", { name: "Edit current source" }),
     );
     await screen.findByText(/Saving changed source makes its owner Inactive/);
     expect(
-      screen.getByText(
-        /appropriate current Validation or supported private Test/,
-      ),
+      screen.getByText(/Save and validate this source before activation/),
     ).toBeInTheDocument();
     expect(effects).toEqual([]);
   },
@@ -2640,6 +2721,7 @@ it("keeps a design-only edit bound to its original source when another program o
     entryPoint: "build",
     environmentId: "forecast-builder",
     environmentStateToken: "d".repeat(64),
+    environmentAuthoring: sdkGuidance("forecast-builder", "d".repeat(64)),
     sourceDigest: "a".repeat(64),
     declaredOutput: { kind: "ApplicationRule", definitionId: "Forecast" },
     defined: true,
@@ -2656,6 +2738,7 @@ it("keeps a design-only edit bound to its original source when another program o
     programId: "operations-source",
     stateToken: "4".repeat(64),
     environmentId: "operations-builder",
+    environmentAuthoring: sdkGuidance("operations-builder", "d".repeat(64)),
     declaredOutput: { kind: "ApplicationRule", definitionId: "Operations" },
   };
   const runtimeRequests: string[] = [];
@@ -2740,13 +2823,21 @@ it("keeps a design-only edit bound to its original source when another program o
     await screen.findByRole("button", { name: "Edit current source" }),
   );
   expect(
-    screen.getByText("Approved environment: forecast-builder"),
+    screen.getByText("Python environment: forecast-builder"),
   ).toBeInTheDocument();
   expect(screen.queryByText("Create a program")).toBeNull();
   expect(screen.queryByLabelText("Python program environment")).toBeNull();
   const replacement = draft.sourceText + "\n# revised forecast";
   const editor = screen.getByLabelText("Python program source");
+  await waitFor(() =>
+    expect(editor).toHaveAttribute(
+      "data-completions",
+      expect.stringContaining('"label":"parents"'),
+    ),
+  );
   fireEvent.change(editor, { target: { value: replacement } });
+  fireEvent.click(screen.getByRole("button", { name: "All programs" }));
+  expect(screen.getByText("Unsaved source: Forecast")).toBeVisible();
   fireEvent.click(
     screen.getByRole("button", { name: "View code for Operations" }),
   );
@@ -2755,7 +2846,18 @@ it("keeps a design-only edit bound to its original source when another program o
       runtimeRequests.filter((name) => name === "python.program.read"),
     ).toHaveLength(2),
   );
-  expect(editor).toHaveValue(replacement);
+  await screen.findByRole("article", { name: "Python program detail" });
+  fireEvent.click(screen.getByRole("button", { name: "Resume editing" }));
+  expect(screen.getByLabelText("Python program source")).toHaveValue(
+    replacement,
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Python program source")).toHaveAttribute(
+      "data-completions",
+      expect.stringContaining('"label":"parents"'),
+    ),
+  );
+  expect(runtimeRequests).not.toContain("python.environment.authoring.read");
   expect(saved).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Save and validate" }));
   await waitFor(() => expect(saved).toHaveLength(1));
@@ -2918,10 +3020,17 @@ it("creates a schedule from its own workspace and invalidates review when its pr
           : body.program.function === "security.identity.current.read"
             ? { issuer: "owner", subjectId: "owner" }
             : body.program.function === "python.program.list"
-              ? { programs: [program], nextAfterProgramId: null }
+              ? {
+                  programs: [
+                    program,
+                    { ...program, programId: "alternate-builder" },
+                  ],
+                  nextAfterProgramId: null,
+                }
               : body.program.function === "python.program.read"
                 ? {
                     ...program,
+                    programId: body.program.arguments.programId,
                     parameterSchema: {
                       type: "object",
                       properties: {
@@ -3025,14 +3134,16 @@ it("creates a schedule from its own workspace and invalidates review when its pr
       }}
     />,
   );
-  const review = screen.getByRole("radio", { name: "Review save" });
+  fireEvent.click(screen.getByRole("button", { name: "Create a schedule" }));
+  const review = screen.getByRole("button", { name: "Save schedule" });
   expect(review).toBeDisabled();
-  fireEvent.click(await screen.findByRole("button", { name: "Use Forecast" }));
-  await waitFor(() =>
-    expect(screen.getByText(/Program:/)).toHaveTextContent(
-      "forecast-builder (Active)",
-    ),
-  );
+  await screen.findByRole("option", {
+    name: /Forecast · forecast-builder · Active/,
+  });
+  fireEvent.change(screen.getByRole("combobox", { name: "Schedule program" }), {
+    target: { value: "forecast-builder" },
+  });
+  await screen.findByLabelText("rate");
   fireEvent.change(screen.getByLabelText("rate"), {
     target: { value: "1.123456789012" },
   });
@@ -3050,26 +3161,32 @@ it("creates a schedule from its own workspace and invalidates review when its pr
     target: { value: "2026-12-01T01:00" },
   });
   expect(review).toBeEnabled();
-  fireEvent.click(review);
-  expect(review).toBeChecked();
-  fireEvent.click(screen.getByRole("button", { name: "Use Forecast" }));
-  expect(review).not.toBeChecked();
+
+  expect(
+    calls.filter((call) => call.program.function === "python.schedule.save"),
+  ).toHaveLength(0);
+  fireEvent.change(screen.getByRole("combobox", { name: "Schedule program" }), {
+    target: { value: "alternate-builder" },
+  });
+  expect(review).not.toHaveAttribute("aria-pressed");
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Refresh programs" }),
+      screen.getByRole("button", { name: "Refresh program choices" }),
     ).toBeEnabled(),
   );
-  fireEvent.click(review);
+  fireEvent.change(screen.getByRole("combobox", { name: "Schedule program" }), {
+    target: { value: "forecast-builder" },
+  });
+  await waitFor(() => expect(review).toBeEnabled());
+
   fireEvent.change(screen.getByLabelText("Schedule execution authority"), {
     target: { value: "other-authority" },
   });
-  expect(review).not.toBeChecked();
+  expect(review).not.toHaveAttribute("aria-pressed");
   expect(review).toBeDisabled();
   await waitFor(() => expect(review).toBeEnabled());
+
   fireEvent.click(review);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Apply reviewed schedule action" }),
-  );
   await screen.findByText("Schedule Saved was recorded.");
   const saves = calls.filter(
     (call) => call.program.function === "python.schedule.save",
@@ -3081,7 +3198,7 @@ it("creates a schedule from its own workspace and invalidates review when its pr
     programSourceToken: "c".repeat(64),
     parameters: { rate: "1.123456789012", enabled: false },
     intervalSeconds: 3600,
-    firstDueAt: new Date("2026-12-01T01:00").toISOString(),
+    firstDueAt: "2026-12-01T01:00:00.000Z",
     catchUpPolicy: "latest",
     maxCatchUp: 1,
     delegationId: "other-authority",
@@ -3129,6 +3246,7 @@ it("reads Metadata through unchanged authorized V2 programs", async () => {
                 status: "Active",
               },
             ],
+            view: "basic",
             nextAfterMemberId: null,
             metadataRevision: 12,
           },
@@ -3175,7 +3293,7 @@ it("reads Metadata through unchanged authorized V2 programs", async () => {
   await waitFor(() =>
     expect(screen.getByRole("button", { name: /Revenue/ })).toBeInTheDocument(),
   );
-  expect(screen.getByText("Current model loaded")).toBeInTheDocument();
+  expect(screen.getByLabelText("Metadata dimension")).toBeEnabled();
   expect(calls).toEqual([
     expect.objectContaining({
       program: expect.objectContaining({
@@ -3188,8 +3306,9 @@ it("reads Metadata through unchanged authorized V2 programs", async () => {
         function: "metadata.member.list",
         arguments: {
           dimension: "Account",
-          limit: 100,
+          limit: 500,
           expectedMetadataRevision: 12,
+          view: "basic",
         },
       }),
     }),
@@ -3278,6 +3397,7 @@ it("opens Calculation rules directly for a group runner and offers its authorize
   expect(
     screen.getByRole("button", { name: "Calculation rules" }),
   ).toHaveAttribute("aria-current", "page");
+  fireEvent.click(screen.getByText("Help & reference"));
   expect(
     screen.getByRole("button", { name: "Function reference" }),
   ).toBeVisible();
@@ -3285,7 +3405,7 @@ it("opens Calculation rules directly for a group runner and offers its authorize
     screen.queryByRole("button", { name: "Python programs" }),
   ).not.toBeInTheDocument();
   expect(
-    screen.queryByRole("button", { name: "Schedules" }),
+    screen.queryByRole("button", { name: "Rule schedules" }),
   ).not.toBeInTheDocument();
   await waitFor(() => expect(reads).toEqual(["application.rule.list"]));
 });
@@ -3295,7 +3415,7 @@ it("renders unavailable journeys without inventing access", async () => {
     "fetch",
     vi.fn(async () => new Response(JSON.stringify({ tasks: [] }))),
   );
-  render(
+  const view = render(
     <CapabilityArea
       area="data"
       app={{
@@ -3317,23 +3437,45 @@ it("renders unavailable journeys without inventing access", async () => {
     />,
   );
   expect(
-    screen.getByRole("heading", { name: "Load governed CSV data" }),
+    screen.getByRole("heading", { name: "Import CSV data" }),
   ).toBeInTheDocument();
   expect(
-    screen.queryByRole("heading", { name: "Export governed snapshot" }),
+    screen.queryByRole("heading", { name: "Export snapshot" }),
   ).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Export" }));
   expect(
-    screen.queryByRole("heading", { name: "Load governed CSV data" }),
+    screen.queryByRole("heading", { name: "Import CSV data" }),
   ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByText("Help & reference"));
   fireEvent.click(screen.getByRole("button", { name: "Function reference" }));
   expect(screen.getByText("facts.transfer.export.request")).toBeInTheDocument();
   expect(screen.getByText("facts.line-detail.replace")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Recent activity" }));
-  await screen.findByText("No recent governed data activity is visible.");
-  expect(screen.getByRole("link", { name: "Open Monitor →" })).toHaveAttribute(
+  view.rerender(
+    <CapabilityArea
+      area="data"
+      section="activity"
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "Plan",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: { role: "Reader", workspaceAdministrator: false },
+        functions: {},
+        enabledCapabilities: [],
+        revisions: { metadata: 1, data: 1, policy: 1, security: 1, commit: 1 },
+      }}
+      index={0}
+    />,
+  );
+  await screen.findByText("No recent transfer activity is visible.");
+  expect(
+    screen.getByRole("heading", { name: "Transfer activity" }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Open Activity →" })).toHaveAttribute(
     "href",
-    "#/monitor/0",
+    "#/monitor/0?workspace=ws&application=app",
   );
 });
 
@@ -3462,7 +3604,7 @@ it.each([
       `${label} are unavailable in the current application catalogue. Choose another workspace or inspect Function reference.`,
     );
     expect(
-      screen.getByRole("heading", { name: label, level: 2 }),
+      screen.getByRole("heading", { name: label, level: 1 }),
     ).toBeVisible();
     expect(
       screen.queryByRole("button", {
@@ -3576,6 +3718,18 @@ it("shows governed data activity from the unchanged task-list contract", async (
 
 it("guards a focused workspace change before unmounting the edited program", async () => {
   let accept: (() => void) | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const fn = JSON.parse(String(init?.body)).program.function;
+      return Response.json({
+        result:
+          fn === "python.environment.list"
+            ? { environments: [], nextAfterEnvironmentId: null }
+            : { programs: [], nextAfterProgramId: null },
+      });
+    }),
+  );
   render(
     <CapabilityArea
       area="rules"
@@ -3614,10 +3768,20 @@ it("guards a focused workspace change before unmounting the edited program", asy
   );
   fireEvent.click(screen.getByRole("button", { name: "Python programs" }));
   act(() => accept?.());
-  fireEvent.click(screen.getByText("Create a program"));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Create a program" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Create a program" }));
   fireEvent.change(screen.getByLabelText("Python rule key"), {
     target: { value: "unsaved-builder" },
   });
+  fireEvent.click(
+    within(
+      screen.getByRole("article", { name: "New Python program" }),
+    ).getByText("Help & reference"),
+  );
   fireEvent.click(screen.getByRole("button", { name: "Function reference" }));
   expect(screen.getByLabelText("Python rule key")).toHaveValue(
     "unsaved-builder",
@@ -3635,7 +3799,12 @@ it("guards a focused workspace change before unmounting the edited program", asy
   ).toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Python programs" }));
   act(() => accept?.());
-  fireEvent.click(screen.getByText("Create a program"));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Create a program" }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Create a program" }));
   expect(screen.getByLabelText("Python rule key")).toHaveValue("");
 });
 
@@ -3827,7 +3996,7 @@ it.each(["build unavailable", "run unavailable", "typed source"] as const)(
         name: "Reconcile original execution",
       }),
     );
-    await screen.findByText(/Original Plan: sealed/);
+    await screen.findByText(/Original Plan: complete/);
     expect(
       screen.queryByRole("button", { name: "Run current saved source" }),
     ).not.toBeInTheDocument();
@@ -3855,3 +4024,1135 @@ it.each(["build unavailable", "run unavailable", "typed source"] as const)(
     ).toHaveLength(1);
   },
 );
+
+it("automatically reads current environments and ignores prior-context or closed-editor responses", async () => {
+  const app = {
+    workspaceId: "ws",
+    applicationId: "automatic-environments",
+    name: "Planning",
+    status: "Active",
+  };
+  const catalog = (metadata: number): ApplicationCatalog => ({
+    applicationAccess: { role: "Editor", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: {
+      "python.program.list": {},
+      "python.program.read": {},
+      "python.program.save": {},
+      "python.environment.list": {},
+    },
+    revisions: {
+      metadata,
+      policy: 1,
+      data: 0,
+      security: 1,
+      commit: 0,
+      schemaEpoch: 1,
+    },
+  });
+  const environmentReads: Array<{
+    finish: (response: Response) => void;
+    signal: AbortSignal;
+  }> = [];
+  const response = (environment_id: string) =>
+    Response.json({
+      result: {
+        environments: [
+          {
+            environment_id,
+            state_token: "c".repeat(64),
+            status: "Active",
+            image_digest: "sha256:builder",
+          },
+        ],
+        nextAfterEnvironmentId: null,
+      },
+    });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "python.program.list")
+        return Response.json({
+          result: { programs: [], nextAfterProgramId: null },
+        });
+      expect(body.program.function).toBe("python.environment.list");
+      return new Promise<Response>((finish) =>
+        environmentReads.push({ finish, signal: init.signal }),
+      );
+    }),
+  );
+  const view = (metadata: number, application = app) => (
+    <CapabilityArea
+      area="rules"
+      section="python"
+      index={0}
+      app={application}
+      catalog={catalog(metadata)}
+    />
+  );
+  const { rerender } = render(view(1));
+  const create = screen.getByRole("button", { name: "Create a program" });
+  await waitFor(() => expect(create).toBeEnabled());
+  fireEvent.click(create);
+  await waitFor(() => expect(environmentReads).toHaveLength(1));
+  expect(
+    screen.getByRole("combobox", { name: "Python program environment" }),
+  ).toBeDisabled();
+  rerender(view(2));
+  await waitFor(() => expect(environmentReads).toHaveLength(2));
+  expect(environmentReads[0].signal.aborted).toBe(true);
+  await act(async () => environmentReads[0].finish(response("old-context")));
+  expect(screen.queryByRole("option", { name: "old-context" })).toBeNull();
+  await act(async () =>
+    environmentReads[1].finish(response("current-context")),
+  );
+  expect(
+    screen.getByRole("combobox", { name: "Python program environment" }),
+  ).toHaveValue(`["current-context","${"c".repeat(64)}"]`);
+  rerender(view(2));
+  expect(environmentReads).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh environments" }));
+  await waitFor(() => expect(environmentReads).toHaveLength(3));
+  fireEvent.click(screen.getByRole("button", { name: "All programs" }));
+  expect(create).toHaveFocus();
+  expect(environmentReads[2].signal.aborted).toBe(true);
+  await act(async () => environmentReads[2].finish(response("closed-editor")));
+  expect(
+    screen.queryByRole("combobox", { name: "Python program environment" }),
+  ).toBeNull();
+  fireEvent.click(create);
+  await waitFor(() => expect(environmentReads).toHaveLength(4));
+  rerender(view(1, { ...app, applicationId: "automatic-environments-2" }));
+  expect(environmentReads[3].signal.aborted).toBe(true);
+  const secondCreate = screen.getByRole("button", { name: "Create a program" });
+  await waitFor(() => expect(secondCreate).toBeEnabled());
+  fireEvent.click(secondCreate);
+  await waitFor(() => expect(environmentReads).toHaveLength(5));
+  await act(async () =>
+    environmentReads[3].finish(response("previous-application")),
+  );
+  expect(
+    screen.queryByRole("option", { name: "previous-application" }),
+  ).toBeNull();
+  await act(async () =>
+    environmentReads[4].finish(response("second-application")),
+  );
+  expect(
+    screen.getByRole("combobox", { name: "Python program environment" }),
+  ).toHaveValue(`["second-application","${"c".repeat(64)}"]`);
+});
+
+it("automatically loads program schedules and rejects a late catalogue from another application", async () => {
+  const pending: Array<{
+    applicationId: string;
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      expect(body.program.function).toBe("python.schedule.list");
+      return new Promise<Response>((resolve) =>
+        pending.push({
+          applicationId: body.applicationId,
+          signal: init.signal,
+          resolve,
+        }),
+      );
+    }),
+  );
+  const application = {
+    workspaceId: "ws",
+    applicationId: "first",
+    name: "First",
+    status: "Active",
+  };
+  const catalog: ApplicationCatalog = {
+    applicationAccess: { role: "Administrator", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: { "python.schedule.list": {}, "python.schedule.read": {} },
+    revisions: {
+      metadata: 1,
+      data: 1,
+      policy: 1,
+      security: 1,
+      commit: 1,
+      schemaEpoch: 413,
+    },
+  };
+  const view = render(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={application}
+      catalog={catalog}
+    />,
+  );
+  await waitFor(() => expect(pending).toHaveLength(1));
+  view.rerender(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={{ ...application, applicationId: "second", name: "Second" }}
+      catalog={catalog}
+    />,
+  );
+  await waitFor(() => expect(pending).toHaveLength(2));
+  expect(pending[0].signal.aborted).toBe(true);
+  const schedule = (schedule_id: string) => ({
+    schedule_id,
+    state_token: "a".repeat(64),
+    status: "Active",
+    program_id: "planning-process",
+    program_source_token: "b".repeat(64),
+    parameter_values: {},
+    interval_seconds: 3600,
+    first_due_at: "2026-12-01T01:00:00Z",
+    catch_up_policy: "latest",
+    max_catch_up: 1,
+    delegation_id: "planning-authority",
+    delegation_state_token: "c".repeat(64),
+    last_due_at: null,
+  });
+  await act(async () =>
+    pending[1].resolve(
+      Response.json({
+        result: {
+          schedules: [schedule("second-schedule")],
+          nextAfterScheduleId: null,
+        },
+      }),
+    ),
+  );
+  expect(await screen.findByText("second-schedule")).toBeVisible();
+  await act(async () =>
+    pending[0].resolve(
+      Response.json({
+        result: {
+          schedules: [schedule("first-schedule")],
+          nextAfterScheduleId: null,
+        },
+      }),
+    ),
+  );
+  expect(screen.queryByText("first-schedule")).not.toBeInTheDocument();
+  const { functions: original } = catalog;
+  view.rerender(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={{ ...application, applicationId: "second" }}
+      catalog={{
+        ...catalog,
+        functions: { "python.schedule.read": original["python.schedule.read"] },
+      }}
+    />,
+  );
+  expect(screen.queryByText("second-schedule")).not.toBeInTheDocument();
+});
+
+it("keeps the saved due instant and sub-millisecond precision when only other schedule fields change", () => {
+  const saved = "2026-10-25T01:30:45.123456+00:00";
+  expect(utcDateTimeInput(saved)).toBe("2026-10-25T01:30:45.123");
+  expect(utcDateTimeValue(utcDateTimeInput(saved), saved)).toBe(saved);
+  expect(utcDateTimeValue("2026-10-25T02:30:45.123", saved)).toBe(
+    "2026-10-25T02:30:45.123Z",
+  );
+  expect(utcDateTimeValue("2026-12-01T01:00")).toBe("2026-12-01T01:00:00.000Z");
+});
+
+it("ignores an earlier application's source read and releases its loading state", async () => {
+  const pending: Array<{
+    applicationId: string;
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  const program = (id: string) => ({
+    programId: "builder",
+    stateToken: "a".repeat(64),
+    sourceToken: (id === "first" ? "b" : "c").repeat(64),
+    sourceDigest: "d".repeat(64),
+    status: "Inactive",
+    entryPoint: "build",
+    environmentId: "builder",
+    environmentStateToken: "e".repeat(64),
+    declaredOutput: null,
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "python.program.list")
+        return Response.json({
+          result: {
+            programs: [program(body.applicationId)],
+            nextAfterProgramId: null,
+          },
+        });
+      expect(body.program.function).toBe("python.program.read");
+      return new Promise<Response>((resolve) =>
+        pending.push({
+          applicationId: body.applicationId,
+          signal: init.signal,
+          resolve,
+        }),
+      );
+    }),
+  );
+  const application = {
+    workspaceId: "ws",
+    applicationId: "first",
+    name: "First",
+    status: "Active",
+  };
+  const catalog: ApplicationCatalog = {
+    applicationAccess: { role: "Administrator", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: { "python.program.list": {}, "python.program.read": {} },
+    revisions: {
+      metadata: 1,
+      data: 1,
+      policy: 1,
+      security: 1,
+      commit: 1,
+      schemaEpoch: 413,
+    },
+  };
+  const view = render(
+    <CapabilityArea
+      area="rules"
+      section="python"
+      index={0}
+      app={application}
+      catalog={catalog}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "View code for Builder" }),
+  );
+  await waitFor(() => expect(pending).toHaveLength(1));
+  view.rerender(
+    <CapabilityArea
+      area="rules"
+      section="python"
+      index={0}
+      app={{ ...application, applicationId: "second" }}
+      catalog={catalog}
+    />,
+  );
+  await waitFor(() => expect(pending[0].signal.aborted).toBe(true));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "View code for Builder" }),
+    ).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  fireEvent.click(
+    screen.getByRole("button", { name: "View code for Builder" }),
+  );
+  await waitFor(() => expect(pending).toHaveLength(2));
+  const response = (id: string) =>
+    Response.json({
+      result: {
+        ...program(id),
+        defined: true,
+        parameterSchema: { type: "object", properties: {} },
+        sourceText: `# source of ${id}\ndef build(context, parameters):\n    return context.app`,
+      },
+    });
+  await act(async () => pending[1].resolve(response("second")));
+  expect(await screen.findByText(/source of second/)).toBeVisible();
+  await act(async () => pending[0].resolve(response("first")));
+  expect(screen.queryByText(/source of first/)).not.toBeInTheDocument();
+});
+
+it("inspects changed schedule bindings without adopting them until the user chooses each version", async () => {
+  const source = {
+    programId: "builder",
+    stateToken: "a".repeat(64),
+    sourceToken: "b".repeat(64),
+    sourceDigest: "d".repeat(64),
+    status: "Active",
+    entryPoint: "build",
+    environmentId: "builder",
+    environmentStateToken: "e".repeat(64),
+    declaredOutput: null,
+  };
+  const schedule = {
+    schedule_id: "morning",
+    state_token: "a".repeat(64),
+    status: "Active",
+    program_id: "builder",
+    program_source_token: "c".repeat(64),
+    parameter_values: {},
+    interval_seconds: 3600,
+    first_due_at: "2026-12-01T01:00:12.123456Z",
+    catch_up_policy: "latest",
+    max_catch_up: 1,
+    delegation_id: "automation",
+    delegation_state_token: "c".repeat(64),
+    last_due_at: null,
+  };
+  const authority = {
+    delegation_id: "automation",
+    state_token: "d".repeat(64),
+    status: "Active",
+    issuer: "fixture",
+    subject_id: "operator",
+    operation_scope: ["python.program.build", "python.program.run"],
+    valid_from: "2020-01-01T00:00:00Z",
+    valid_until: "2099-01-01T00:00:00Z",
+  };
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      calls.push(program.function);
+      const result =
+        program.function === "python.program.list"
+          ? { programs: [source], nextAfterProgramId: null }
+          : program.function === "python.program.read"
+            ? {
+                ...source,
+                defined: true,
+                parameterSchema: { type: "object", properties: {} },
+                sourceText:
+                  "def build(context, parameters):\n    return context.app",
+              }
+            : program.function === "execution.delegation.list"
+              ? { delegations: [authority], nextAfterDelegationId: null }
+              : program.function === "execution.delegation.read"
+                ? { defined: true, delegation: authority }
+                : program.function === "python.schedule.list"
+                  ? { schedules: [schedule], nextAfterScheduleId: null }
+                  : { defined: true, schedule };
+      return Response.json({ result });
+    }),
+  );
+  const catalog: ApplicationCatalog = {
+    applicationAccess: { role: "Administrator", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: Object.fromEntries(
+      [
+        "python.program.list",
+        "python.program.read",
+        "execution.delegation.list",
+        "execution.delegation.read",
+        "python.schedule.list",
+        "python.schedule.read",
+        "python.schedule.save",
+      ].map((fn) => [fn, {}]),
+    ),
+    revisions: {
+      metadata: 1,
+      data: 1,
+      policy: 1,
+      security: 1,
+      commit: 1,
+      schemaEpoch: 413,
+    },
+  };
+  render(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "App",
+        status: "Active",
+      }}
+      catalog={catalog}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  const sourceChoice = await screen.findByRole("button", {
+    name: "Use current program version",
+  });
+  const authorityChoice = await screen.findByRole("button", {
+    name: "Use current authority version",
+  });
+  const save = screen.getByRole("button", { name: "Save changes…" });
+  expect(save).toBeDisabled();
+  fireEvent.click(sourceChoice);
+  expect(save).toBeDisabled();
+  fireEvent.click(authorityChoice);
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  const change = screen.getByRole("region", { name: "Schedule change" });
+  expect(change).toHaveTextContent(
+    "Saving these changes deactivates this schedule and stops future dispatch.",
+  );
+  expect(
+    within(change).getByRole("button", { name: "Save and deactivate" }),
+  ).toBeEnabled();
+  fireEvent.change(screen.getByLabelText("Python schedule interval seconds"), {
+    target: { value: "7200" },
+  });
+  expect(
+    screen.queryByRole("region", { name: "Schedule change" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(save);
+  expect(
+    screen.getByRole("button", { name: "Save and deactivate" }),
+  ).toBeEnabled();
+  expect(
+    calls.every((fn) => fn.endsWith(".read") || fn.endsWith(".list")),
+  ).toBe(true);
+});
+
+it("distinguishes a failed scheduled-run list from an empty application and retries only the read", async () => {
+  let attempts = 0;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "python.schedule.list")
+        return Response.json({
+          result: { schedules: [], nextAfterScheduleId: null },
+        });
+      expect(body.program.function).toBe("python.schedule.occurrence.list");
+      attempts += 1;
+      if (attempts === 1)
+        throw new Error("The run list is temporarily unavailable.");
+      return Response.json({
+        result: { occurrences: [], nextAfterOccurrenceId: null },
+      });
+    }),
+  );
+  render(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "Planning",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: {
+          role: "Administrator",
+          workspaceAdministrator: false,
+        },
+        enabledCapabilities: [],
+        functions: {
+          "python.schedule.list": {},
+          "python.schedule.read": {},
+          "python.schedule.occurrence.list": {},
+        },
+        revisions: {
+          metadata: 1,
+          data: 1,
+          policy: 1,
+          security: 1,
+          commit: 1,
+          schemaEpoch: 413,
+        },
+      }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Scheduled runs" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "temporarily unavailable",
+  );
+  expect(
+    screen.queryByText("No schedule runs are available."),
+  ).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Retry scheduled runs" }));
+  expect(
+    await screen.findByText("No schedule runs are available."),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(attempts).toBe(2);
+});
+
+it("replaces an authority with its exact original version, schedule restriction, additional operations and UTC precision", async () => {
+  const original = {
+    delegation_id: "scheduled-planning",
+    state_token: "a".repeat(64),
+    status: "Active",
+    issuer: "fixture",
+    subject_id: "planner",
+    operation_scope: [
+      "application.rule.run",
+      "python.program.build",
+      "python.program.run",
+    ],
+    valid_from: "2026-10-25T01:30:45.123456+00:00",
+    valid_until: "2027-10-25T01:30:45.654321+00:00",
+    schedule_id: "month-end-consolidation",
+  };
+  const effects: Array<Record<string, unknown>> = [];
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const fn = body.program.function;
+      let result;
+      if (fn === "execution.delegation.list")
+        result = { delegations: [original], nextAfterDelegationId: null };
+      else if (fn === "execution.delegation.read")
+        result = { defined: true, delegation: original };
+      else if (fn === "security.identity.current.read")
+        result = { issuer: "fixture", subjectId: "owner" };
+      else if (fn === "security.application.subject.list")
+        result = {
+          subjects: [
+            {
+              selectionKey: "planner",
+              username: "planner@example.test",
+              displayName: "Planner",
+            },
+          ],
+          nextAfterSelectionKey: null,
+        };
+      else {
+        expect(fn).toBe("execution.delegation.create");
+        effects.push(body.program.arguments);
+        result = {
+          operationId: body.idempotencyKey,
+          delegationId: original.delegation_id,
+          status: "Active",
+          stateToken: "b".repeat(64),
+          policyRevision: 8,
+        };
+      }
+      return Response.json({ languageVersion: 2, function: fn, result });
+    }),
+  );
+  installOperationAdmissionFixture("7");
+  render(
+    <CapabilityArea
+      area="rules"
+      section="authorities"
+      index={0}
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "Plan",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: {
+          role: "Administrator",
+          workspaceAdministrator: false,
+        },
+        enabledCapabilities: [],
+        functions: {
+          "execution.delegation.list": {},
+          "execution.delegation.read": {},
+          "execution.delegation.create": {},
+          "security.identity.current.read": {},
+          "security.application.subject.list": {},
+        },
+        revisions: {
+          metadata: 4,
+          data: 1,
+          policy: 7,
+          security: 2,
+          commit: 10,
+          schemaEpoch: 413,
+        },
+      }}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Replace authority" }),
+  );
+  expect(screen.getByLabelText("Execution authority code")).toHaveAttribute(
+    "readonly",
+  );
+  expect(
+    screen.getByText("Additional operations retained: Run calculation rules"),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Run sealed plans" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save replacement" }));
+  await screen.findByText("Authority saved.");
+  expect(effects).toEqual([
+    {
+      delegationId: original.delegation_id,
+      expectedStateToken: original.state_token,
+      expectedMetadataRevision: 4,
+      expectedPolicyRevision: 7,
+      expectedSchemaEpoch: 413,
+      issuer: "fixture",
+      subjectId: "planner",
+      operationScope: ["python.program.build", "application.rule.run"],
+      validFrom: original.valid_from,
+      validUntil: original.valid_until,
+      scheduleId: original.schedule_id,
+    },
+  ]);
+  expect(confirm).toHaveBeenCalledWith(
+    "Replace scheduled-planning with these permissions and validity dates? The replacement will be active.",
+  );
+});
+
+it("cancels a pending authority inspection when the application changes and keeps the next read independent", async () => {
+  const pending: Array<{
+    applicationId: string;
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  const authority = (applicationId: string) => ({
+    delegation_id: `${applicationId}-authority`,
+    state_token: "a".repeat(64),
+    status: "Active",
+    issuer: "fixture",
+    subject_id: "planner",
+    operation_scope: ["python.program.build"],
+    valid_from: "2026-01-01T00:00:00Z",
+    valid_until: "2028-01-01T00:00:00Z",
+  });
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (body.program.function === "execution.delegation.list")
+        return Response.json({
+          result: {
+            delegations: [authority(body.applicationId)],
+            nextAfterDelegationId: null,
+          },
+        });
+      expect(body.program.function).toBe("execution.delegation.read");
+      return new Promise<Response>((resolve) =>
+        pending.push({
+          applicationId: body.applicationId,
+          signal: init.signal,
+          resolve,
+        }),
+      );
+    }),
+  );
+  const catalog: ApplicationCatalog = {
+    applicationAccess: { role: "Administrator", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: {
+      "execution.delegation.list": {},
+      "execution.delegation.read": {},
+    },
+    revisions: {
+      metadata: 1,
+      data: 1,
+      policy: 1,
+      security: 1,
+      commit: 1,
+      schemaEpoch: 413,
+    },
+  };
+  const app = {
+    workspaceId: "ws",
+    applicationId: "first",
+    name: "First",
+    status: "Active",
+  };
+  const view = render(
+    <CapabilityArea
+      area="rules"
+      section="authorities"
+      index={0}
+      app={app}
+      catalog={catalog}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  await waitFor(() => expect(pending).toHaveLength(1));
+  view.rerender(
+    <CapabilityArea
+      area="rules"
+      section="authorities"
+      index={0}
+      app={{ ...app, applicationId: "second" }}
+      catalog={catalog}
+    />,
+  );
+  await screen.findByText("second-authority");
+  expect(pending[0].signal.aborted).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+  await waitFor(() => expect(pending).toHaveLength(2));
+  await act(async () =>
+    pending[0].resolve(
+      Response.json({
+        result: { defined: true, delegation: authority("first") },
+      }),
+    ),
+  );
+  expect(
+    screen.queryByRole("heading", { name: "first-authority" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Open" })).toBeDisabled();
+  await act(async () =>
+    pending[1].resolve(
+      Response.json({
+        result: { defined: true, delegation: authority("second") },
+      }),
+    ),
+  );
+  expect(
+    await screen.findByRole("heading", { name: "second-authority" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Reload authority" }),
+  ).toBeEnabled();
+});
+
+it("keeps replacement inputs but withdraws review when the application context changes", async () => {
+  const original = {
+    delegation_id: "planning",
+    state_token: "a".repeat(64),
+    status: "Active",
+    issuer: "fixture",
+    subject_id: "planner",
+    operation_scope: ["python.program.build"],
+    valid_from: "2026-01-01T00:00:00Z",
+    valid_until: "2028-01-01T00:00:00Z",
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      const fn = body.program.function;
+      let result;
+      if (fn === "execution.delegation.list")
+        result = { delegations: [original], nextAfterDelegationId: null };
+      else if (fn === "execution.delegation.read")
+        result = { defined: true, delegation: original };
+      else if (fn === "security.identity.current.read")
+        result = { issuer: "fixture", subjectId: "owner" };
+      else {
+        expect(fn).toBe("security.application.subject.list");
+        result = {
+          subjects: [
+            {
+              selectionKey: "planner",
+              username: "planner",
+              displayName: "Planner",
+            },
+          ],
+          nextAfterSelectionKey: null,
+        };
+      }
+      return Response.json({ result });
+    }),
+  );
+  const app = {
+    workspaceId: "ws",
+    applicationId: "app",
+    name: "Plan",
+    status: "Active",
+  };
+  const catalog: ApplicationCatalog = {
+    applicationAccess: { role: "Administrator", workspaceAdministrator: false },
+    enabledCapabilities: [],
+    functions: {
+      "execution.delegation.list": {},
+      "execution.delegation.read": {},
+      "execution.delegation.create": {},
+      "security.identity.current.read": {},
+      "security.application.subject.list": {},
+    },
+    revisions: {
+      metadata: 4,
+      data: 1,
+      policy: 7,
+      security: 2,
+      commit: 10,
+      schemaEpoch: 413,
+    },
+  };
+  const transition = vi.fn();
+  const view = render(
+    <CapabilityArea
+      area="rules"
+      section="authorities"
+      index={0}
+      app={app}
+      catalog={catalog}
+      onRequestTransition={transition}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Replace authority" }),
+  );
+  const until = screen.getByLabelText("Execution authority valid until");
+  fireEvent.change(until, { target: { value: "2029-01-01T01:30:45" } });
+  const review = screen.getByRole("button", { name: "Save replacement" });
+
+  expect(
+    screen.getByRole("button", { name: "Save replacement" }),
+  ).toBeEnabled();
+  view.rerender(
+    <CapabilityArea
+      area="rules"
+      section="authorities"
+      index={0}
+      app={app}
+      catalog={{ ...catalog, revisions: { ...catalog.revisions, policy: 8 } }}
+      onRequestTransition={transition}
+    />,
+  );
+  expect(
+    await screen.findByText(/The application context changed/),
+  ).toBeVisible();
+  expect(until).toHaveValue("2029-01-01T01:30:45.000");
+
+  expect(review).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Save replacement" }),
+  ).toBeDisabled();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Reload saved authority" }),
+  );
+  expect(transition).toHaveBeenCalledOnce();
+  expect(until).toHaveValue("2029-01-01T01:30:45.000");
+});
+
+it("closes run details without another request, restores the row, and ignores the closed read", async () => {
+  const item = {
+    workspace_id: "ws",
+    application_id: "app",
+    schedule_state_token: "b".repeat(64),
+    occurrence_id: "a".repeat(32),
+    schedule_id: "nightly-plan",
+    due_at: "2026-12-05T12:00:00Z",
+    status: "published",
+  };
+  let finish: (response: Response) => void = () => {};
+  let signal: AbortSignal | undefined;
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    const { program } = JSON.parse(String(init?.body));
+    if (program.function === "python.schedule.occurrence.read") {
+      signal = init?.signal as AbortSignal;
+      return new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+    }
+    return Response.json({
+      result:
+        program.function === "python.schedule.occurrence.list"
+          ? { occurrences: [item], nextAfterOccurrenceId: null }
+          : program.function === "python.schedule.list"
+            ? { schedules: [], nextAfterScheduleId: null }
+            : { programs: [], nextAfterProgramId: null },
+    });
+  });
+  vi.stubGlobal("fetch", fetch);
+  render(
+    <CapabilityArea
+      area="rules"
+      section="python-schedules"
+      index={0}
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "Plan",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: {
+          role: "Administrator",
+          workspaceAdministrator: false,
+        },
+        enabledCapabilities: [],
+        functions: Object.fromEntries(
+          [
+            "python.program.list",
+            "python.program.read",
+            "python.schedule.list",
+            "python.schedule.read",
+            "python.schedule.occurrence.list",
+            "python.schedule.occurrence.read",
+          ].map((name) => [name, {}]),
+        ),
+        revisions: {
+          metadata: 1,
+          policy: 1,
+          security: 1,
+          data: 1,
+          commit: 1,
+          schemaEpoch: 414,
+        },
+      }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("tab", { name: "Scheduled runs" }));
+  const query = screen.getByRole("searchbox", { name: "Find loaded run" });
+  fireEvent.change(query, { target: { value: "nightly" } });
+  const inspect = await screen.findByRole("button", { name: "Inspect run" });
+  inspect.focus();
+  fireEvent.click(inspect);
+  expect(screen.getByRole("heading", { name: "Run details" })).toHaveFocus();
+  expect(inspect).toHaveAttribute("aria-expanded", "true");
+  await screen.findByText("Checking the current schedule run…");
+  const count = fetch.mock.calls.length;
+  fireEvent.click(screen.getByRole("button", { name: "Close run details" }));
+  expect(inspect).toHaveFocus();
+  expect(query).toHaveValue("nightly");
+  expect(inspect).toHaveAttribute("aria-expanded", "false");
+  expect(fetch).toHaveBeenCalledTimes(count);
+  expect(signal?.aborted).toBe(true);
+  await act(async () =>
+    finish(Response.json({ result: { defined: true, occurrence: item } })),
+  );
+  expect(
+    screen.queryByRole("region", { name: "Run details" }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText("Run Published")).not.toBeInTheDocument();
+  fireEvent.click(inspect);
+  await waitFor(() => expect(fetch).toHaveBeenCalledTimes(count + 1));
+  await act(async () =>
+    finish(Response.json({ result: { defined: true, occurrence: item } })),
+  );
+  expect(await screen.findByText("Run Published")).toBeVisible();
+});
+
+it("releases validation controls when the build settles while source refresh is pending", async () => {
+  const validation = {
+    buildId: "e".repeat(32),
+    purpose: "Validation" as const,
+    status: "ready" as const,
+    current: true,
+    ownedByCaller: true,
+  };
+  const program = {
+    programId: "forecast",
+    stateToken: "b".repeat(64),
+    sourceToken: "c".repeat(64),
+    status: "Inactive",
+    entryPoint: "build",
+    environmentId: "approved",
+    environmentStateToken: "d".repeat(64),
+    sourceDigest: "a".repeat(64),
+    declaredOutput: null,
+    validation,
+    parameterSchema: { type: "object" },
+    sourceText: "def build(context, parameters):\n    return Program()",
+  };
+  let sourceReads = 0;
+  let buildReads = 0;
+  const requests: Array<Record<string, unknown>> = [];
+  let finish: (value: Response) => void = () => {};
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push(body);
+      if (body.action === "read") {
+        buildReads += 1;
+        if (buildReads === 1)
+          return Response.json({
+            result: {
+              buildId: validation.buildId,
+              purpose: "Validation",
+              status: "ready",
+              attempts: 0,
+              claimGeneration: 0,
+            },
+          });
+        return new Promise<Response>((resolve) => {
+          finish = resolve;
+        });
+      }
+      const fn = body.program?.function;
+      if (fn === "python.program.list")
+        return new Response(
+          JSON.stringify({
+            result: { programs: [program], nextAfterProgramId: null },
+          }),
+        );
+      if (fn === "python.program.read") {
+        sourceReads += 1;
+        if (sourceReads > 1) return new Promise<Response>(() => {});
+        return new Response(
+          JSON.stringify({ result: { ...program, defined: true } }),
+        );
+      }
+      throw new Error(`Unexpected request ${JSON.stringify(body)}`);
+    }),
+  );
+  render(
+    <CapabilityArea
+      area="rules"
+      section="python"
+      index={0}
+      app={{
+        workspaceId: "ws",
+        applicationId: "app",
+        name: "App",
+        status: "Active",
+      }}
+      catalog={{
+        applicationAccess: { role: "Editor", workspaceAdministrator: false },
+        enabledCapabilities: [],
+        functions: {
+          "python.program.list": {},
+          "python.program.read": {},
+          "python.program.validate": {},
+        },
+        revisions: {
+          metadata: 1,
+          policy: 1,
+          data: 0,
+          security: 1,
+          commit: 0,
+          schemaEpoch: 1,
+        },
+      }}
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", { name: "View code for Forecast" }),
+  );
+  const panel = await screen.findByRole("region", {
+    name: "Validate saved source",
+  });
+  const validate = within(panel).getByRole("button", {
+    name: "Validate saved source",
+  });
+  expect(within(panel).getByRole("status")).toHaveTextContent(
+    "Validation: queued",
+  );
+  expect(validate).toBeDisabled();
+  await waitFor(() => expect(buildReads).toBe(2), { timeout: 4000 });
+  expect(validate).toBeDisabled();
+  await act(async () =>
+    finish(
+      new Response(
+        JSON.stringify({
+          result: {
+            buildId: validation.buildId,
+            purpose: "Validation",
+            status: "sealed",
+            attempts: 1,
+            claimGeneration: 1,
+            planDigest: "f".repeat(64),
+          },
+        }),
+      ),
+    ),
+  );
+  expect(within(panel).getByRole("status")).toHaveTextContent(
+    "Validation: passed",
+  );
+  expect(validate).toBeEnabled();
+  expect(requests).toHaveLength(5);
+  expect(requests[4]).toMatchObject({
+    program: { function: "python.program.read" },
+  });
+  expect(requests[2]).toMatchObject({
+    action: "read",
+    buildId: validation.buildId,
+  });
+});

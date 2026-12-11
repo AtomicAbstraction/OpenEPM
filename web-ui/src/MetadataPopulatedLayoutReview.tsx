@@ -1,7 +1,8 @@
+import { MetadataTextInput } from "./MetadataTextField";
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ApiError, readProgram } from "./api";
-import { canonicalProgramDigest } from "./canonical-program-digest";
-import { validMetadataText } from "./MetadataCreate";
+import { canonicalProgramJson } from "./canonical-program-digest";
+import { validMetadataText } from "./metadata-create";
 import type { ReviewedLayoutReplacement } from "./LayoutReplacementRequest";
 import type { ApplicationCatalog, Scope } from "./types";
 
@@ -71,7 +72,20 @@ function dependencyKey(dependency: Dependency) {
   return JSON.stringify([dependency.kind, dependency.id]);
 }
 
-const layoutDigest = (value: unknown) => canonicalProgramDigest(value, true);
+async function layoutDigest(value: unknown) {
+  const ascii = canonicalProgramJson(value).replace(
+    /[\u007f-\uffff]/g,
+    (character) =>
+      "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
+  );
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(ascii),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
 
 function samePins(actual: Pins, expected: Pins) {
   return (
@@ -208,6 +222,9 @@ export function MetadataPopulatedLayoutReview({
   );
   const [dependencyPage, setDependencyPage] = useState(0);
   const decisionControlId = useId();
+  const impactHeading = useRef<HTMLHeadingElement>(null);
+  const dependencyHeading = useRef<HTMLHeadingElement>(null);
+  const previewOrigin = useRef<HTMLElement | null>(null);
   const mappingContext = JSON.stringify([
     app.workspaceId,
     app.applicationId,
@@ -222,8 +239,18 @@ export function MetadataPopulatedLayoutReview({
     setDependencyPage(0);
     setError("");
     setBusy(false);
+    previewOrigin.current = null;
     return () => controller.current?.abort();
   }, [mappingContext, source]);
+  useLayoutEffect(() => {
+    if (!review || busy) return;
+    const origin = previewOrigin.current;
+    previewOrigin.current = null;
+    if (origin && document.activeElement === origin) {
+      impactHeading.current?.focus({ preventScroll: true });
+      impactHeading.current?.scrollIntoView?.({ block: "start" });
+    }
+  }, [review, busy]);
 
   const count = source.coordinateCount.toLocaleString();
   const coordinates =
@@ -422,12 +449,30 @@ export function MetadataPopulatedLayoutReview({
   const remainingDecisions =
     dependencies?.filter((row) => !decisions[dependencyKey(row)]).length ?? 0;
   const windowStart = dependencyPage * dependencyPageSize;
+  function changeDependencyPage(page: number) {
+    setDependencyPage(page);
+    dependencyHeading.current?.focus({ preventScroll: true });
+    dependencyHeading.current?.scrollIntoView?.({ block: "start" });
+  }
   return (
     <section
       className="metadata-layout-review"
       aria-label="Populated layout review"
     >
-      <h3>Map existing data to the new dimension</h3>
+      <h3>Add {dimension.name || "this dimension"} to existing data</h3>
+      <ol className="layout-stage-summary" aria-label="Dimension layout stages">
+        <li aria-current={!impact ? "step" : undefined}>
+          1. Map existing coordinates{impact ? " · Previewed" : ""}
+        </li>
+        <li aria-current={impact ? "step" : undefined}>
+          2. Review impact and dependencies
+          {impact && dependencies && remainingDecisions === 0
+            ? " · Decisions complete"
+            : ""}
+        </li>
+        <li>3. Build private replacement</li>
+        <li>4. Review activation</li>
+      </ol>
       <p>
         Current grain{" "}
         {source.sourceAxes.map((axis) => axis.dimensionId).join(" × ")}
@@ -450,19 +495,24 @@ export function MetadataPopulatedLayoutReview({
         </label>
         <label>
           Existing data member name
-          <input
+          <MetadataTextInput
+            aria-label="Existing data member name"
             value={member.name}
-            maxLength={200}
-            onChange={(event) =>
-              onMemberChange({ ...member, name: event.target.value })
+            limit={200}
+            onValueChange={(value) =>
+              onMemberChange({ ...member, name: value })
             }
           />
         </label>
       </div>
       <button
         type="button"
-        disabled={!valid || busy}
-        onClick={() => void reviewMapping()}
+        aria-disabled={!valid || busy || undefined}
+        onClick={(event) => {
+          if (!valid || busy) return;
+          previewOrigin.current = event.currentTarget;
+          void reviewMapping();
+        }}
       >
         {busy
           ? "Checking layout impact…"
@@ -475,7 +525,7 @@ export function MetadataPopulatedLayoutReview({
       )}
       {impact && (
         <div className="metadata-layout-impact">
-          <h4>
+          <h4 ref={impactHeading} tabIndex={-1}>
             Proposed grain{" "}
             {source.sourceAxes.map((axis) => axis.dimensionId).join(" × ")} ×{" "}
             {dimension.dimensionId}
@@ -484,7 +534,7 @@ export function MetadataPopulatedLayoutReview({
             {count} {coordinates} would gain {member.name} ({member.memberId}
             ).
           </p>
-          <ul>
+          <ul className="metadata-layout-impact-counts">
             <li>{impact.facts.numericCells.toLocaleString()} numeric cells</li>
             <li>{impact.facts.textCells.toLocaleString()} text cells</li>
             <li>{impact.facts.detailLines.toLocaleString()} detail lines</li>
@@ -504,8 +554,13 @@ export function MetadataPopulatedLayoutReview({
             </li>
           </ul>
           {dependencies ? (
-            <section aria-label="Layout dependency decisions">
-              <h4>Dependency decisions</h4>
+            <section
+              className="metadata-layout-dependencies"
+              aria-label="Layout dependency decisions"
+            >
+              <h4 ref={dependencyHeading} tabIndex={-1}>
+                Dependency decisions
+              </h4>
               {dependencies.length === 0 ? (
                 <p>No rules or calculation publications require a decision.</p>
               ) : (
@@ -532,7 +587,7 @@ export function MetadataPopulatedLayoutReview({
                   >
                     Set all to Invalidate
                   </button>
-                  <ul>
+                  <ul className="metadata-layout-dependency-rows">
                     {dependencies
                       .slice(windowStart, windowStart + dependencyPageSize)
                       .map((row, index) => {
@@ -570,11 +625,11 @@ export function MetadataPopulatedLayoutReview({
                       })}
                   </ul>
                   {dependencies.length > dependencyPageSize && (
-                    <div>
+                    <div className="metadata-layout-dependency-pages">
                       <button
                         type="button"
                         disabled={dependencyPage === 0}
-                        onClick={() => setDependencyPage(dependencyPage - 1)}
+                        onClick={() => changeDependencyPage(dependencyPage - 1)}
                       >
                         Previous dependencies
                       </button>
@@ -592,7 +647,7 @@ export function MetadataPopulatedLayoutReview({
                           windowStart + dependencyPageSize >=
                           dependencies.length
                         }
-                        onClick={() => setDependencyPage(dependencyPage + 1)}
+                        onClick={() => changeDependencyPage(dependencyPage + 1)}
                       >
                         Next dependencies
                       </button>
@@ -607,25 +662,27 @@ export function MetadataPopulatedLayoutReview({
               replacement request.
             </p>
           )}
-          <button
-            type="button"
-            disabled={remainingDecisions > 0}
-            onClick={downloadReview}
-          >
-            Download reviewed mapping
-          </button>
-          {dependencies && onRequestReplacement && (
+          <div className="metadata-layout-review-actions">
             <button
               type="button"
-              disabled={remainingDecisions > 0 || !valid || busy}
-              onClick={() => {
-                const intent = reviewedReplacement();
-                if (intent) onRequestReplacement(intent);
-              }}
+              disabled={remainingDecisions > 0}
+              onClick={downloadReview}
             >
-              Request private replacement
+              Download mapping
             </button>
-          )}
+            {dependencies && onRequestReplacement && (
+              <button
+                type="button"
+                disabled={remainingDecisions > 0 || !valid || busy}
+                onClick={() => {
+                  const intent = reviewedReplacement();
+                  if (intent) onRequestReplacement(intent);
+                }}
+              >
+                Request private replacement
+              </button>
+            )}
+          </div>
         </div>
       )}
     </section>

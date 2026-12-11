@@ -1,7 +1,7 @@
-"""Transactional PostgreSQL mutation slice for generic EPM metadata.
+"""Fixed-core PostgreSQL reads and mutations for generic EPM metadata.
 
-Only fixed application-language handlers may call this store. It does not yet
-replace the legacy metadata module or its full edit/delete/validation surface.
+Typed application-language handlers own access to this store. Current grants,
+metadata revisions and schema epochs remain native transaction boundaries.
 """
 from __future__ import annotations
 
@@ -21,6 +21,9 @@ from epm_core.postgres_connection import connect_postgres
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .operation_admission_contract import (authenticate_operation_admission,
+    is_signed_operation_id, validate_operation_admission)
+from .metadata_read_context import metadata_read_context
 from .current_object_contract import new_state_token,require_state_token
 from .dimensional_security_policy import ResolvedMemberSecurity
 
@@ -33,6 +36,27 @@ from .postgres_dimensional_scope import (
 from .persistence_contract import ApplicationScope, MutationReceipt
 from .postgres_numeric_store import PostgresNumericFactStore
 from .postgres_processing_limits import configure_statement_timeout
+from .metadata_page_budget import METADATA_FETCH_ROWS, MetadataPageBudget
+
+
+def _bounded_metadata_rows(db, query, parameters, limit):
+    page = []
+    budget = MetadataPageBudget('METADATA_DIRECTORY_ROW_RESPONSE_LIMIT')
+    with db.cursor(name='epm_metadata_page', row_factory=dict_row) as cursor:
+        configure_statement_timeout(db, 30_000)
+        cursor.execute(query, parameters)
+        while True:
+            configure_statement_timeout(db, 30_000)
+            rows = cursor.fetchmany(min(METADATA_FETCH_ROWS, limit + 1 - len(page)))
+            if not rows:
+                return page, False
+            for raw in rows:
+                if len(page) == limit:
+                    return page, True
+                row = dict(raw)
+                if not budget.include(row):
+                    return page, True
+                page.append(row)
 
 
 def _metadata_calculation_impact(db, application_scope, kind, payload, operation_id, revision):
@@ -97,7 +121,7 @@ def _metadata_calculation_impact(db, application_scope, kind, payload, operation
                            else 'present')}]})
 from .postgres_hierarchies import (resolve_hierarchy, graph_members, insert_relationship,
     apply_mutation as apply_hierarchy_mutation, compile_mutation as compile_hierarchy_mutation,
-    read as read_named_hierarchy)
+    read as read_named_hierarchy, MUTATIONS as NAMED_HIERARCHY_MUTATIONS)
 from .security_string import MAX_SECURITY_STRING_LENGTH, parse_security_string
 from .multidimensional_roles import ACCEPTED_MODEL_ROLES, REQUIRED_PROGRAMMABLE_ROLES
 
@@ -182,6 +206,20 @@ STRUCTURE_EDIT_OPTIONAL_FIELDS = {
     'metadata.relationship.create': _DESCRIPTION_FIELDS | {'name', 'hierarchyId', 'status'},
 }
 STRUCTURE_EDIT_FUNCTIONS = frozenset(STRUCTURE_EDIT_FIELDS)
+# This family uses one atomic receipt writer. Hierarchy builds and other stores
+# have their own result and recovery contracts and must not enter this family.
+METADATA_MUTATION_FUNCTIONS = frozenset(
+    STRUCTURE_EDIT_FIELDS.keys() | SECURITY_TAG_EDIT_FIELDS.keys()
+    | MODEL_STATE_EDIT_FIELDS.keys() | VALUE_EDIT_FIELDS.keys()
+    | NAMED_HIERARCHY_MUTATIONS.keys() | {'metadata.dimension.delete'})
+_METADATA_MUTATION_PROGRAMS = {
+    (function.removeprefix('metadata.').removesuffix('.create')
+     if function in {'metadata.dimension.create', 'metadata.member.create',
+                     'metadata.relationship.create', 'metadata.security-tag.create'}
+     else function.removeprefix('metadata.')): function
+    for function in METADATA_MUTATION_FUNCTIONS
+}
+
 
 
 def structure_edit_program_contract(function: str) -> dict | None:
@@ -531,7 +569,7 @@ class PostgresMetadataStore:
         return self._create(scope, kind, payload, **common)
 
     def read_hierarchy(self, scope, function, arguments):
-        with self._read_snapshot(scope) as (db, revision, access):
+        with self._read_snapshot(scope) as (db, revision, access, schema_epoch):
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
             return read_named_hierarchy(db, scope, function, arguments, revision,
                 authority=authority, identity=self.identity, cursor_secret=self.cursor_secret)
@@ -539,34 +577,35 @@ class PostgresMetadataStore:
     @contextmanager
     def _read_snapshot(self, scope: ApplicationScope, *, action='metadata.browse'):
         with connect_postgres(self.dsn, row_factory=dict_row) as db:
-            revision, access = self._begin_read(db, scope, action)
+            revision, access, schema_epoch = self._begin_read(db, scope, action)
             try:
-                yield db, revision, access
+                yield db, revision, access, schema_epoch
             except ValueError:
                 # A reference-resolution error also reveals information.
-                self._finish_read(db, scope, revision, access, action)
+                self._finish_read(db, scope, revision, access, action, schema_epoch=schema_epoch)
                 raise
-            self._finish_read(db, scope, revision, access, action)
+            self._finish_read(db, scope, revision, access, action, schema_epoch=schema_epoch)
 
-    def _begin_read(self, db, scope: ApplicationScope, action='metadata.browse') -> tuple[int, AccessDecision]:
+    def _begin_read(self, db, scope: ApplicationScope, action='metadata.browse') -> tuple[int, AccessDecision, int]:
         # The security fence requires a fresh READ COMMITTED grant snapshot.
         db.execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED READ ONLY')
         PostgresNumericFactStore._set_scope(db, scope)
         access = PostgresAccessChecker.check_in_transaction(
             db, self.identity, scope, 'read', action=action)
-        row = db.execute('''SELECT metadata_revision FROM epm.application_state
+        row = db.execute('''SELECT metadata_revision,schema_epoch FROM epm.application_state
             WHERE workspace_id=%s AND application_id=%s''',
             (scope.workspace_id, scope.application_id)).fetchone()
         if row is None:
             raise ValueError('APPLICATION_UNAVAILABLE')
-        return row['metadata_revision'], access
+        return row['metadata_revision'], access, row['schema_epoch']
 
     def _finish_read(self, db, scope: ApplicationScope, revision: int,
-                     access: AccessDecision, action='metadata.browse') -> None:
-        row = db.execute('''SELECT metadata_revision FROM epm.application_state
+                     access: AccessDecision, action='metadata.browse', *, schema_epoch: int) -> None:
+        row = db.execute('''SELECT metadata_revision,schema_epoch FROM epm.application_state
             WHERE workspace_id=%s AND application_id=%s''',
             (scope.workspace_id, scope.application_id)).fetchone()
-        if row is None or row['metadata_revision'] != revision:
+        if (row is None or row['metadata_revision'] != revision
+                or row['schema_epoch'] != schema_epoch):
             raise ValueError('METADATA_CHANGED_DURING_READ')
         # Directory membership can change outside the workspace grant fence.
         current_access = PostgresAccessChecker.check_in_transaction(
@@ -577,14 +616,14 @@ class PostgresMetadataStore:
     def resolve_dimension(self, scope: ApplicationScope,
                           reference: str) -> dict:
         reference = _name(reference, 'Dimension reference')
-        with self._read_snapshot(scope) as (db, _, access):
+        with self._read_snapshot(scope) as (db, _, access, _schema_epoch):
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
             return self._resolve_dimension(db, scope, reference, authority=authority)
 
     def resolve_member(self, scope: ApplicationScope,
                        dimension_reference: str,
                        member_reference: str) -> dict:
-        with self._read_snapshot(scope) as (db, _, access):
+        with self._read_snapshot(scope) as (db, _, access, _schema_epoch):
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
             return self._resolve_member(db, scope, dimension_reference,
                                         member_reference, authority=authority)
@@ -595,10 +634,10 @@ class PostgresMetadataStore:
                         expected_page_token: str | None = None) -> dict:
         self._validate_page(limit, after_dimension_id,
                             expected_metadata_revision)
-        with self._read_snapshot(scope) as (db, revision, access):
+        with self._read_snapshot(scope) as (db, revision, access, schema_epoch):
             self._check_page_revision(revision, expected_metadata_revision)
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
-            return self._directory_page(db, scope, authority, revision,
+            return self._directory_page(db, scope, authority, revision, schema_epoch=schema_epoch,
                 table='dimension', key='dimension_id', after=after_dimension_id,
                 limit=limit, expected_page_token=expected_page_token,
                 columns=sql.SQL('m.dimension_id,m.name,m.model_role,m.status,'
@@ -608,10 +647,21 @@ class PostgresMetadataStore:
                      dimension_reference: str, *, limit: int = 100,
                      after_member_id: str | None = None,
                      expected_metadata_revision: int | None = None,
-                     expected_page_token: str | None = None) -> dict:
+                     expected_page_token: str | None = None,
+                     member_ids: list[str] | None = None,
+                     view: str = 'full') -> dict:
         self._validate_page(limit, after_member_id,
                             expected_metadata_revision)
-        with self._read_snapshot(scope) as (db, revision, access):
+        if not isinstance(view, str) or view not in ('full', 'basic'):
+            raise ValueError('METADATA_MEMBER_VIEW_INVALID')
+        if member_ids is not None:
+            if (not isinstance(member_ids, list) or not 1 <= len(member_ids) <= 500
+                    or any(not isinstance(value, str) or not 1 <= len(value) <= 200
+                           for value in member_ids)
+                    or len(set(member_ids)) != len(member_ids)):
+                raise ValueError('METADATA_MEMBER_IDS_INVALID')
+            member_ids = sorted(member_ids)
+        with self._read_snapshot(scope) as (db, revision, access, schema_epoch):
             self._check_page_revision(revision, expected_metadata_revision)
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
             dimension = self._resolve_dimension(db, scope,
@@ -619,18 +669,29 @@ class PostgresMetadataStore:
             dimension_id = dimension['dimension_id']
             columns = sql.SQL('''m.dimension_id,m.member_id,m.name,m.status,
                 m.short_description,m.detailed_description,m.numeric_value_kind,
-                m.aggregation_operator,{} AS custom_values''').format(
+                m.aggregation_operator''')
+            if view == 'full':
+                columns += sql.SQL(',{} AS custom_values').format(
                     metadata_visible_attributes_sql(authority, 'Member'))
             return {'dimensionId': dimension_id, **self._directory_page(
-                db, scope, authority, revision, table='member', key='member_id',
+                db, scope, authority, revision, schema_epoch=schema_epoch, table='member', key='member_id',
                 dimension=dimension_id, after=after_member_id, limit=limit,
-                expected_page_token=expected_page_token, columns=columns)}
+                expected_page_token=expected_page_token, columns=columns,
+                member_ids=member_ids, view=view),
+                **({'view': 'basic'} if view == 'basic' else {})}
 
-    def _directory_page(self, db, scope, authority, revision, *, table, key,
-                        after, limit, expected_page_token, columns, dimension=None):
+    def _directory_page(self, db, scope, authority, revision, *, schema_epoch, table, key,
+                        after, limit, expected_page_token, columns, dimension=None,
+                        member_ids=None, view='full'):
         context = [table, scope.workspace_id, scope.application_id,
                    self.identity.issuer, self.identity.subject_id, dimension,
                    limit, revision, authority.scope_digest]
+        if member_ids is not None:
+            context.append(member_ids)
+        # Preserve existing full-view continuation material. A protected basic
+        # page cannot be reused to change the requested projection mid-read.
+        if view != 'full':
+            context.append({'view': view})
         require_metadata_page_token(authority, self.cursor_secret, context, after, expected_page_token)
         configure_statement_timeout(db, 30_000)
         parameters = (scope.workspace_id, scope.application_id)
@@ -639,6 +700,9 @@ class PostgresMetadataStore:
         if dimension is not None:
             population += sql.SQL(' AND m.dimension_id=%s')
             parameters += (dimension,)
+        if member_ids is not None:
+            population += sql.SQL(' AND m.member_id=ANY(%s::text[])')
+            parameters += (member_ids,)
         visible = metadata_reference_read_sql(authority, 'm', dimension)
         if reject_mixed_metadata_reads(authority):
             denied = sql.SQL('SELECT EXISTS(SELECT 1 {} AND NOT {}) AS denied').format(
@@ -648,18 +712,19 @@ class PostgresMetadataStore:
         # The inner query chooses only visible rows. Resolve projected attributes
         # for that bounded page, including its one continuation sentinel.
         identity_column = sql.Identifier('m', key)
-        rows = db.execute(sql.SQL('''SELECT {columns} FROM (
+        page, has_more = _bounded_metadata_rows(db, sql.SQL('''SELECT {columns} FROM (
             SELECT m.* {population} AND {visible}
                 AND (%s::text IS NULL OR {identity}>%s)
             ORDER BY {identity} LIMIT %s) m ORDER BY {identity}''').format(
                 columns=columns, population=population, visible=visible, identity=identity_column),
-            (*parameters, after, after, limit + 1)).fetchall()
-        page = [dict(row) for row in rows[:limit]]
-        has_more = len(rows) > limit
+            (*parameters, after, after, limit + 1), limit)
         next_id = page[-1][key] if has_more else None
         anchor_key = 'nextAfterMemberId' if table == 'member' else 'nextAfterDimensionId'
         result = {'rows': page, 'metadataRevision': revision, 'hasMore': has_more,
                   anchor_key: next_id}
+        if self.cursor_secret is not None:
+            result['readContext'] = metadata_read_context(self.cursor_secret, scope,
+                self.identity, authority, revision=revision, schema_epoch=schema_epoch)
         if authority.policy is not None:
             result['nextPageToken'] = metadata_page_token(
                 self.cursor_secret, context, next_id) if next_id else None
@@ -674,7 +739,7 @@ class PostgresMetadataStore:
         self._validate_page(limit, after_tag_id, expected_metadata_revision)
         if status not in (None, 'Active', 'Inactive'):
             raise ValueError('SECURITY_TAG_STATUS_INVALID')
-        with self._read_snapshot(scope, action='metadata.classify') as (db, revision, access):
+        with self._read_snapshot(scope, action='metadata.classify') as (db, revision, access, schema_epoch):
             self._check_page_revision(revision, expected_metadata_revision)
             # A classifier can inspect a dimension's tag catalogue before its
             # first classification. This query exposes only that catalogue.
@@ -718,7 +783,7 @@ class PostgresMetadataStore:
             request = {'dimensionId': dimension_reference, 'hierarchyId': hierarchy_id, 'status': status,
                        'limit': limit, 'afterRelationshipId': None,
                        'metadataRevision': None}
-        with self._read_snapshot(scope) as (db, revision, access):
+        with self._read_snapshot(scope) as (db, revision, access, schema_epoch):
             self._check_page_revision(revision, request['metadataRevision'])
             authority = resolve_effective_dimensional_scope(db, self.identity, scope, access=access)
             digest = authority.scope_digest if authority.policy is not None else None
@@ -749,7 +814,7 @@ class PostgresMetadataStore:
                 sql.SQL('SELECT EXISTS(SELECT 1 {} AND NOT {}) AS denied').format(population, visible),
                 keys).fetchone()['denied']:
                 raise AccessDenied('METADATA_DIRECTORY_SCOPE_UNAVAILABLE')
-            rows = db.execute(sql.SQL('''SELECT relationship_id,dimension_id,hierarchy_id,
+            page, has_more = _bounded_metadata_rows(db, sql.SQL('''SELECT relationship_id,dimension_id,hierarchy_id,
                 name,short_description,parent_member_id,child_member_id,semantic_tag,
                 detailed_description,semantic_description,status,{attributes} AS custom_values,
                 aggregation_operator_override FROM (
@@ -759,9 +824,7 @@ class PostgresMetadataStore:
                         population=population, visible=visible,
                         attributes=metadata_visible_attributes_sql(authority, 'Relationship')),
                 (*keys, request['afterRelationshipId'], request['afterRelationshipId'],
-                 request['limit'] + 1)).fetchall()
-            page = [dict(row) for row in rows[:request['limit']]]
-            has_more = len(rows) > request['limit']
+                 request['limit'] + 1), request['limit'])
             return {'dimensionId': dimension['dimension_id'], 'hierarchyId': selected_hierarchy, 'rows': page,
                     'metadataRevision': revision,
                     'status': request['status'], 'hasMore': has_more,
@@ -853,7 +916,7 @@ class PostgresMetadataStore:
                       hierarchy_id: str | None = None) -> list[dict]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
             raise ValueError('Hierarchy child limit must be 1–500')
-        with self._read_snapshot(scope) as (db, _, _access):
+        with self._read_snapshot(scope) as (db, _, _access, _schema_epoch):
             parent = self._resolve_member(db, scope, dimension_reference,
                                           parent_reference)
             hierarchy = resolve_hierarchy(db, scope, parent['dimension_id'], hierarchy_id)
@@ -1082,7 +1145,7 @@ class PostgresMetadataStore:
             raise ValueError('Descendant limit must be 1–500')
         if state_token is not None:
             require_state_token(state_token,error='HIERARCHY_STATE_TOKEN_INVALID')
-        with self._read_snapshot(scope) as (db, read_revision, _):
+        with self._read_snapshot(scope) as (db, read_revision, _, _schema_epoch):
             keys = (scope.workspace_id, scope.application_id, dimension_id)
             hierarchy = resolve_hierarchy(db, scope, dimension_id, hierarchy_id)
             build = db.execute('''SELECT state_token,metadata_revision
@@ -1151,7 +1214,9 @@ class PostgresMetadataStore:
                          actor_id: str, expected_metadata_revision: int,
                          model_role: str | None = None,
                          short_description: str = '',
-                         detailed_description: str = '') -> MutationReceipt:
+                         detailed_description: str = '',
+                         admission_secret: bytes | None = None,
+                         replay_only: bool = False) -> MutationReceipt | None:
         dimension_id = _name(dimension_id, 'Dimension ID')
         name = _name(name, 'Dimension name')
         if model_role is not None and model_role not in _MODEL_ROLES:
@@ -1165,14 +1230,17 @@ class PostgresMetadataStore:
                                  detailed_description, 'Detailed description',
                                  _DETAILED_DESCRIPTION_LIMIT)}, operation_id,
                             command_digest, actor_id,
-                            expected_metadata_revision)
+                            expected_metadata_revision,
+                            admission_secret=admission_secret, replay_only=replay_only)
 
     def create_member(self, scope: ApplicationScope, *, dimension_id: str,
                       member_id: str, name: str, operation_id: str,
                       command_digest: str, actor_id: str,
                       expected_metadata_revision: int,
                       short_description: str = '',
-                      detailed_description: str = '') -> MutationReceipt:
+                      detailed_description: str = '',
+                      admission_secret: bytes | None = None,
+                      replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'member',
                             {'dimensionId': _name(dimension_id, 'Dimension ID'),
                              'memberId': _name(member_id, 'Member ID'),
@@ -1183,34 +1251,43 @@ class PostgresMetadataStore:
                                  detailed_description, 'Detailed description',
                                  _DETAILED_DESCRIPTION_LIMIT)},
                             operation_id, command_digest, actor_id,
-                            expected_metadata_revision)
+                            expected_metadata_revision,
+                            admission_secret=admission_secret, replay_only=replay_only)
 
     def rename_dimension(self, scope: ApplicationScope, *, dimension_id: str,
                          name: str, operation_id: str, command_digest: str,
                          actor_id: str,
-                         expected_metadata_revision: int) -> MutationReceipt:
+                         expected_metadata_revision: int,
+                         admission_secret: bytes | None = None,
+                         replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'dimension.rename',
                             {'dimensionId': _name(dimension_id, 'Dimension ID'),
                              'name': _name(name, 'Dimension name')},
                             operation_id, command_digest, actor_id,
-                            expected_metadata_revision)
+                            expected_metadata_revision,
+                            admission_secret=admission_secret, replay_only=replay_only)
 
     def rename_member(self, scope: ApplicationScope, *, dimension_id: str,
                       member_id: str, name: str, operation_id: str,
                       command_digest: str, actor_id: str,
-                      expected_metadata_revision: int) -> MutationReceipt:
+                      expected_metadata_revision: int,
+                      admission_secret: bytes | None = None,
+                      replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'member.rename',
                             {'dimensionId': _name(dimension_id, 'Dimension ID'),
                              'memberId': _name(member_id, 'Member ID'),
                              'name': _name(name, 'Member name')},
                             operation_id, command_digest, actor_id,
-                            expected_metadata_revision)
+                            expected_metadata_revision,
+                            admission_secret=admission_secret, replay_only=replay_only)
 
     def describe_dimension(self, scope: ApplicationScope, *,
                            dimension_id: str, short_description: str,
                            detailed_description: str, operation_id: str,
                            command_digest: str, actor_id: str,
-                           expected_metadata_revision: int) -> MutationReceipt:
+                           expected_metadata_revision: int,
+                           admission_secret: bytes | None = None,
+                           replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'dimension.describe', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'shortDescription': _description(
@@ -1218,14 +1295,17 @@ class PostgresMetadataStore:
             'detailedDescription': _description(
                 detailed_description, 'Detailed description', _DETAILED_DESCRIPTION_LIMIT)},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def describe_member(self, scope: ApplicationScope, *,
                         dimension_id: str, member_id: str,
                         short_description: str,
                         detailed_description: str, operation_id: str,
                         command_digest: str, actor_id: str,
-                        expected_metadata_revision: int) -> MutationReceipt:
+                        expected_metadata_revision: int,
+                        admission_secret: bytes | None = None,
+                        replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'member.describe', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'memberId': _name(member_id, 'Member ID'),
@@ -1234,19 +1314,22 @@ class PostgresMetadataStore:
             'detailedDescription': _description(
                 detailed_description, 'Detailed description', _DETAILED_DESCRIPTION_LIMIT)},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def rename_relationship(self, scope: ApplicationScope, *,
                             relationship_id: str, name: str,
                             operation_id: str, command_digest: str,
                             actor_id: str,
-                            expected_metadata_revision: int
-                            ) -> MutationReceipt:
+                            expected_metadata_revision: int,
+                            admission_secret: bytes | None = None,
+                            replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'relationship.rename', {
             'relationshipId': _name(relationship_id, 'Relationship ID'),
             'name': _name(name, 'Relationship name')},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def describe_relationship(self, scope: ApplicationScope, *,
                               relationship_id: str,
@@ -1254,8 +1337,9 @@ class PostgresMetadataStore:
                               detailed_description: str,
                               operation_id: str, command_digest: str,
                               actor_id: str,
-                              expected_metadata_revision: int
-                              ) -> MutationReceipt:
+                              expected_metadata_revision: int,
+                              admission_secret: bytes | None = None,
+                              replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'relationship.describe', {
             'relationshipId': _name(relationship_id, 'Relationship ID'),
             'shortDescription': _description(
@@ -1263,43 +1347,50 @@ class PostgresMetadataStore:
             'detailedDescription': _description(
                 detailed_description, 'Detailed description', _DETAILED_DESCRIPTION_LIMIT)},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_member_status(self, scope: ApplicationScope, *,
                           dimension_id: str, member_id: str, status: str,
                           operation_id: str, command_digest: str,
                           actor_id: str,
-                          expected_metadata_revision: int) -> MutationReceipt:
+                          expected_metadata_revision: int,
+                          admission_secret: bytes | None = None,
+                          replay_only: bool = False) -> MutationReceipt | None:
         if status not in _STATUS_VALUES:
             raise ValueError('MEMBER_STATUS_INVALID')
         return self._create(scope, 'member.status.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'memberId': _name(member_id, 'Member ID'),
             'status': status}, operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_member_security_tags(self, scope: ApplicationScope, *,
                                  dimension_id: str, member_id: str,
                                  read_tags: object, write_tags: object,
                                  operation_id: str, command_digest: str,
                                  actor_id: str,
-                                 expected_metadata_revision: int
-                                 ) -> MutationReceipt:
+                                 expected_metadata_revision: int,
+                                 admission_secret: bytes | None = None,
+                                 replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'member.security-tags.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'memberId': _name(member_id, 'Member ID'),
             'readTags': _security_tags(read_tags, 'Read tags'),
             'writeTags': _security_tags(write_tags, 'Write tags')},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_member_security_string(self, scope: ApplicationScope, *,
                                    dimension_id: str, member_id: str,
                                    security_string: object,
                                    operation_id: str, command_digest: str,
                                    actor_id: str,
-                                   expected_metadata_revision: int
-                                   ) -> MutationReceipt:
+                                   expected_metadata_revision: int,
+                                   admission_secret: bytes | None = None,
+                                   replay_only: bool = False) -> MutationReceipt | None:
         if not isinstance(security_string, str):
             raise ValueError('SECURITY_STRING_INVALID')
         return self._create(scope, 'member.security-string.set', {
@@ -1307,7 +1398,8 @@ class PostgresMetadataStore:
             'memberId': _name(member_id, 'Member ID'),
             'securityString': security_string},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_dimension_security_string(self, scope: ApplicationScope, *,
                                       dimension_id: str,
@@ -1315,15 +1407,17 @@ class PostgresMetadataStore:
                                       operation_id: str,
                                       command_digest: str,
                                       actor_id: str,
-                                      expected_metadata_revision: int
-                                      ) -> MutationReceipt:
+                                      expected_metadata_revision: int,
+                                      admission_secret: bytes | None = None,
+                                      replay_only: bool = False) -> MutationReceipt | None:
         if not isinstance(security_string, str):
             raise ValueError('SECURITY_STRING_INVALID')
         return self._create(scope, 'dimension.security-string.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'securityString': security_string},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_relationship_security_string(self, scope: ApplicationScope, *,
                                          relationship_id: str,
@@ -1331,15 +1425,17 @@ class PostgresMetadataStore:
                                          operation_id: str,
                                          command_digest: str,
                                          actor_id: str,
-                                         expected_metadata_revision: int
-                                         ) -> MutationReceipt:
+                                         expected_metadata_revision: int,
+                                         admission_secret: bytes | None = None,
+                                         replay_only: bool = False) -> MutationReceipt | None:
         if not isinstance(security_string, str):
             raise ValueError('SECURITY_STRING_INVALID')
         return self._create(scope, 'relationship.security-string.set', {
             'relationshipId': _name(relationship_id, 'Relationship ID'),
             'securityString': security_string},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def create_security_tag(self, scope: ApplicationScope, *,
                             dimension_id: str, tag_id: str,
@@ -1347,8 +1443,9 @@ class PostgresMetadataStore:
                             semantic_description: str,
                             operation_id: str, command_digest: str,
                             actor_id: str,
-                            expected_metadata_revision: int
-                            ) -> MutationReceipt:
+                            expected_metadata_revision: int,
+                            admission_secret: bytes | None = None,
+                            replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope,'security-tag',{
             'dimensionId':_name(dimension_id,'Dimension ID'),
             'tagId':_security_tag(tag_id),
@@ -1357,7 +1454,8 @@ class PostgresMetadataStore:
                 short_description,'Short description',_SHORT_DESCRIPTION_LIMIT),
             'semanticDescription':_description(
                 semantic_description,'Semantic description',_DETAILED_DESCRIPTION_LIMIT)},
-            operation_id,command_digest,actor_id,expected_metadata_revision)
+            operation_id,command_digest,actor_id,expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def update_security_tag(self, scope: ApplicationScope, *,
                             dimension_id: str, tag_id: str,
@@ -1365,8 +1463,9 @@ class PostgresMetadataStore:
                             semantic_description: str,
                             operation_id: str, command_digest: str,
                             actor_id: str,
-                            expected_metadata_revision: int
-                            ) -> MutationReceipt:
+                            expected_metadata_revision: int,
+                            admission_secret: bytes | None = None,
+                            replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope,'security-tag.update',{
             'dimensionId':_name(dimension_id,'Dimension ID'),
             'tagId':_security_tag(tag_id),
@@ -1375,73 +1474,84 @@ class PostgresMetadataStore:
                 short_description,'Short description',_SHORT_DESCRIPTION_LIMIT),
             'semanticDescription':_description(
                 semantic_description,'Semantic description',_DETAILED_DESCRIPTION_LIMIT)},
-            operation_id,command_digest,actor_id,expected_metadata_revision)
+            operation_id,command_digest,actor_id,expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_security_tag_status(self, scope: ApplicationScope, *,
                                 dimension_id: str, tag_id: str, status: str,
                                 operation_id: str, command_digest: str,
                                 actor_id: str,
-                                expected_metadata_revision: int
-                                ) -> MutationReceipt:
+                                expected_metadata_revision: int,
+                                admission_secret: bytes | None = None,
+                                replay_only: bool = False) -> MutationReceipt | None:
         if status not in _STATUS_VALUES:
             raise ValueError('SECURITY_TAG_STATUS_INVALID')
         return self._create(scope,'security-tag.status.set',{
             'dimensionId':_name(dimension_id,'Dimension ID'),
             'tagId':_security_tag(tag_id),'status':status},
-            operation_id,command_digest,actor_id,expected_metadata_revision)
+            operation_id,command_digest,actor_id,expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_dimension_status(self, scope: ApplicationScope, *,
                              dimension_id: str, status: str,
                              operation_id: str, command_digest: str,
                              actor_id: str,
-                             expected_metadata_revision: int
-                             ) -> MutationReceipt:
+                             expected_metadata_revision: int,
+                             admission_secret: bytes | None = None,
+                             replay_only: bool = False) -> MutationReceipt | None:
         if status not in _STATUS_VALUES:
             raise ValueError('DIMENSION_STATUS_INVALID')
         return self._create(scope, 'dimension.status.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'status': status}, operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def delete_dimension(self, scope: ApplicationScope, *,
                          dimension_id: str, operation_id: str,
                          command_digest: str, actor_id: str,
-                         expected_metadata_revision: int
-                         ) -> MutationReceipt:
+                         expected_metadata_revision: int,
+                         admission_secret: bytes | None = None,
+                         replay_only: bool = False) -> MutationReceipt | None:
         return self._create(scope, 'dimension.delete', {
             'dimensionId': _name(dimension_id, 'Dimension ID')},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_member_numeric_kind(self, scope: ApplicationScope, *,
                                 dimension_id: str, member_id: str,
                                 numeric_value_kind: str | None,
                                 operation_id: str, command_digest: str,
                                 actor_id: str,
-                                expected_metadata_revision: int
-                                ) -> MutationReceipt:
+                                expected_metadata_revision: int,
+                                admission_secret: bytes | None = None,
+                                replay_only: bool = False) -> MutationReceipt | None:
         if numeric_value_kind not in _NUMERIC_VALUE_KINDS:
             raise ValueError('MEMBER_NUMERIC_KIND_INVALID')
         return self._create(scope, 'member.numeric-kind.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'memberId': _name(member_id, 'Member ID'),
             'numericValueKind': numeric_value_kind}, operation_id,
-            command_digest, actor_id, expected_metadata_revision)
+            command_digest, actor_id, expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_member_aggregation_operator(self, scope: ApplicationScope, *,
                                         dimension_id: str, member_id: str,
                                         aggregation_operator: str,
                                         operation_id: str,
                                         command_digest: str, actor_id: str,
-                                        expected_metadata_revision: int
-                                        ) -> MutationReceipt:
+                                        expected_metadata_revision: int,
+                                        admission_secret: bytes | None = None,
+                                        replay_only: bool = False) -> MutationReceipt | None:
         if aggregation_operator not in _AGGREGATION_OPERATORS:
             raise ValueError('MEMBER_AGGREGATION_OPERATOR_INVALID')
         return self._create(scope, 'member.aggregation-operator.set', {
             'dimensionId': _name(dimension_id, 'Dimension ID'),
             'memberId': _name(member_id, 'Member ID'),
             'aggregationOperator': aggregation_operator}, operation_id,
-            command_digest, actor_id, expected_metadata_revision)
+            command_digest, actor_id, expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def link_members(self, scope: ApplicationScope, *, dimension_id: str,
                      relationship_id: str, parent_member_id: str,
@@ -1450,7 +1560,9 @@ class PostgresMetadataStore:
                      short_description: str = '',
                      detailed_description: str = '', operation_id: str,
                      command_digest: str, actor_id: str,
-                     expected_metadata_revision: int) -> MutationReceipt:
+                     expected_metadata_revision: int,
+                     admission_secret: bytes | None = None,
+                     replay_only: bool = False) -> MutationReceipt | None:
         parent = _name(parent_member_id, 'Parent member ID')
         child = _name(child_member_id, 'Child member ID')
         if parent == child:
@@ -1475,25 +1587,31 @@ class PostgresMetadataStore:
                              **({'hierarchyId': hierarchy_id} if hierarchy_id is not None else {}),
                              **({'status': status} if status != 'Active' else {})},
                             operation_id, command_digest, actor_id,
-                            expected_metadata_revision)
+                            expected_metadata_revision,
+                            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_relationship_status(self, scope: ApplicationScope, *,
                                 relationship_id: str, status: str,
                                 operation_id: str, command_digest: str,
                                 actor_id: str,
-                                expected_metadata_revision: int) -> MutationReceipt:
+                                expected_metadata_revision: int,
+                                admission_secret: bytes | None = None,
+                                replay_only: bool = False) -> MutationReceipt | None:
         if status not in _STATUS_VALUES:
             raise ValueError('RELATIONSHIP_STATUS_INVALID')
         return self._create(scope, 'relationship.status.set', {
             'relationshipId': _name(relationship_id, 'Relationship ID'),
             'status': status}, operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def set_relationship_aggregation_operator(
             self, scope: ApplicationScope, *, relationship_id: str,
             aggregation_operator_override: str | None, operation_id: str,
             command_digest: str, actor_id: str,
-            expected_metadata_revision: int) -> MutationReceipt:
+            expected_metadata_revision: int,
+            admission_secret: bytes | None = None,
+            replay_only: bool = False) -> MutationReceipt | None:
         if (aggregation_operator_override is not None and
                 aggregation_operator_override not in _AGGREGATION_OPERATORS):
             raise ValueError('RELATIONSHIP_AGGREGATION_OPERATOR_INVALID')
@@ -1501,7 +1619,8 @@ class PostgresMetadataStore:
             'relationshipId': _name(relationship_id, 'Relationship ID'),
             'aggregationOperatorOverride': aggregation_operator_override},
             operation_id, command_digest, actor_id,
-            expected_metadata_revision)
+            expected_metadata_revision,
+            admission_secret=admission_secret, replay_only=replay_only)
 
     def _require_structural_target(self, db, scope, access, payload):
         keys = (scope.workspace_id, scope.application_id, payload['dimensionId'])
@@ -1523,7 +1642,9 @@ class PostgresMetadataStore:
 
     def _create(self, scope: ApplicationScope, kind: str, payload: dict,
                 operation_id: str, command_digest: str, actor_id: str,
-                expected_metadata_revision: int) -> MutationReceipt:
+                expected_metadata_revision: int, *,
+                admission_secret: bytes | None = None,
+                replay_only: bool = False) -> MutationReceipt | None:
         if not isinstance(scope, ApplicationScope):
             raise ValueError('Application scope is required')
         if (not isinstance(operation_id, str) or not 1 <= len(operation_id) <= 200
@@ -1537,6 +1658,13 @@ class PostgresMetadataStore:
                 not isinstance(expected_metadata_revision, int) or
                 expected_metadata_revision < 0):
             raise ValueError('Expected metadata revision is required')
+        signed_mutation = is_signed_operation_id(operation_id)
+        if replay_only and not signed_mutation:
+            raise ValueError('OPERATION_ADMISSION_REQUIRED')
+        if signed_mutation:
+            authenticate_operation_admission(admission_secret, scope, self.identity,
+                operation_id=operation_id, function=_METADATA_MUTATION_PROGRAMS[kind],
+                intent_digest=command_digest)
         canonical = {'kind': kind, 'payload': payload,
                      'workspaceId': scope.workspace_id,
                      'applicationId': scope.application_id,
@@ -1578,6 +1706,15 @@ class PostgresMetadataStore:
                         db,scope,operation_id,previous)
                     return MutationReceipt(operation_id,
                                            previous['committed_revision'], 1)
+                if replay_only:
+                    return None
+                if signed_mutation:
+                    # An already admitted request can wait at this writer fence.
+                    # After a lookup proves no original exists, it may start
+                    # work only while its original admission is still valid.
+                    validate_operation_admission(admission_secret, scope, self.identity,
+                        operation_id=operation_id, function=_METADATA_MUTATION_PROGRAMS[kind],
+                        intent_digest=command_digest)
                 if state['status'] != 'Active' or state['processing_mode'] != 'Active':
                     raise ValueError('APPLICATION_NOT_WRITABLE')
                 if state['metadata_revision'] != expected_metadata_revision:

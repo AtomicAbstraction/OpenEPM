@@ -1,6 +1,8 @@
 import { expect, it } from "vitest";
 import {
+  defaultSavedViewReadSemantics,
   gridLayoutSummary,
+  gridMemberListReferences,
   gridReadPlan,
   type GridReadSemantics,
 } from "./grid-read-contract";
@@ -31,6 +33,34 @@ const input = {
   bindingStateToken: "b".repeat(64),
 };
 
+it("uses current saved-reference reads only when discovery and an exact persisted reference are both available", () => {
+  const view = {
+    selection,
+    dataSource: { kind: "raw" as const, resultKey: null },
+  };
+  const savedView = {
+    gridId: "saved-view",
+    stateToken: "a".repeat(64),
+    canonicalDigest: "b".repeat(64),
+  };
+  const base = { ...input, view, canonicalViewRead: true };
+  expect(
+    gridReadPlan({ ...base, currentSavedViewRead: true, savedView }),
+  ).toMatchObject({ kind: "canonical", savedView });
+  expect(gridReadPlan({ ...base, savedView })).not.toHaveProperty("savedView");
+  expect(
+    gridReadPlan({ ...base, currentSavedViewRead: true }),
+  ).not.toHaveProperty("savedView");
+  expect(() =>
+    gridReadPlan({
+      ...base,
+      currentSavedViewRead: true,
+      savedView,
+      semantics: "effective",
+    }),
+  ).toThrow(/effective binding/);
+});
+
 it("keeps stored, own and effective requests distinct without a saved source layer", () => {
   expect(gridReadPlan(input)).toMatchObject({
     kind: "stored",
@@ -50,7 +80,7 @@ it("keeps stored, own and effective requests distinct without a saved source lay
       bindingStateToken: "b".repeat(64),
       hierarchies: [],
     },
-    label: "Effective governed value · binding current-binding",
+    label: "Effective value · binding current-binding",
   });
 });
 
@@ -169,7 +199,7 @@ it("routes advertised canonical reads with the complete unchanged view and separ
         canonicalViewRead: true,
         semantics: "effective",
       }),
-    ).toThrow("separate governed binding");
+    ).toThrow("separate binding");
   }
 });
 
@@ -190,5 +220,49 @@ it("summarizes every ordered canonical axis, including pages and non-scalar filt
     "columns",
     "pages",
     "filters",
+  ]);
+});
+
+it.each([
+  ["raw", true, false, "own"],
+  ["raw", false, false, "stored"],
+  ["raw", true, true, "stored"],
+  ["calculated", true, false, "stored"],
+  ["combined", true, false, "stored"],
+] as const)(
+  "defaults %s views with resolved reader %s and group assignments %s to %s",
+  (kind, resolved, groups, expected) => {
+    expect(
+      defaultSavedViewReadSemantics(
+        { kind, resultKey: kind === "raw" ? null : "result" },
+        resolved,
+        groups,
+      ),
+    ).toBe(expected);
+  },
+);
+
+it("collects included and excluded Member Lists without parameter or duplicate leakage", () => {
+  const list = {
+    kind: "member_list" as const,
+    listId: "planning",
+    parameters: { Rate: "0.1234567890123456789" },
+  };
+  expect(
+    gridMemberListReferences({
+      ...selection,
+      dimensions: [
+        { dimensionId: "Scenario", include: list, exclude: list },
+        {
+          dimensionId: "Entity",
+          include: { kind: "member", memberId: "Total" },
+          exclude: { ...list, listId: "excluded" },
+        },
+        selection.dimensions[0],
+      ],
+    }),
+  ).toEqual([
+    { dimensionId: "Scenario", listId: "planning" },
+    { dimensionId: "Entity", listId: "excluded" },
   ]);
 });

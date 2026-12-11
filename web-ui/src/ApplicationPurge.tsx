@@ -326,11 +326,8 @@ function ApplicationPurgePanel({
         Workspace: <code>{workspaceId}</code>
       </p>
       <p>
-        This browser stores the exact deletion retry request for this sign-in
-        authority, account and workspace. It survives reload and sign-out until
-        the request is reconciled as deleted or definitively rejected. It
-        contains the target ID, creation time and request identity, not
-        application data. Current authorization is checked on every request.
+        Deletion recovery details stay in this browser until the request is
+        resolved, including after reload or sign-out.
       </p>
       {legacyIntent && (
         <p role="status">

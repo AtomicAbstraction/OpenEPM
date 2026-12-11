@@ -4,8 +4,10 @@ from __future__ import annotations
 import hmac
 
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 
 from .application_authorization_actions import ACTION_SCOPE_KINDS
+from .authorization_catalog_query import QUERY, compile_query
 from .metadata_read_contract import read_contract, read_example
 from .postgres_access import AccessDenied, PostgresAccessChecker, SECURITY_READ_AUTHORIZATION_STALE
 from .postgres_authorization_config import configuration_state
@@ -21,10 +23,17 @@ STALE = 'APPLICATION_AUTHORIZATION_TAGS_SNAPSHOT_STALE'
 _DIMENSION_DELEGATES = tuple('delegate.' + action for action, kinds in ACTION_SCOPE_KINDS.items()
                             if not action.startswith('delegate.') and 'dimension_tags' in kinds)
 _TEXT = {'type': 'string', 'minLength': 1}
-_KEY = obj({'dimensionId': {**_TEXT, 'maxLength': 200}, 'tagId': {**_TEXT, 'maxLength': 20}})
+_IDENTIFIER = {**_TEXT, 'pattern': r'^[^\x00-\x1f\ud800-\udfff]+(?![\s\S])'}
+_KEY = obj({'dimensionId': {**_IDENTIFIER, 'maxLength': 200}, 'tagId': {**_IDENTIFIER, 'maxLength': 20}})
 _ARGUMENTS = obj({'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100},
+                  'query': QUERY,
+                  'keys': {'type': 'array', 'minItems': 1, 'maxItems': 100, 'uniqueItems': True, 'items': _KEY},
                   'after': _KEY, 'expectedSnapshot': {'type': 'string', 'pattern': '^[0-9a-f]{64}$'}}, [])
-_ARGUMENTS['dependentRequired'] = {'after': ['expectedSnapshot'], 'expectedSnapshot': ['after']}
+_ARGUMENTS['oneOf'] = [
+    {'required': ['keys', 'expectedSnapshot'],
+     'not': {'anyOf': [{'required': [key]} for key in ('limit', 'query', 'after')]}},
+    {'not': {'required': ['keys']},
+     'dependentRequired': {'after': ['expectedSnapshot'], 'expectedSnapshot': ['after']}}]
 
 
 def catalog_entry():
@@ -38,9 +47,14 @@ def catalog_entry():
         semantic_rules=[
             'Group-assigned administrators can discover tag choices from their current applicable delegation.',
             'Individual choices are descriptive. The reviewed assignment must fit one complete action and scope ceiling.',
+            'keys with expectedSnapshot resolves up to 100 exact selected dimension/tag pairs in the same catalogue state. It excludes limit, query and after; unavailable identities are omitted and nextAfter is null.',
+            'query is a literal case-insensitive substring of a dimension or tag name or ID, applied before pagination.',
+            'after is an exclusive dimension/tag key lower bound. Restart from the first page when changing query. The snapshot identifies current catalogue state, independently of the query.',
             'Continue with nextAfter and snapshotToken. On a stale snapshot, restart the list.'])
     return {'mode': 'read', 'permission': 'admin', 'arguments': {
-        'limit': 'optional 1-100', 'after': 'previous nextAfter', 'expectedSnapshot': 'previous snapshotToken'},
+        'limit': 'optional 1-100', 'query': 'optional literal name or ID search',
+        'keys': 'optional exact selection lookup with expectedSnapshot; no limit, query or after',
+        'after': 'previous nextAfter', 'expectedSnapshot': 'previous snapshotToken'},
         'result': 'eligible scope-authoring tag choices within this application', 'previewRequired': False,
         'idempotencyRequired': False, 'workClass': 'short', **contract}
 
@@ -51,23 +65,36 @@ def compile_tags(program):
             or program['languageVersion'] != 2 or not isinstance(program['arguments'], dict)):
         raise ValueError(INVALID)
     args = program['arguments']
-    limit = args.get('limit', 50)
-    if (not set(args) <= {'limit', 'after', 'expectedSnapshot'} or
-            ('after' in args) != ('expectedSnapshot' in args) or type(limit) is not int or not 1 <= limit <= 100):
+    keys = args.get('keys')
+    lookup = 'keys' in args
+    if lookup and (set(args) != {'keys', 'expectedSnapshot'} or not isinstance(keys, list)
+                   or not 1 <= len(keys) <= 100):
+        raise ValueError(INVALID)
+    limit = len(keys) if lookup else args.get('limit', 50)
+    if (not set(args) <= {'limit', 'query', 'after', 'expectedSnapshot', 'keys'} or
+            (not lookup and ('after' in args) != ('expectedSnapshot' in args)) or
+            type(limit) is not int or not 1 <= limit <= 100):
         raise ValueError(INVALID)
     after = args.get('after')
-    if 'after' in args:
-        if not isinstance(after, dict) or set(after) != {'dimensionId', 'tagId'}:
+    references = keys if lookup else [after] if 'after' in args else []
+    seen = set()
+    for reference in references:
+        if not isinstance(reference, dict) or set(reference) != {'dimensionId', 'tagId'}:
             raise ValueError(INVALID)
         for key, maximum in (('dimensionId', 200), ('tagId', 20)):
-            value = after[key]
+            value = reference[key]
             if (not isinstance(value, str) or not 1 <= len(value) <= maximum
-                    or any(ord(char) < 32 for char in value)):
+                    or any(ord(char) < 32 or 0xd800 <= ord(char) <= 0xdfff for char in value)):
                 raise ValueError(INVALID)
+        pair = (reference['dimensionId'], reference['tagId'])
+        if pair in seen:
+            raise ValueError(INVALID)
+        seen.add(pair)
+    if 'expectedSnapshot' in args:
         token = args['expectedSnapshot']
         if not isinstance(token, str) or len(token) != 64 or any(c not in '0123456789abcdef' for c in token):
             raise ValueError(INVALID)
-    return limit, after, args.get('expectedSnapshot')
+    return limit, after, args.get('expectedSnapshot'), compile_query(args, INVALID), keys
 
 
 _TAGS = """
@@ -91,6 +118,13 @@ SELECT t.dimension_id AS "dimensionId",d.name AS "dimensionName",
    AND t.status='Active' AND d.status='Active'
    AND ((SELECT allowed FROM unrestricted) OR (t.dimension_id,t.tag_id) IN
         (SELECT dimension_id,tag_id FROM eligible_pairs))
+   AND (%(keys)s::jsonb IS NULL OR EXISTS (
+        SELECT 1 FROM jsonb_to_recordset(%(keys)s::jsonb) AS selected("dimensionId" text,"tagId" text)
+        WHERE selected."dimensionId"=t.dimension_id AND selected."tagId"=t.tag_id))
+   AND (%(query)s::text IS NULL OR position(lower(%(query)s) in lower(t.dimension_id))>0
+        OR position(lower(%(query)s) in lower(d.name))>0
+        OR position(lower(%(query)s) in lower(t.tag_id))>0
+        OR position(lower(%(query)s) in lower(t.display_name))>0)
    AND (%(axis)s::text IS NULL OR
         (t.dimension_id COLLATE "C",t.tag_id COLLATE "C") > (%(axis)s::text COLLATE "C",%(tag)s::text COLLATE "C"))
  ORDER BY t.dimension_id COLLATE "C",t.tag_id COLLATE "C" LIMIT %(page_size)s
@@ -98,7 +132,7 @@ SELECT t.dimension_id AS "dimensionId",d.name AS "dimensionName",
 
 
 def read_tags(dsn, scope, actor, program):
-    limit, after, expected = compile_tags(program)
+    limit, after, expected, query, keys = compile_tags(program)
     params = {'workspace': scope.workspace_id, 'app': scope.application_id, 'issuer': actor.issuer}
     with connect_postgres(dsn, row_factory=dict_row) as db:
         with PostgresAccessChecker.application_security_read(db, actor, scope, function=FUNCTION) as decision:
@@ -112,7 +146,8 @@ def read_tags(dsn, scope, actor, program):
             if expected is not None and not hmac.compare_digest(expected, snapshot):
                 raise ValueError(STALE)
             rows = db.execute(_TAGS, {**params, 'staging': staging, 'groups': list(decision.groups),
-                'delegates': list(_DIMENSION_DELEGATES), 'page_size': limit + 1,
+                'delegates': list(_DIMENSION_DELEGATES), 'page_size': limit + 1, 'query': query,
+                'keys': Jsonb(keys) if keys is not None else None,
                 'axis': after['dimensionId'] if after else None, 'tag': after['tagId'] if after else None}).fetchall()
             if configuration_state(db, params) != state:
                 raise ValueError(SECURITY_READ_AUTHORIZATION_STALE)

@@ -101,6 +101,240 @@ const response = (result: unknown) =>
     headers: { "Content-Type": "application/json" },
   });
 
+it("uses only saved-list discovery for a list parameter, searches beyond the first visible batch, and applies typed inputs once", async () => {
+  const selected = {
+    listId: "list-119",
+    name: "Operating regions",
+    dimensionId: "Entity",
+    stateToken: "a".repeat(64),
+    canonicalDigest: "b".repeat(64),
+    status: "Active",
+    active: true,
+    executable: true,
+    definition: {
+      parameters: [{ name: "Target", type: "Member", required: true }],
+    },
+  };
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    ...selected,
+    listId: `list-${i}`,
+    name: i === 119 ? selected.name : `Region set ${i}`,
+  }));
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const request = JSON.parse(init.body).program;
+      calls.push(request.function);
+      if (request.function === "metadata.member_list.list")
+        return response({
+          memberLists: request.arguments.afterListId
+            ? rows.slice(100)
+            : rows.slice(0, 100),
+          nextAfterListId: request.arguments.afterListId ? null : "list-99",
+          collectionToken: "c".repeat(64),
+        });
+      if (request.function === "metadata.member_list.read")
+        return response({
+          ...selected,
+          currentMetadataRevision: 7,
+          policyRevision: 2,
+        });
+      throw new Error(`Unexpected ${request.function}`);
+    }),
+  );
+  const current = catalog();
+  current.functions["metadata.member_list.list"] = {};
+  current.functions["metadata.member_list.read"] = {};
+  const apply = vi.fn();
+  render(
+    <MemberSelectionDialog
+      app={app}
+      catalog={current}
+      members={[]}
+      onCancel={vi.fn()}
+      onApply={apply}
+      request={{
+        ...multiRequest,
+        initial: null,
+        cardinality: { kind: "zero-or-more" },
+        capability: {
+          ...scalarRequest.capability,
+          allowExplicitMembers: false,
+          allowNativeBrowse: false,
+          allowNamedMemberList: true,
+        },
+      }}
+    />,
+  );
+  const search = await screen.findByLabelText("Find a member list");
+  expect(
+    screen.queryByRole("navigation", { name: "Member sources" }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("group", { name: "Selection transfer" }),
+  ).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: /Operating regions/ }),
+  ).toBeNull();
+  fireEvent.change(search, { target: { value: "list-119" } });
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Operating regions Parameters required",
+    }),
+  );
+  const input = await screen.findByLabelText("Target");
+  const use = screen.getByRole("button", { name: "Use member list" });
+  expect(use).toBeDisabled();
+  fireEvent.change(input, { target: { value: "CH" } });
+  expect(use).toBeEnabled();
+  expect(
+    screen.queryByRole("button", { name: "Use dynamic member list" }),
+  ).toBeNull();
+  fireEvent.click(use);
+  fireEvent.click(use);
+  expect(apply).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      dimensionId: "Entity",
+      metadataRevision: 7,
+      include: {
+        kind: "member_list",
+        listId: "list-119",
+        parameters: { Target: "CH" },
+      },
+      exclude: null,
+    }),
+  );
+  expect(calls).toEqual([
+    "metadata.member_list.list",
+    "metadata.member_list.list",
+    "metadata.member_list.read",
+  ]);
+});
+
+it.each(["no inputs", "optional inputs", "stale policy"])(
+  "opens a saved-list-only choice with %s without requiring materialized member labels",
+  async (mode) => {
+    const list = {
+      listId: "operating-entities",
+      name: "Operating entities",
+      dimensionId: "Entity",
+      stateToken: "a".repeat(64),
+      canonicalDigest: "b".repeat(64),
+      status: "Active",
+      active: true,
+      executable: true,
+      definition: {
+        parameters:
+          mode === "optional inputs"
+            ? [{ name: "Target", type: "Member", required: false }]
+            : [],
+      },
+      currentMetadataRevision: 7,
+      policyRevision: mode === "stale policy" ? 6 : 2,
+    };
+    let finishPreview!: (response: Response) => void;
+    const pendingPreview = new Promise<Response>((resolve) => {
+      finishPreview = resolve;
+    });
+    const calls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const program = JSON.parse(init.body).program;
+        calls.push(program.function);
+        if (program.function === "metadata.member_list.list")
+          return response({
+            memberLists: [list],
+            nextAfterListId: null,
+            collectionToken: "c".repeat(64),
+          });
+        if (program.function === "metadata.member_list.read")
+          return response(list);
+        if (program.function === "metadata.member_list.evaluate") {
+          expect(program.arguments.parameters).toEqual({});
+          return pendingPreview;
+        }
+        throw new Error(`Unexpected ${program.function}`);
+      }),
+    );
+    const current = catalog();
+    for (const name of ["list", "read", "evaluate"])
+      current.functions[`metadata.member_list.${name}`] = {};
+    const apply = vi.fn();
+    render(
+      <MemberSelectionDialog
+        app={app}
+        catalog={current}
+        members={[]}
+        onCancel={vi.fn()}
+        onApply={apply}
+        request={{
+          ...multiRequest,
+          initial: null,
+          cardinality: { kind: "zero-or-more" },
+          capability: {
+            ...scalarRequest.capability,
+            allowExplicitMembers: false,
+            allowNativeBrowse: false,
+            allowNamedMemberList: true,
+          },
+        }}
+      />,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Operating entities/ }),
+    );
+    const use = screen.getByRole("button", { name: "Use member list" });
+    if (mode === "stale policy") {
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The application changed while opening this selection. Refresh the application and try again.",
+      );
+      expect(use).toBeDisabled();
+      expect(calls).toEqual([
+        "metadata.member_list.list",
+        "metadata.member_list.read",
+      ]);
+      return;
+    }
+    await waitFor(() =>
+      expect(calls).toContain("metadata.member_list.evaluate"),
+    );
+    expect(use).toBeDisabled();
+    await act(async () =>
+      finishPreview(
+        response({
+          listId: list.listId,
+          stateToken: list.stateToken,
+          canonicalDigest: list.canonicalDigest,
+          dimensionId: "Entity",
+          metadataRevision: 7,
+          memberIds: ["CH", "DE"],
+          memberCount: 2,
+        }),
+      ),
+    );
+    await waitFor(() => expect(use).toBeEnabled());
+    expect(screen.getByText("2 available members")).toBeVisible();
+    expect(screen.queryByText(/Refresh before adding all results/)).toBeNull();
+    expect(
+      screen.queryByRole("group", { name: "Selection transfer" }),
+    ).toBeNull();
+    fireEvent.click(use);
+    expect(apply).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        include: { kind: "member_list", listId: list.listId, parameters: {} },
+        exclude: null,
+      }),
+    );
+    expect(calls).toEqual([
+      "metadata.member_list.list",
+      "metadata.member_list.read",
+      "metadata.member_list.evaluate",
+    ]);
+  },
+);
+
 function installApi() {
   const calls: Array<{
     functionName: string;
@@ -246,7 +480,7 @@ it.each(["available", "unavailable", "retry"] as const)(
     expect(screen.getByText("Loading selection context…")).toBeVisible();
     await act(async () => finishHierarchy());
     await waitFor(() => expect(exactReads).toHaveLength(1));
-    expect(screen.getByText("Checking this member…")).toBeVisible();
+    expect(screen.getByText("Checking selected members…")).toBeVisible();
     expect(submit).toBeDisabled();
     expect(commits.join("\n")).not.toMatch(/unavailable|no longer active/i);
     expect(exactReads[0].args).toMatchObject({
@@ -292,7 +526,7 @@ it.each(["available", "unavailable", "retry"] as const)(
         screen.getByRole("button", { name: "Retry member check" }),
       );
       await waitFor(() => expect(exactReads).toHaveLength(2));
-      expect(screen.getByText("Checking this member…")).toBeVisible();
+      expect(screen.getByText("Checking selected members…")).toBeVisible();
     }
     await act(async () =>
       exactReads.at(-1)!.finish(
@@ -813,7 +1047,7 @@ it("keeps keyboard cancel and focus return through a denied hierarchy read witho
   expect(apply).not.toHaveBeenCalled();
 });
 
-it("loads one pinned authorized hierarchy and applies only the right-pane member", async () => {
+it("loads one pinned authorized hierarchy and applies only the explicitly selected member", async () => {
   const calls = installApi();
   const onApply = vi.fn();
   render(
@@ -838,13 +1072,17 @@ it("loads one pinned authorized hierarchy and applies only the right-pane member
     name: /Germany/,
   });
   expect(within(dialog).queryByRole("checkbox")).toBeNull();
-  fireEvent.click(germany);
+  germany.focus();
   expect(
     within(dialog).getByRole("region", { name: "Selected Entity member" }),
-  ).not.toHaveTextContent("Germany");
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: "Add selected member" }),
-  );
+  ).toHaveTextContent("Switzerland");
+  expect(onApply).not.toHaveBeenCalled();
+  fireEvent.click(germany);
+  expect(
+    within(dialog).queryByRole("button", { name: "Add selected member" }),
+  ).toBeNull();
+  expect(onApply).not.toHaveBeenCalled();
+
   expect(
     within(dialog).getByRole("region", { name: "Selected Entity member" }),
   ).toHaveTextContent("Germany");
@@ -1223,140 +1461,357 @@ it("returns a symbolic hierarchy selector only when the caller allows it", async
   });
 });
 
-it("collects typed saved-list parameters and preserves the dynamic selector", async () => {
-  const calls: Array<{
-    functionName: string;
-    arguments: Record<string, unknown>;
-  }> = [];
-  const list = {
-    listId: "regional-entities",
-    stateToken: "b".repeat(64),
-    dimensionId: "Entity",
-    name: "Regional entities",
-    definition: null,
-    canonicalDigest: "c".repeat(64),
-    status: "Active",
-    active: true,
-    executable: true,
-  };
-  vi.stubGlobal(
-    "fetch",
-    vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body));
-      const functionName = body.program.function as string;
-      calls.push({ functionName, arguments: body.program.arguments });
-      if (functionName === "metadata.member_list.list")
-        return response({
-          memberLists: [list],
-          nextAfterListId: null,
-          collectionToken: "d".repeat(64),
-        });
-      if (functionName === "metadata.member_list.read")
-        return response({
-          ...list,
-          definition: {
-            parameters: [
-              {
-                name: "Year",
-                type: "String",
-                required: true,
-              },
-              {
-                name: "IncludeInactive",
-                type: "Boolean",
-                required: false,
-              },
-            ],
-          },
-          currentMetadataRevision: 7,
-          policyRevision: 2,
-        });
-      if (functionName === "metadata.member_list.evaluate")
-        return response({
+it.each([false, true])(
+  "preserves typed saved-list inputs and offers member selection (reopened: %s)",
+  async (reopened) => {
+    const parameters = {
+      Year: "FY26",
+      IncludeInactive: false,
+      Region: "CH",
+      Rate: "0.1234567890123456789",
+    };
+    const calls: Array<{
+      functionName: string;
+      arguments: Record<string, unknown>;
+    }> = [];
+    const list = {
+      listId: "regional-entities",
+      stateToken: "b".repeat(64),
+      dimensionId: "Entity",
+      name: "Regional entities",
+      definition: null,
+      canonicalDigest: "c".repeat(64),
+      status: "Active",
+      active: true,
+      executable: true,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        const functionName = body.program.function as string;
+        calls.push({ functionName, arguments: body.program.arguments });
+        if (functionName === "metadata.member_list.list")
+          return response({
+            memberLists: [list],
+            nextAfterListId: null,
+            collectionToken: "d".repeat(64),
+          });
+        if (functionName === "metadata.member_list.read")
+          return response({
+            ...list,
+            definition: {
+              parameters: [
+                {
+                  name: "Year",
+                  type: "String",
+                  required: true,
+                },
+                {
+                  name: "IncludeInactive",
+                  type: "Boolean",
+                  required: false,
+                },
+                { name: "Region", type: "Member", required: false },
+                { name: "Rate", type: "Decimal", required: false },
+              ],
+            },
+            currentMetadataRevision: 7,
+            policyRevision: 2,
+          });
+        if (functionName === "metadata.member_list.evaluate")
+          return response({
+            listId: list.listId,
+            stateToken: list.stateToken,
+            dimensionId: "Entity",
+            memberIds: ["CH", "DE"],
+            memberCount: 2,
+            canonicalDigest: list.canonicalDigest,
+            metadataRevision: 7,
+          });
+        if (functionName === "metadata.member.select")
+          return response({
+            dimensionId: "Entity",
+            metadataRevision: 7,
+            selectionContextToken: "a".repeat(64),
+            rows: [],
+            hasMore: false,
+            nextCursor: null,
+            resultKind: "unique_member",
+          });
+        throw new Error(`Unexpected function ${functionName}`);
+      }),
+    );
+    const listCatalog: ApplicationCatalog = {
+      ...catalog(),
+      functions: Object.fromEntries(
+        [
+          "metadata.member.select",
+          "metadata.member_list.list",
+          "metadata.member_list.read",
+          "metadata.member_list.evaluate",
+        ].map((name) => [name, {}]),
+      ),
+    };
+    const onApply = vi.fn();
+    render(
+      <MemberSelectionDialog
+        app={app}
+        catalog={listCatalog}
+        request={
+          reopened
+            ? {
+                ...multiRequest,
+                initial: {
+                  kind: "member_list",
+                  listId: list.listId,
+                  parameters,
+                },
+              }
+            : multiRequest
+        }
+        members={members}
+        onCancel={vi.fn()}
+        onApply={onApply}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog");
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: "Member lists" }),
+    );
+    fireEvent.click(
+      await within(dialog).findByRole("button", { name: /^Regional entities/ }),
+    );
+    let year = await within(dialog).findByRole("textbox", { name: /^Year/ });
+    if (reopened) {
+      expect(year).toHaveValue("FY26");
+      expect(
+        within(dialog).getByRole("combobox", { name: /IncludeInactive/ }),
+      ).toHaveValue("false");
+      expect(
+        within(dialog).getByRole("textbox", { name: /^Region/ }),
+      ).toHaveValue("CH");
+      expect(
+        within(dialog).getByRole("textbox", { name: /^Rate/ }),
+      ).toHaveValue(parameters.Rate);
+    } else {
+      fireEvent.change(year, { target: { value: parameters.Year } });
+      fireEvent.change(
+        within(dialog).getByRole("combobox", { name: /IncludeInactive/ }),
+        { target: { value: "false" } },
+      );
+      fireEvent.change(
+        within(dialog).getByRole("textbox", { name: /^Region/ }),
+        { target: { value: "CH" } },
+      );
+      fireEvent.change(within(dialog).getByRole("textbox", { name: /^Rate/ }), {
+        target: { value: parameters.Rate },
+      });
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Preview members" }),
+      );
+    }
+    expect(
+      within(dialog).getByRole("button", { name: "Choose member for Region" }),
+    ).toBeEnabled();
+    await within(dialog).findByText("2 available members");
+    expect(calls.at(-1)).toEqual({
+      functionName: "metadata.member_list.evaluate",
+      arguments: {
+        listId: "regional-entities",
+        parameters,
+        expectedMetadataRevision: 7,
+      },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Choose member for Region" }),
+    );
+    const memberPicker = await screen.findByRole("dialog", {
+      name: "Choose Region",
+    });
+    expect(memberPicker).not.toBe(dialog);
+    fireEvent.keyDown(memberPicker, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "Choose Region" })).toBeNull();
+    expect(
+      within(dialog).getByRole("textbox", { name: /^Region/ }),
+    ).toHaveValue("CH");
+    if (reopened) {
+      expect(
+        within(dialog).queryByRole("button", {
+          name: "Use dynamic member list",
+        }),
+      ).toBeNull();
+      fireEvent.change(year, { target: { value: "" } });
+      expect(
+        within(dialog).getByRole("button", { name: "Apply selection" }),
+      ).toBeDisabled();
+      expect(onApply).not.toHaveBeenCalled();
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: /^Regional entities/ }),
+      );
+      year = await within(dialog).findByRole("textbox", { name: /^Year/ });
+      expect(year).toHaveValue("");
+      expect(
+        within(dialog).getByRole("button", { name: "Apply selection" }),
+      ).toBeDisabled();
+      expect(
+        within(dialog).getByText(
+          "Edit the list inputs, then apply your selection.",
+        ),
+      ).toBeVisible();
+      fireEvent.change(year, { target: { value: "FY27" } });
+      expect(
+        within(dialog).getByRole("button", { name: "Apply selection" }),
+      ).toBeEnabled();
+      expect(
+        within(dialog).queryByRole("button", { name: "Replace selection" }),
+      ).toBeNull();
+    } else {
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Use dynamic member list" }),
+      );
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Replace selection" }),
+      );
+    }
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Apply selection" }),
+    );
+    expect(onApply).toHaveBeenCalledWith({
+      dimensionId: "Entity",
+      metadataRevision: 7,
+      include: {
+        kind: "member_list",
+        listId: "regional-entities",
+        parameters: { ...parameters, Year: reopened ? "FY27" : "FY26" },
+      },
+      exclude: null,
+      displaySummary: `Regional entities · IncludeInactive: False · Rate: “0.1234567890123456789” · Region: “CH” · Year: “${reopened ? "FY27" : "FY26"}”`,
+    });
+  },
+);
+
+it.each(["none", "optional", "required"])(
+  "keeps dynamic list selection unavailable until its pending preview settles (parameters: %s)",
+  async (inputs) => {
+    const parameterized = inputs !== "none";
+    const required = inputs === "required";
+    const list = {
+      listId: "regional-entities",
+      stateToken: "b".repeat(64),
+      dimensionId: "Entity",
+      name: "Regional entities",
+      definition: {
+        parameters: parameterized
+          ? [{ name: "Year", type: "String", required }]
+          : [],
+      },
+      canonicalDigest: "c".repeat(64),
+      status: "Active",
+      active: true,
+      executable: true,
+      currentMetadataRevision: 7,
+      policyRevision: 2,
+    };
+    let finishPreview!: (value: Response) => void;
+    const pendingPreview = new Promise<Response>((resolve) => {
+      finishPreview = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body));
+        switch (body.program.function) {
+          case "metadata.member_list.list":
+            return response({
+              memberLists: [list],
+              nextAfterListId: null,
+              collectionToken: "d".repeat(64),
+            });
+          case "metadata.member_list.read":
+            return response(list);
+          case "metadata.member_list.evaluate":
+            return pendingPreview;
+          default:
+            throw new Error(`Unexpected function ${body.program.function}`);
+        }
+      }),
+    );
+    const onApply = vi.fn();
+    render(
+      <MemberSelectionDialog
+        app={app}
+        catalog={{
+          ...catalog(),
+          functions: Object.fromEntries(
+            ["list", "read", "evaluate"].map((name) => [
+              `metadata.member_list.${name}`,
+              {},
+            ]),
+          ),
+        }}
+        request={{ ...multiRequest, initial: null }}
+        members={members}
+        onCancel={vi.fn()}
+        onApply={onApply}
+      />,
+    );
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(
+      await dialog.findByRole("button", { name: "Member lists" }),
+    );
+    fireEvent.click(
+      await dialog.findByRole("button", { name: /^Regional entities/ }),
+    );
+    const choose = await dialog.findByRole("button", {
+      name: parameterized
+        ? "Use dynamic member list"
+        : "Use Regional entities dynamically",
+    });
+    expect(
+      dialog.getByRole("button", { name: /^Regional entities/ }),
+    ).toHaveTextContent(
+      required
+        ? "Parameters required"
+        : parameterized
+          ? "Optional inputs"
+          : "Saved member list",
+    );
+    if (required) {
+      fireEvent.change(dialog.getByLabelText(/Year/), {
+        target: { value: "FY26" },
+      });
+      fireEvent.click(dialog.getByRole("button", { name: "Preview members" }));
+    }
+    expect(choose).toBeDisabled();
+    expect(
+      dialog.getByRole("button", { name: "Apply selection" }),
+    ).toBeDisabled();
+    await act(async () =>
+      finishPreview(
+        response({
           listId: list.listId,
           stateToken: list.stateToken,
-          dimensionId: "Entity",
-          memberIds: ["CH", "DE"],
-          memberCount: 2,
+          dimensionId: list.dimensionId,
           canonicalDigest: list.canonicalDigest,
           metadataRevision: 7,
-        });
-      throw new Error(`Unexpected function ${functionName}`);
-    }),
-  );
-  const listCatalog: ApplicationCatalog = {
-    ...catalog(),
-    functions: Object.fromEntries(
-      [
-        "metadata.member_list.list",
-        "metadata.member_list.read",
-        "metadata.member_list.evaluate",
-      ].map((name) => [name, {}]),
-    ),
-  };
-  const onApply = vi.fn();
-  render(
-    <MemberSelectionDialog
-      app={app}
-      catalog={listCatalog}
-      request={multiRequest}
-      members={members}
-      onCancel={vi.fn()}
-      onApply={onApply}
-    />,
-  );
-
-  const dialog = screen.getByRole("dialog");
-  fireEvent.click(
-    await within(dialog).findByRole("button", { name: "Member lists" }),
-  );
-  fireEvent.click(
-    await within(dialog).findByRole("button", { name: /Regional entities/ }),
-  );
-  fireEvent.change(await within(dialog).findByLabelText(/Year/), {
-    target: { value: "FY26" },
-  });
-  fireEvent.change(within(dialog).getByLabelText(/IncludeInactive/), {
-    target: { value: "true" },
-  });
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: "Preview members" }),
-  );
-  await within(dialog).findByText("2 available members");
-  expect(calls.at(-1)).toEqual({
-    functionName: "metadata.member_list.evaluate",
-    arguments: {
-      listId: "regional-entities",
-      parameters: { Year: "FY26", IncludeInactive: true },
-      expectedMetadataRevision: 7,
-    },
-  });
-  fireEvent.click(
-    within(dialog).getByRole("button", {
-      name: "Use dynamic member list",
-    }),
-  );
-  fireEvent.click(
-    within(dialog).getByRole("button", {
-      name: "Replace selection",
-    }),
-  );
-  fireEvent.click(
-    within(dialog).getByRole("button", { name: "Apply selection" }),
-  );
-  expect(onApply).toHaveBeenCalledWith({
-    dimensionId: "Entity",
-    metadataRevision: 7,
-    include: {
+          memberIds: ["CH", "DE"],
+          memberCount: 2,
+        }),
+      ),
+    );
+    await waitFor(() => expect(choose).toBeEnabled());
+    fireEvent.click(choose);
+    fireEvent.click(dialog.getByRole("button", { name: "Apply selection" }));
+    expect(onApply).toHaveBeenCalledOnce();
+    expect(onApply.mock.calls[0][0].include).toEqual({
       kind: "member_list",
-      listId: "regional-entities",
-      parameters: { IncludeInactive: true, Year: "FY26" },
-    },
-    exclude: null,
-    displaySummary:
-      'Regional entities · parameters {"IncludeInactive":true,"Year":"FY26"}',
-  });
-});
+      listId: list.listId,
+      parameters: required ? { Year: "FY26" } : {},
+    });
+  },
+);
 
 it("reviews hidden checks and removes only checked members from the selected pane", async () => {
   installApi();
@@ -1562,6 +2017,7 @@ it("ignores a saved-list response that arrives after a newer list was opened", a
     executable: true,
     stateToken: "a".repeat(64),
     canonicalDigest: "b".repeat(64),
+    status: "Active",
     definition: { parameters: [] },
     currentMetadataRevision: 7,
     policyRevision: 2,
@@ -1818,10 +2274,10 @@ it.each(["unchanged", "application", "identity", "grant", "metadata"] as const)(
       "aria-pressed",
       "true",
     );
-    const add = screen.getByRole("button", { name: "Add selected member" });
-    expect(add).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Apply selection" }),
+    ).toBeEnabled();
     if (change === "unchanged") {
-      fireEvent.click(add);
       const apply = screen.getByRole("button", { name: "Apply selection" });
       expect(apply).toBeEnabled();
       fireEvent.click(apply);
@@ -1854,14 +2310,9 @@ it.each(["unchanged", "application", "identity", "grant", "metadata"] as const)(
           revisions: { ...currentCatalog.revisions, metadata: 8 },
         };
       view.rerender(element());
-      if (change === "metadata")
-        expect(
-          screen.queryByRole("button", { name: "Add selected member" }),
-        ).not.toBeInTheDocument();
-      else
-        expect(
-          screen.getByRole("button", { name: "Add selected member" }),
-        ).toBeDisabled();
+      expect(
+        screen.queryByRole("button", { name: "Add selected member" }),
+      ).not.toBeInTheDocument();
       expect(
         screen.getByRole("button", { name: "Apply selection" }),
       ).toBeDisabled();
@@ -1959,9 +2410,9 @@ it.each(["native-only", "discovery-flat"] as const)(
       "aria-pressed",
       "true",
     );
-    const add = screen.getByRole("button", { name: "Add selected member" });
-    expect(add).toBeEnabled();
-    fireEvent.click(add);
+    expect(
+      screen.getByRole("button", { name: "Apply selection" }),
+    ).toBeEnabled();
     const apply = screen.getByRole("button", { name: "Apply selection" });
     expect(apply).toBeEnabled();
     fireEvent.click(apply);
@@ -2058,11 +2509,9 @@ it("waits for the replacement native hierarchy before accepting its first member
   expect(
     within(
       screen.getByRole("region", { name: "Selected Entity member" }),
-    ).getByText("Switzerland"),
+    ).getByText("Europe"),
   ).toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Add selected member" }),
-  ).toBeDisabled();
+  expect(applied).not.toHaveBeenCalled();
   await act(async () => {
     replacementReleased = true;
     releaseTop();
@@ -2077,9 +2526,7 @@ it("waits for the replacement native hierarchy before accepting its first member
     "aria-pressed",
     "false",
   );
-  const add = screen.getByRole("button", { name: "Add selected member" });
-  expect(add).toBeEnabled();
-  fireEvent.click(add);
+  expect(screen.getByRole("button", { name: "Apply selection" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
   expect(applied).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ include: { kind: "member", memberId: "DE" } }),
@@ -2167,7 +2614,7 @@ it.each(["success", "denied"] as const)(
       "true",
     );
     expect(
-      screen.getByRole("button", { name: "Add selected member" }),
+      screen.getByRole("button", { name: "Apply selection" }),
     ).toBeEnabled();
   },
 );
@@ -2199,7 +2646,7 @@ it("keeps the authorized flat-member fallback usable after current native initia
   expect(germany).toBeEnabled();
   fireEvent.click(germany);
   expect(germany).toHaveAttribute("aria-pressed", "true");
-  fireEvent.click(screen.getByRole("button", { name: "Add selected member" }));
+
   fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
   expect(applied).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ include: { kind: "member", memberId: "DE" } }),
@@ -2283,4 +2730,139 @@ it("does not offer loaded members from a departed hierarchy during the replaceme
   expect(
     screen.getByRole("button", { name: "Add checked members" }),
   ).toBeDisabled();
+});
+
+it("distinguishes hierarchy roots from members outside it while preserving native selection semantics", async () => {
+  const calls = installApi();
+  const original = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const reply = await original(url, init);
+      const program = JSON.parse(String(init?.body)).program;
+      const data = await reply.json();
+      if (program.function === "metadata.hierarchy.list")
+        data.result.rows[0].membershipMode = "explicit";
+      if (program.function === "metadata.member.select") {
+        data.result.scope.supportedOperations = [
+          "top",
+          "all",
+          "roots",
+          "unplaced",
+        ];
+        const operation = program.arguments.expression.operation;
+        data.result.rows = data.result.rows.filter(
+          (row: { memberId: string }) => row.memberId !== "CH",
+        );
+        if (operation === "roots" || operation === "unplaced") {
+          const member = members.find(
+            (m) => m.member_id === (operation === "roots" ? "World" : "CH"),
+          )!;
+          data.result.rows = [
+            {
+              memberId: member.member_id,
+              name: member.name,
+              status: "Active",
+              shortDescription: member.short_description,
+            },
+          ];
+        }
+      }
+      return response(data.result);
+    }),
+  );
+  const apply = vi.fn();
+  render(
+    <MemberSelectionDialog
+      app={app}
+      catalog={catalog()}
+      request={{ ...scalarRequest, initial: null }}
+      members={members}
+      onCancel={vi.fn()}
+      onApply={apply}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Roots" }));
+  const available = () =>
+    within(screen.getByRole("region", { name: "Available Entity members" }));
+  await waitFor(() =>
+    expect(
+      available().getByRole("button", { name: /^All Entities/ }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Outside hierarchy" }));
+  await waitFor(() =>
+    expect(
+      available().getByRole("button", { name: /^Switzerland/ }),
+    ).toBeEnabled(),
+  );
+  fireEvent.click(available().getByRole("button", { name: /^Switzerland/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+  expect(apply).toHaveBeenCalledWith(
+    expect.objectContaining({ include: { kind: "member", memberId: "CH" } }),
+  );
+  const outside = calls.filter(
+    (c) =>
+      c.functionName === "metadata.member.select" &&
+      (c.arguments.expression as { operation?: string })?.operation ===
+        "unplaced",
+  );
+  expect(outside).toHaveLength(1);
+  expect(outside[0].arguments).toMatchObject({
+    view: "basic",
+    expression: {
+      operation: "unplaced",
+      scope: "dimension",
+      hierarchyId: "primary",
+      anchor: null,
+    },
+  });
+});
+
+it("shows the business identifier beside a different name without empty description text", async () => {
+  const calls = installApi();
+  const original = globalThis.fetch;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url, init) => {
+      const reply = await original(url, init);
+      const data = await reply.json();
+      const program = JSON.parse(String(init?.body)).program;
+      if (program.function === "metadata.member.select") {
+        for (const row of data.result.rows) row.shortDescription = "";
+        data.result.view = "basic";
+      }
+      return response(data.result);
+    }),
+  );
+  const apply = vi.fn();
+  render(
+    <MemberSelectionDialog
+      app={app}
+      catalog={catalog()}
+      request={{ ...scalarRequest, initial: null }}
+      members={members.map((member) => ({ ...member, short_description: "" }))}
+      onCancel={vi.fn()}
+      onApply={apply}
+    />,
+  );
+  const available = within(
+    await screen.findByRole("region", { name: "Available Entity members" }),
+  );
+  const choice = await available.findByRole("button", { name: /^Switzerland/ });
+  expect(within(choice).getByText("CH")).toBeVisible();
+  expect(choice).toHaveAccessibleName("Switzerland CH");
+  expect(screen.queryByText("No description")).not.toBeInTheDocument();
+  fireEvent.click(choice);
+  fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+  expect(apply).toHaveBeenCalledWith(
+    expect.objectContaining({
+      include: { kind: "member", memberId: "CH" },
+    }),
+  );
+  const reads = calls.filter(
+    (call) => call.functionName === "metadata.member.select",
+  );
+  expect(reads.length).toBeGreaterThan(0);
+  for (const read of reads) expect(read.arguments.view).toBe("basic");
 });

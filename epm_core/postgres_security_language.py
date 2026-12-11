@@ -79,15 +79,22 @@ def application_access_read_contract(function: str) -> dict:
         arguments = obj({'operationId': operation})
         digest = {'type': 'string', 'pattern': r'^[0-9a-f]{64}(?![\s\S])'}
         result = obj({'workspaceId': text, 'applicationId': text, 'operationId': operation,
-            'action': text, 'outcome': {'const': 'Committed'}, 'committedAt': timestamp,
+            'action': text, 'outcome': {'enum': ['Committed','NotApplied']}, 'committedAt': timestamp,
             'commandDigest': digest, 'payloadDigest': digest, 'actorDigest': digest})
         result['properties'].update(review_fields)
+        result['properties']['refusalCode']={'const':'APPLICATION_AUTHORIZATION_ADMISSION_EXPIRED'}
+        result['allOf']=[{'if':{'properties':{'outcome':{'const':'NotApplied'}}},
+            'then':{'required':['refusalCode'],
+                    'properties':{'action':{'const':'application-authorization.apply'}}},
+            'else':{'not':{'required':['refusalCode']}}}]
         from .application_authorization_config import WORKFLOW_DUTY_CHANGES
         result['properties']['reviewedWorkflowDuties']=WORKFLOW_DUTY_CHANGES
         examples = [read_example(function, {'operationId': 'example-access-operation'},
             name='Inspect a committed security receipt',
             binding='Use a detailsKey from this application’s security audit page.')]
-        rules.append('Receipts require a corresponding audit event in the same application and expose the committed digests.')
+        rules.append('Receipts require a corresponding audit event in the same application and expose the committed digests. '
+                     'NotApplied records a terminal authorization-admission refusal, not a change to access. '
+                     'Its committedAt is when that refusal receipt was recorded. The original request cannot later apply.')
         recovery = ('Use the audit page in the currently authorized application to confirm the receipt reference. '
                     f'On {SECURITY_READ_AUTHORIZATION_STALE}, check current access and repeat the exact receipt read.')
     else:

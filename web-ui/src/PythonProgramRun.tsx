@@ -1,3 +1,5 @@
+import { PythonBuildOutcome } from "./PythonBuildOutcome";
+import { RunNavigation, type RunNavigationProps } from "./RunNavigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   request,
@@ -24,6 +26,8 @@ import {
 } from "./python-authoring";
 import type { PythonBuildStatus } from "./python-authoring";
 import {
+  exactPlanBuild as exactPlan,
+  planBuildStopped as terminalBuild,
   pythonBuildRequestBody,
   pythonRunRequestBody,
   pythonOriginalRequestReadBody,
@@ -63,37 +67,7 @@ type Attempt = {
   complete: boolean;
 };
 
-const terminalBuild = (value: Plan) =>
-  ["expired", "failed", "cancelled"].includes(value.status);
 const terminalRun = terminalWorkflowOutcome;
-function exactPlan(value: Plan, prior?: Plan): Plan {
-  if (!value || value.purpose !== "Plan")
-    throw new Error("Run requires a Plan build.");
-  if (
-    typeof value.buildId !== "string" ||
-    !/^[a-f0-9]{32}$/.test(value.buildId) ||
-    ![
-      "accepted",
-      "ready",
-      "running",
-      "cancel_requested",
-      "sealed",
-      "expired",
-      "failed",
-      "cancelled",
-    ].includes(value.status) ||
-    (value.status === "sealed" &&
-      !/^[a-f0-9]{64}$/.test(value.planDigest || "")) ||
-    (prior &&
-      (value.buildId !== prior.buildId ||
-        (prior.planDigest && value.planDigest !== prior.planDigest) ||
-        (terminalBuild(prior) && value.status !== prior.status)))
-  )
-    throw new Error(
-      "The worker returned an invalid or different build identity or purpose.",
-    );
-  return value;
-}
 function exactRun(value: Run, build: Plan, prior?: Run): Run {
   try {
     exactWorkflowOutcome(value, prior);
@@ -148,6 +122,7 @@ export function PythonProgramRun({
   authority,
   onSetupAuthority,
   suspended = false,
+  runNavigation,
 }: {
   app: ApplicationSummary;
   catalog: ApplicationCatalog;
@@ -163,6 +138,7 @@ export function PythonProgramRun({
   authority: Authority | null;
   onSetupAuthority?: () => void;
   suspended?: boolean;
+  runNavigation?: RunNavigationProps;
 }) {
   const mutationKey = useStableMutationIntentKey("python-normal-run");
   const identity = JSON.stringify([
@@ -474,9 +450,7 @@ export function PythonProgramRun({
         revealObservedOutcome();
         if (terminalBuild(work.build)) {
           settle();
-          throw new Error(
-            work.build.errorCode || `Plan build ${work.build.status}.`,
-          );
+          return; // A confirmed stopped build is presented as preparation, not an execution error.
         }
         if (mode !== "continue") return;
       } else if (mode === "inspect" && !work.run && !work.runPacket) {
@@ -511,7 +485,7 @@ export function PythonProgramRun({
       }
       if (terminalBuild(build)) {
         settle();
-        throw new Error(build.errorCode || `Plan build ${build.status}.`);
+        return; // No workflow is admitted after a stopped build.
       }
       if (build.status !== "sealed")
         throw new Error("The original Plan is not sealed.");
@@ -583,7 +557,7 @@ export function PythonProgramRun({
       if (terminalRun(run)) settle();
       else
         throw new Error(
-          "The original workflow needs inspection. It remains retained; inspect its recorded work in Monitor.",
+          "The original workflow needs inspection. It remains retained; inspect its recorded work in Activity.",
         );
     } catch (reason) {
       if (sameOrigin())
@@ -715,21 +689,26 @@ export function PythonProgramRun({
           <h4 tabIndex={-1} ref={heading}>
             Run current saved source
           </h4>
-          <p>
-            Build a fresh Plan from the current active saved source, then
-            execute that exact sealed Plan under the selected execution
-            authority. Resuming an interrupted request keeps its original build
-            and run identities.
-          </p>
+          <details className="workspace-help">
+            <summary>How running works</summary>
+            <p>
+              Build a fresh Plan from the current active saved source, then
+              execute that exact sealed Plan under the selected execution
+              authority. Resuming an interrupted request keeps its original
+              build and run identities.
+            </p>
+          </details>
           {!active && <p>Activate this source before running it.</p>}
           {!activeAuthority(authority) && (
             <p>
               A current execution authority with build and run permission is
               required.{" "}
-              {onSetupAuthority && (
+              {onSetupAuthority ? (
                 <button onClick={onSetupAuthority}>
                   Open execution authorities
                 </button>
+              ) : (
+                "This account cannot select an execution authority. An application administrator can run or schedule this program."
               )}
             </p>
           )}
@@ -759,7 +738,7 @@ export function PythonProgramRun({
       {ownAttempt && !currentAttempt && (
         <p role="status">
           Automatic chaining stopped for the previous editor context. Any
-          accepted work remains in Monitor; inspect it in its original
+          accepted work remains in Activity; inspect it in its original
           application before starting another run. Its result does not describe
           this context.
         </p>
@@ -767,24 +746,42 @@ export function PythonProgramRun({
       <div role="status" aria-atomic="true" tabIndex={-1} ref={executionStatus}>
         {statusText}
       </div>
+      {ownAttempt && runNavigation && (
+        <div className="workflow-result-actions">
+          <RunNavigation
+            {...runNavigation}
+            disabled={busy}
+            completed={Boolean(currentAttempt && ownAttempt.complete)}
+          />
+        </div>
+      )}
       {ownAttempt && currentAttempt && (
         <div aria-label="Python execution progress">
-          <p>
-            Accepted work remains available in Monitor. This tab preserves the
-            original request when you navigate away; reload or sign out clears
-            local recovery.
-          </p>
+          <details className="workflow-recovery-details">
+            <summary>Find this run later</summary>
+            <p>
+              Accepted work remains available in Activity. This tab preserves
+              the original request when you navigate away; reload or sign out
+              clears local recovery.
+            </p>
+          </details>
           {ownAttempt.build && (
-            <p
+            <div
               tabIndex={ownAttempt.run ? undefined : -1}
               ref={ownAttempt.run ? undefined : planStatus}
             >
-              Plan: {ownAttempt.build.status}
-            </p>
+              <PythonBuildOutcome
+                build={ownAttempt.build}
+                label="Plan"
+                noExecutionStarted={!ownAttempt.runPacket && !ownAttempt.run}
+              />
+            </div>
           )}
           {ownAttempt.run && (
             <>
-              <p>{workflowCountGuidance(ownAttempt.run.status)}</p>
+              {workflowCountGuidance(ownAttempt.run) && (
+                <p>{workflowCountGuidance(ownAttempt.run)}</p>
+              )}
               <WorkflowCheckpointEvidence
                 key={JSON.stringify([currentKey, ownAttempt.run.workflowId])}
                 workflow={ownAttempt.run}
@@ -812,16 +809,22 @@ export function PythonProgramRun({
             the current editor context.
           </p>
           {ownAttempt.build && (
-            <p
+            <div
               tabIndex={ownAttempt.run ? undefined : -1}
               ref={ownAttempt.run ? undefined : planStatus}
             >
-              Original Plan: {ownAttempt.build.status}
-            </p>
+              <PythonBuildOutcome
+                build={ownAttempt.build}
+                label="Original Plan"
+                noExecutionStarted={!ownAttempt.runPacket && !ownAttempt.run}
+              />
+            </div>
           )}
           {ownAttempt.run && (
             <>
-              <p>{workflowCountGuidance(ownAttempt.run.status)}</p>
+              {workflowCountGuidance(ownAttempt.run) && (
+                <p>{workflowCountGuidance(ownAttempt.run)}</p>
+              )}
               <WorkflowCheckpointEvidence
                 key={JSON.stringify([currentKey, ownAttempt.run.workflowId])}
                 workflow={ownAttempt.run}
@@ -835,9 +838,8 @@ export function PythonProgramRun({
       {ownAttempt && !ownAttempt.complete && (
         <section aria-label="Original execution recovery">
           <p>
-            This tab retains the original request. Reconciliation reads its
-            recorded build or run, even when the acknowledgement was lost. It
-            never starts a different build or a new run.
+            Check the status of the original build or run before continuing.
+            This check does not start another run.
           </p>
           <button
             ref={reconcileButton}
@@ -851,8 +853,7 @@ export function PythonProgramRun({
             <>
               <p role="status">
                 No original {ownAttempt.missingOriginal} was found. You can
-                retry the same request; the server will check its expiry and
-                your current access.
+                retry the same request.
               </p>
               <button
                 {...transferAction(busy, (origin) =>
@@ -889,6 +890,7 @@ export function PythonProgramRun({
           onChange={() => undefined}
           readOnly
           diagnostics={diagnostics}
+          sourceDisclosure="Inspect executed source"
         />
       )}
     </section>

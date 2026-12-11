@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ViewMemoryProvider } from "./view-memory";
 import {
   discardUnsavedWork,
   usePreservedDraft,
@@ -84,6 +86,8 @@ const scheduleDefinition = (scheduleId: string) => ({
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   discardUnsavedWork();
 });
@@ -140,7 +144,11 @@ it("inspects the bound actor and changed pin without silently rebinding the sche
             },
           }),
         );
-      if (!["schedule.list", "schedule.read"].includes(body.program.function))
+      if (
+        !["schedule.list", "schedule.read", "application.rule.read"].includes(
+          body.program.function,
+        )
+      )
         effects.push(body);
       return new Response(
         JSON.stringify({
@@ -335,24 +343,16 @@ it("reads three native descending occurrence pages and exposes only exact task r
   );
   render(<BuildSchedules app={app} catalog={catalog} />);
   fireEvent.click(await screen.findByRole("button", { name: "Open" }));
-  fireEvent.click(
-    await screen.findByRole("button", { name: "Inspect occurrences" }),
-  );
+  fireEvent.click(await screen.findByRole("tab", { name: "Scheduled runs" }));
   expect(await screen.findByText(/1 visible occurrences loaded/)).toBeVisible();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Read older occurrences" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Show older runs" }));
   expect(await screen.findByText(/2 visible occurrences loaded/)).toBeVisible();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Read older occurrences" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Show older runs" }));
   expect(
     await screen.findByText("3 visible occurrences loaded."),
   ).toBeVisible();
-  expect(screen.getByText("Uses an earlier saved version")).toBeVisible();
-  expect(
-    screen.queryByRole("button", { name: "Read older occurrences" }),
-  ).toBeNull();
+  expect(screen.getByText("Earlier settings")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Show older runs" })).toBeNull();
   expect(cursors).toEqual([undefined, 90, 60]);
   expect(
     screen
@@ -487,10 +487,15 @@ it("reads and opens authoritative current generic schedules", async () => {
   expect(calls.map((call) => call.url)).toEqual([
     "/api/application-schedule",
     "/api/application-schedule",
+    "/api/read",
   ]);
-  expect(
-    screen.getByText(/Save validates the current definition/),
-  ).toBeInTheDocument();
+  expect((calls[2].body.program as { function: string }).function).toBe(
+    "application.rule.read",
+  );
+  expect(screen.getByRole("tab", { name: "Schedule" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
 });
 
 it("does not render when generic schedule discovery is absent", () => {
@@ -675,7 +680,7 @@ it("preserves a new schedule until its close transition is accepted", async () =
   fireEvent.change(screen.getByLabelText("Schedule name"), {
     target: { value: "draft" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Close editor" }));
+  fireEvent.click(screen.getByRole("button", { name: "All schedules" }));
   expect(transition).toHaveBeenCalledOnce();
   expect(screen.getByLabelText("Schedule name")).toHaveValue("draft");
   act(() => {
@@ -752,8 +757,8 @@ it("builds a governed schedule through business fields without exposing version 
   await waitFor(() => expect(create).toBeEnabled());
   fireEvent.click(create);
   expect(
-    screen.getByRole("region", { name: "Exact member scope" }),
-  ).toBeVisible();
+    screen.queryByRole("region", { name: "Exact member scope" }),
+  ).not.toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Add POV member" }),
   ).not.toBeInTheDocument();
@@ -764,8 +769,13 @@ it("builds a governed schedule through business fields without exposing version 
   fireEvent.change(screen.getByLabelText("Rule name"), {
     target: { value: "margin.calculate" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Load current rule" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Use latest rule version" }),
+  );
   const comment = await screen.findByLabelText("Comment");
+  expect(
+    screen.getByRole("region", { name: "Exact member scope" }),
+  ).toBeVisible();
   expect(screen.queryByLabelText("Scenario")).not.toBeInTheDocument();
   fireEvent.change(comment, { target: { value: "Nightly margin" } });
   fireEvent.change(screen.getByLabelText("First run (UTC)"), {
@@ -775,7 +785,7 @@ it("builds a governed schedule through business fields without exposing version 
     target: { value: "schedule.authority" },
   });
   fireEvent.click(
-    screen.getByRole("button", { name: "Load current authority" }),
+    screen.getByRole("button", { name: "Use latest authority version" }),
   );
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Save" })).toBeEnabled(),
@@ -840,6 +850,12 @@ it("uses one signed admission for an exact schedule retry", async () => {
     screen.getByRole("button", { name: "Reconcile original schedule action" }),
   );
   expect(await screen.findByText("Schedule Saved recorded.")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open" })).toBeEnabled(),
+  );
+  expect(
+    screen.queryByRole("heading", { name: "Create a rule schedule" }),
+  ).not.toBeInTheDocument();
   clock.mockRestore();
   expect(admissions).toBe(1);
   expect(submissions).toHaveLength(2);
@@ -1180,4 +1196,1211 @@ it("describes a missing schedule read as unavailable without inventing a denial"
     ),
   ).toBeVisible();
   expect(screen.queryByText(/not authorized/)).not.toBeInTheDocument();
+});
+
+const savedRuleResponse = (change: Record<string, unknown> = {}) => ({
+  defined: true,
+  ruleId: "margin.calculate",
+  stateToken: "c".repeat(64),
+  programDigest: "d".repeat(64),
+  status: "Active",
+  program: {
+    arguments: {
+      parameters: [{ name: "Comment", type: "String", required: false }],
+    },
+  },
+  ...change,
+});
+
+it("reads matching saved parameters automatically, retains draft inputs across views, and never silently rebinds a changed rule", async () => {
+  let changed = true;
+  const calls: string[] = [];
+  const row = {
+    ...savedSchedule,
+    definition: {
+      ...savedSchedule.definition,
+      bindings: { Comment: "Saved note" },
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      calls.push(program.function);
+      const result =
+        program.function === "application.rule.read"
+          ? savedRuleResponse(changed ? { stateToken: "f".repeat(64) } : {})
+          : program.function === "schedule.list"
+            ? { schedules: [row], nextAfterScheduleId: null }
+            : { defined: true, schedule: row };
+      return new Response(JSON.stringify({ result }));
+    }),
+  );
+  const transition = vi.fn();
+  render(
+    <BuildSchedules
+      app={app}
+      catalog={catalog}
+      onRequestTransition={transition}
+    />,
+  );
+  const opener = await screen.findByRole("button", { name: "Open" });
+  opener.focus();
+  fireEvent.click(opener);
+  expect(
+    await screen.findByText(/The published rule has changed/),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Activate" })).toBeEnabled();
+  expect(screen.queryByText(/Unsaved changes/)).not.toBeInTheDocument();
+  changed = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry parameter read" }));
+  const input = await screen.findByLabelText("Comment");
+  expect(input).toHaveValue("Saved note");
+  fireEvent.change(input, { target: { value: "Draft note" } });
+  fireEvent.click(screen.getByRole("tab", { name: "Scheduled runs" }));
+  expect(
+    screen.getByText(/Occurrence inspection uses the saved definition/),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("tab", { name: "Schedule" }));
+  expect(screen.getByLabelText("Comment")).toHaveValue("Draft note");
+  fireEvent.click(screen.getByRole("button", { name: "All schedules" }));
+  expect(transition).toHaveBeenCalledOnce();
+  expect(
+    calls.every((fn) =>
+      ["schedule.list", "schedule.read", "application.rule.read"].includes(fn),
+    ),
+  ).toBe(true);
+  expect(calls.filter((fn) => fn === "application.rule.read")).toHaveLength(2);
+});
+
+it("cancels automatic occurrence and parameter reads across applications and keeps the new application's rows", async () => {
+  const pending: Array<{
+    app: string;
+    kind: string;
+    signal: AbortSignal;
+    resolve: (response: Response) => void;
+  }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      if (
+        body.program.function === "application.rule.read" ||
+        body.program.arguments.occurrences
+      ) {
+        return new Promise<Response>((resolve) =>
+          pending.push({
+            app: body.applicationId,
+            kind: body.program.function,
+            signal: init.signal,
+            resolve,
+          }),
+        );
+      }
+      expect(["schedule.list", "schedule.read"]).toContain(
+        body.program.function,
+      );
+      return new Response(
+        JSON.stringify({
+          result:
+            body.program.function === "schedule.list"
+              ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+              : { defined: true, schedule: savedSchedule },
+        }),
+      );
+    }),
+  );
+  const view = render(<BuildSchedules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Scheduled runs" }));
+  await waitFor(() => expect(pending).toHaveLength(2));
+  expect(screen.getByRole("button", { name: "All schedules" })).toBeEnabled();
+  view.rerender(
+    <BuildSchedules
+      app={{ ...app, applicationId: "another-app" }}
+      catalog={catalog}
+    />,
+  );
+  await waitFor(() =>
+    expect(pending.every((read) => read.signal.aborted)).toBe(true),
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Scheduled runs" }));
+  await waitFor(() => expect(pending).toHaveLength(4));
+  const response = (read: (typeof pending)[number], label: string) =>
+    new Response(
+      JSON.stringify({
+        result:
+          read.kind === "application.rule.read"
+            ? savedRuleResponse({
+                program: {
+                  arguments: {
+                    parameters: [
+                      { name: label, type: "String", required: false },
+                    ],
+                  },
+                },
+              })
+            : {
+                defined: true,
+                schedule: savedSchedule,
+                occurrences: {
+                  scheduleStateToken: savedSchedule.stateToken,
+                  items: [{ ...occurrenceItem(10), status: label }],
+                  hasMore: false,
+                  nextAfterSequence: null,
+                },
+              },
+      }),
+    );
+  await act(async () => {
+    for (const read of pending.filter((read) => read.app === "another-app"))
+      read.resolve(response(read, "Second application"));
+  });
+  expect(
+    await screen.findByRole("cell", { name: "Second application" }),
+  ).toBeVisible();
+  await act(async () => {
+    for (const read of pending.filter((read) => read.app === "app"))
+      read.resolve(response(read, "Old application"));
+  });
+  expect(screen.queryByText("Old application")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("tab", { name: "Schedule" }));
+  expect(screen.getByLabelText("Second application")).toBeVisible();
+  expect(screen.queryByLabelText("Old application")).not.toBeInTheDocument();
+});
+
+it.each([undefined, null])(
+  "distinguishes omitted rule parameters from malformed parameters (%s)",
+  async (parameters) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            result:
+              program.function === "application.rule.read"
+                ? savedRuleResponse({
+                    program: {
+                      arguments: parameters === undefined ? {} : { parameters },
+                    },
+                  })
+                : program.function === "schedule.list"
+                  ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+                  : { defined: true, schedule: savedSchedule },
+          }),
+        );
+      }),
+    );
+    render(<BuildSchedules app={app} catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    if (parameters === undefined) {
+      expect(
+        await screen.findByText("No parameters are required."),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("group", { name: "Point of view" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Retry parameter read" }),
+      ).not.toBeInTheDocument();
+    } else {
+      expect(
+        await screen.findByText(
+          "The current rule does not expose valid named parameters.",
+        ),
+      ).toBeVisible();
+    }
+    expect(screen.queryByText(/Unsaved changes/)).not.toBeInTheDocument();
+  },
+);
+
+function scheduleRevisionServer(initiallyDefined = true) {
+  let defined = initiallyDefined;
+  let policy = catalog.revisions.policy;
+  let current = {
+    ...structuredClone(savedSchedule),
+    status: "Saved" as "Saved" | "Active",
+    effectiveStatus: "Saved" as "Saved" | "Active",
+  };
+  const effects: { function: string; policy: number }[] = [];
+  const admissions: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body));
+      const fn = body.program.function;
+      if (String(url) === "/api/operation-admission") {
+        admissions.push(fn);
+        return operationAdmissionResponse(String(admissions.length));
+      }
+      if (["schedule.save", "schedule.activate"].includes(fn)) {
+        effects.push({
+          function: fn,
+          policy: body.program.arguments.expectedPolicyRevision,
+        });
+        if (body.program.arguments.expectedPolicyRevision !== policy)
+          return new Response(
+            JSON.stringify({ code: "APPLICATION_SCHEDULE_STALE_CONTEXT" }),
+            { status: 400 },
+          );
+        policy++;
+        defined = true;
+        current = {
+          ...current,
+          status: fn === "schedule.activate" ? "Active" : "Saved",
+          effectiveStatus: fn === "schedule.activate" ? "Active" : "Saved",
+        };
+        return new Response(
+          JSON.stringify({
+            result: {
+              operationId: body.idempotencyKey,
+              scheduleId: current.scheduleId,
+              status: current.status,
+              policyRevision: policy,
+            },
+          }),
+        );
+      }
+      if (fn === "application.rule.read")
+        return new Response(
+          JSON.stringify({
+            result: {
+              defined: true,
+              ruleId: "margin.calculate",
+              stateToken: "c".repeat(64),
+              programDigest: "d".repeat(64),
+              status: "Active",
+              program: { arguments: { parameters: [] } },
+            },
+          }),
+        );
+      if (fn === "execution.delegation.read")
+        return new Response(
+          JSON.stringify({ result: { defined: true, delegation: authority } }),
+        );
+      return new Response(
+        JSON.stringify({
+          result:
+            fn === "schedule.list"
+              ? {
+                  schedules: defined ? [current] : [],
+                  nextAfterScheduleId: null,
+                }
+              : { defined: true, schedule: current },
+        }),
+      );
+    }),
+  );
+  return {
+    effects,
+    admissions,
+    catalog: () => ({
+      ...catalog,
+      revisions: { ...catalog.revisions, policy },
+    }),
+  };
+}
+
+it.each(["Open", "New schedule"])(
+  "returns to the schedule library during the confirmed-save refresh (%s)",
+  async (origin) => {
+    const server = scheduleRevisionServer(origin === "Open");
+    let release: ((value: typeof catalog) => void) | undefined;
+    const refreshed = vi.fn(
+      () =>
+        new Promise<typeof catalog>((resolve) => {
+          release = resolve;
+        }),
+    );
+    render(
+      <BuildSchedules
+        app={app}
+        catalog={catalog}
+        onRefreshCatalog={refreshed}
+        headingActions={<button>Another action</button>}
+      />,
+    );
+    const trigger = await screen.findByRole("button", { name: origin });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    trigger.focus();
+    fireEvent.click(trigger);
+    const all = await screen.findByRole("button", { name: "All schedules" });
+    await waitFor(() => expect(all).toBeEnabled());
+    fireEvent.click(all);
+    expect(trigger).toHaveFocus();
+    fireEvent.click(trigger);
+    if (origin === "New schedule") {
+      for (const [label, value] of [
+        ["Schedule name", "draft"],
+        ["Rule name", "margin.calculate"],
+        ["First run (UTC)", "2026-12-01T09:00"],
+        ["Authority name", "schedule.authority"],
+      ])
+        fireEvent.change(screen.getByLabelText(label), { target: { value } });
+      fireEvent.click(
+        screen.getByRole("button", { name: "Use latest rule version" }),
+      );
+      const bind = screen.getByRole("button", {
+        name: "Use latest authority version",
+      });
+      await waitFor(() => expect(bind).toBeEnabled());
+      fireEvent.click(bind);
+    }
+    const save = await screen.findByRole("button", { name: "Save" });
+    await waitFor(() => expect(save).toBeEnabled());
+    save.focus();
+    fireEvent.click(save);
+    await waitFor(() => expect(refreshed).toHaveBeenCalledOnce());
+    try {
+      expect(screen.getByText("Schedule Saved recorded.")).toBeVisible();
+      expect(trigger).toBeDisabled();
+      expect(
+        screen.getByRole("heading", { name: "Rule schedules" }),
+      ).toHaveFocus();
+      const continuation = screen.getByRole("button", {
+        name: "Another action",
+      });
+      continuation.focus();
+      await act(async () => release?.(server.catalog()));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: origin })).toBeEnabled(),
+      );
+      expect(continuation).toHaveFocus();
+      expect(server.effects).toEqual([
+        { function: "schedule.save", policy: 9 },
+      ]);
+      expect(server.admissions).toEqual(["schedule.save"]);
+    } finally {
+      await act(async () => release?.(server.catalog()));
+    }
+  },
+);
+
+it.each(["unchanged", "moved", "other application"])(
+  "keeps schedule return pending while the application is inert (moved=%s)",
+  async (destination) => {
+    const moved = destination === "moved";
+    const server = scheduleRevisionServer();
+    let release: ((value: typeof catalog) => void) | undefined;
+    const refreshed = vi.fn();
+    function Fixture({ selectedApp = app }: { selectedApp?: typeof app }) {
+      const [current, setCurrent] = useState(catalog);
+      const [covered, setCovered] = useState(false);
+      return (
+        <>
+          <button>Different workflow</button>
+          <div inert={covered || undefined}>
+            <BuildSchedules
+              app={selectedApp}
+              catalog={current}
+              onRefreshCatalog={async () => {
+                refreshed();
+                setCovered(true);
+                const next = await new Promise<typeof catalog>((resolve) => {
+                  release = resolve;
+                });
+                setCurrent(next);
+                setCovered(false);
+                return next;
+              }}
+            />
+          </div>
+        </>
+      );
+    }
+    const view = render(<Fixture />);
+    const trigger = await screen.findByRole("button", { name: "Open" });
+    await waitFor(() => expect(trigger).toBeEnabled());
+    const heading = screen.getByRole("heading", { name: "Rule schedules" });
+    const focus = vi.spyOn(heading, "focus");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const save = await screen.findByRole("button", { name: "Save" });
+    await waitFor(() => expect(save).toBeEnabled());
+    save.focus();
+    fireEvent.click(save);
+    await waitFor(() => expect(refreshed).toHaveBeenCalledOnce());
+    // jsdom does not implement native focus loss under an inert ancestor.
+    (document.activeElement as HTMLElement).blur();
+    try {
+      expect(heading.closest("[inert]")).not.toBeNull();
+      expect(focus).not.toHaveBeenCalled();
+      const other = screen.getByRole("button", { name: "Different workflow" });
+      if (moved) other.focus();
+      if (destination === "other application")
+        view.rerender(
+          <Fixture selectedApp={{ ...app, applicationId: "peer" }} />,
+        );
+      await act(async () => release?.(server.catalog()));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Open" })).toBeEnabled(),
+      );
+      if (destination === "other application")
+        expect(document.body).toHaveFocus();
+      else expect(moved ? other : heading).toHaveFocus();
+      expect(focus).toHaveBeenCalledTimes(destination === "unchanged" ? 1 : 0);
+      expect(server.effects).toEqual([
+        { function: "schedule.save", policy: 9 },
+      ]);
+      expect(server.admissions).toEqual(["schedule.save"]);
+    } finally {
+      await act(async () => release?.(server.catalog()));
+      focus.mockRestore();
+    }
+  },
+);
+
+it("refreshes shared revision pins after saving before activating the saved schedule", async () => {
+  const server = scheduleRevisionServer();
+  const refreshed = vi.fn();
+  function Fixture() {
+    const [current, setCurrent] = useState(catalog);
+    return (
+      <BuildSchedules
+        app={app}
+        catalog={current}
+        onRefreshCatalog={async () => {
+          refreshed();
+          const next = server.catalog();
+          setCurrent(next);
+          return next;
+        }}
+      />
+    );
+  }
+  render(<Fixture />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+  await waitFor(() => expect(refreshed).toHaveBeenCalledTimes(1));
+  expect(await screen.findByText("Schedule Saved recorded.")).toBeVisible();
+  const open = await screen.findByRole("button", { name: "Open" });
+  await waitFor(() => expect(open).toBeEnabled());
+  fireEvent.click(open);
+  fireEvent.click(await screen.findByRole("button", { name: "Activate" }));
+  expect(await screen.findByText("Schedule Active recorded.")).toBeVisible();
+  expect(server.effects).toEqual([
+    { function: "schedule.save", policy: 9 },
+    { function: "schedule.activate", policy: 10 },
+  ]);
+  expect(server.admissions).toEqual(["schedule.save", "schedule.activate"]);
+});
+
+it("keeps a confirmed save and retries only the failed catalogue read", async () => {
+  const server = scheduleRevisionServer();
+  const refreshed = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("Read unavailable"))
+    .mockImplementation(async () => server.catalog());
+  render(
+    <BuildSchedules app={app} catalog={catalog} onRefreshCatalog={refreshed} />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+  const retry = await screen.findByRole("button", {
+    name: "Retry application refresh",
+  });
+  expect(screen.getByText("Schedule Saved recorded.")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Open" })).toBeDisabled();
+  expect(
+    screen.queryByRole("button", {
+      name: "Reconcile original schedule action",
+    }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(retry);
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Open" })).toBeEnabled(),
+  );
+  expect(refreshed).toHaveBeenCalledTimes(2);
+  expect(server.effects).toEqual([{ function: "schedule.save", policy: 9 }]);
+  expect(server.admissions).toEqual(["schedule.save"]);
+});
+
+it("discards a late confirmed-change catalogue refresh after leaving the application", async () => {
+  const server = scheduleRevisionServer();
+  let release: ((value: typeof catalog) => void) | undefined;
+  let signal: AbortSignal | undefined;
+  const refreshed = vi.fn((given?: AbortSignal) => {
+    signal = given;
+    return new Promise<typeof catalog>((resolve) => {
+      release = resolve;
+    });
+  });
+  const view = render(
+    <BuildSchedules app={app} catalog={catalog} onRefreshCatalog={refreshed} />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+  await waitFor(() => expect(refreshed).toHaveBeenCalledTimes(1));
+  view.rerender(
+    <BuildSchedules
+      app={{ ...app, applicationId: "peer" }}
+      catalog={catalog}
+      onRefreshCatalog={refreshed}
+    />,
+  );
+  expect(signal?.aborted).toBe(true);
+  await act(async () => release?.(server.catalog()));
+  expect(
+    screen.queryByText("Schedule Saved recorded."),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByText("Updating application context…"),
+  ).not.toBeInTheDocument();
+  expect(server.effects).toHaveLength(1);
+});
+
+it.each([true, false])(
+  "shows accurate empty member-input guidance (required=%s)",
+  async (required) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        return new Response(
+          JSON.stringify({
+            result:
+              program.function === "application.rule.read"
+                ? savedRuleResponse({
+                    program: {
+                      arguments: {
+                        parameters: [
+                          {
+                            name: "Scenario",
+                            type: "Member",
+                            dimensionId: "Scenario",
+                            required,
+                          },
+                        ],
+                      },
+                    },
+                  })
+                : program.function === "schedule.list"
+                  ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+                  : { defined: true, schedule: savedSchedule },
+          }),
+        );
+      }),
+    );
+    render(<BuildSchedules app={app} catalog={catalog} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+    await screen.findByText(
+      required
+        ? "Choose members for the required rule inputs."
+        : "No member overrides selected. These rule inputs are optional.",
+    );
+    expect(
+      screen.queryByText("No separate point-of-view members are required."),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/choose the whole application/),
+    ).not.toBeInTheDocument();
+  },
+);
+it("retains removable saved member inputs when the current rule no longer declares them", async () => {
+  const saved = {
+    ...savedSchedule,
+    definition: {
+      ...savedSchedule.definition,
+      pov: [
+        { dimensionId: "Scenario", memberId: "Plan", parameter: "Scenario" },
+      ],
+    },
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      return new Response(
+        JSON.stringify({
+          result:
+            program.function === "application.rule.read"
+              ? savedRuleResponse({
+                  program: { arguments: { parameters: [] } },
+                })
+              : program.function === "schedule.list"
+                ? { schedules: [saved], nextAfterScheduleId: null }
+                : { defined: true, schedule: saved },
+        }),
+      );
+    }),
+  );
+  render(<BuildSchedules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  await screen.findByText("No parameters are required.");
+  const remove = screen.getByRole("button", {
+    name: "Remove selected dimension from scope",
+  });
+  expect(remove).toBeEnabled();
+  fireEvent.click(remove);
+  expect(
+    screen.queryByRole("group", { name: "Point of view" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByText(/Unsaved changes/)).toBeVisible();
+});
+it("opens the runs view of a freshly read inactive schedule on task return", async () => {
+  const saved = { ...savedSchedule, status: "Saved", effectiveStatus: "Saved" };
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      calls.push(program.function);
+      return new Response(
+        JSON.stringify({
+          result:
+            program.function === "application.rule.read"
+              ? savedRuleResponse()
+              : program.function === "schedule.list"
+                ? { schedules: [saved], nextAfterScheduleId: null }
+                : {
+                    defined: true,
+                    schedule: saved,
+                    ...(program.arguments.occurrences
+                      ? {
+                          occurrences: {
+                            scheduleStateToken: saved.stateToken,
+                            items: [],
+                            hasMore: false,
+                            nextAfterSequence: null,
+                          },
+                        }
+                      : {}),
+                  },
+        }),
+      );
+    }),
+  );
+  render(
+    <BuildSchedules
+      app={app}
+      catalog={catalog}
+      target={{
+        scheduleId: saved.scheduleId,
+        stateToken: saved.stateToken,
+        digest: saved.definitionDigest,
+        view: "runs",
+      }}
+    />,
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("tab", { name: "Scheduled runs" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    ),
+  );
+  await screen.findByText(
+    "No visible occurrence was returned for this schedule.",
+  );
+  expect(
+    calls.every((name) => name.endsWith(".read") || name === "schedule.list"),
+  ).toBe(true);
+});
+
+it("leaves a referenced schedule in the library after current context refresh", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      calls.push(program.function);
+      return new Response(
+        JSON.stringify({
+          result:
+            program.function === "application.rule.read"
+              ? savedRuleResponse()
+              : program.function === "schedule.list"
+                ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+                : {
+                    defined: true,
+                    schedule: savedSchedule,
+                    occurrences: {
+                      scheduleStateToken: savedSchedule.stateToken,
+                      items: [],
+                      hasMore: false,
+                      nextAfterSequence: null,
+                    },
+                  },
+        }),
+      );
+    }),
+  );
+  function Workspace({ current = catalog }) {
+    const [referenced, setReferenced] = useState(true);
+    return (
+      <BuildSchedules
+        app={app}
+        catalog={current}
+        target={
+          referenced
+            ? {
+                scheduleId: savedSchedule.scheduleId,
+                stateToken: savedSchedule.stateToken,
+                digest: savedSchedule.definitionDigest,
+                view: "runs",
+              }
+            : undefined
+        }
+        onReturnToLibrary={() => setReferenced(false)}
+      />
+    );
+  }
+  const view = render(<Workspace />);
+  const all = await screen.findByRole("button", { name: "All schedules" });
+  await waitFor(() => expect(all).toBeEnabled());
+  fireEvent.click(all);
+  expect(await screen.findByRole("button", { name: "Open" })).toBeEnabled();
+  const readsAfterLeaving = calls.filter((fn) => fn === "schedule.read").length;
+  view.rerender(
+    <Workspace
+      current={{ ...catalog, revisions: { ...catalog.revisions, policy: 10 } }}
+    />,
+  );
+  expect(await screen.findByRole("button", { name: "Open" })).toBeEnabled();
+  expect(
+    screen.queryByRole("heading", { name: savedSchedule.scheduleId }),
+  ).not.toBeInTheDocument();
+  expect(calls.filter((fn) => fn === "schedule.read")).toHaveLength(
+    readsAfterLeaving,
+  );
+  expect(screen.getByRole("button", { name: "New schedule" })).toBeEnabled();
+});
+
+it.each([false, true])(
+  "focuses a referenced schedule only while the initiating focus is unchanged (moved=%s)",
+  async (moved) => {
+    let finish!: (response: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        if (program.function === "schedule.read")
+          return new Promise<Response>((resolve) => {
+            finish = resolve;
+          });
+        return new Response(
+          JSON.stringify({
+            result:
+              program.function === "schedule.list"
+                ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+                : savedRuleResponse(),
+          }),
+        );
+      }),
+    );
+    const origin = document.createElement("button");
+    origin.textContent = "Origin";
+    document.body.append(origin);
+    origin.focus();
+    const other = document.createElement("button");
+    other.textContent = "Another action";
+    document.body.append(other);
+    try {
+      render(
+        <BuildSchedules
+          app={app}
+          catalog={catalog}
+          target={{
+            scheduleId: savedSchedule.scheduleId,
+            stateToken: savedSchedule.stateToken,
+            digest: savedSchedule.definitionDigest,
+          }}
+        />,
+      );
+      await waitFor(() => expect(finish).toBeDefined());
+      if (moved) other.focus();
+      await act(async () =>
+        finish(
+          new Response(
+            JSON.stringify({
+              result: {
+                defined: true,
+                schedule: {
+                  ...savedSchedule,
+                  status: "Active",
+                  effectiveStatus: "Active",
+                },
+              },
+            }),
+          ),
+        ),
+      );
+      const heading = await screen.findByRole("heading", {
+        name: savedSchedule.scheduleId,
+      });
+      expect(moved ? other : heading).toHaveFocus();
+    } finally {
+      origin.remove();
+      other.remove();
+    }
+  },
+);
+
+it.each([false, true, "authority"] as const)(
+  "rereads the remembered occurrence page and handles an unavailable boundary (%s)",
+  async (changed) => {
+    const cursors: (number | undefined)[] = [];
+    let returning = false;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url, init) => {
+        const { program } = JSON.parse(String(init?.body));
+        const query = program.arguments.occurrences;
+        if (query) {
+          cursors.push(query.afterSequence);
+          if (returning && changed === true && query.afterSequence === 60)
+            return Response.json(
+              { code: "APPLICATION_SCHEDULE_OCCURRENCE_CURSOR_INVALID" },
+              { status: 400 },
+            );
+          const sequence =
+            query.afterSequence === undefined
+              ? 90
+              : query.afterSequence === 90
+                ? 60
+                : 30;
+          return Response.json({
+            result: {
+              defined: true,
+              schedule: savedSchedule,
+              occurrences: {
+                scheduleStateToken: savedSchedule.stateToken,
+                items: [
+                  {
+                    ...occurrenceItem(sequence),
+                    status: returning ? "Failed" : "Succeeded",
+                  },
+                ],
+                hasMore: sequence !== 30,
+                nextAfterSequence: sequence === 30 ? null : sequence,
+              },
+            },
+          });
+        }
+        return Response.json({
+          result:
+            program.function === "schedule.list"
+              ? { schedules: [savedSchedule], nextAfterScheduleId: null }
+              : { defined: true, schedule: savedSchedule },
+        });
+      }),
+    );
+    function Journey() {
+      const [shown, setShown] = useState(true);
+      return (
+        <ViewMemoryProvider identity="schedule-reader">
+          {shown ? (
+            <BuildSchedules
+              app={app}
+              catalog={
+                returning && changed === "authority"
+                  ? {
+                      ...catalog,
+                      revisions: { ...catalog.revisions, security: 11 },
+                    }
+                  : catalog
+              }
+              target={{
+                scheduleId: savedSchedule.scheduleId,
+                stateToken: savedSchedule.stateToken,
+                digest: savedSchedule.definitionDigest,
+                view: "runs",
+              }}
+              onRequestTransition={() => {
+                returning = true;
+                setShown(false);
+              }}
+            />
+          ) : (
+            <button onClick={() => setShown(true)}>Return from task</button>
+          )}
+        </ViewMemoryProvider>
+      );
+    }
+    render(<Journey />);
+    await screen.findByText(/1 visible occurrences loaded/);
+    fireEvent.click(screen.getByRole("button", { name: "Show older runs" }));
+    await screen.findByText(/2 visible occurrences loaded/);
+    fireEvent.click(screen.getByRole("button", { name: "Show older runs" }));
+    await screen.findByText(/3 visible occurrences loaded/);
+    fireEvent.click(screen.getAllByRole("link", { name: "Inspect task" })[2]);
+    fireEvent.click(screen.getByRole("button", { name: "Return from task" }));
+    await screen.findByText("Failed");
+    const link = screen.getByRole("link", { name: "Inspect task" });
+    expect(link.getAttribute("href")).toContain(
+      changed ? "task-90" : "task-30",
+    );
+    expect(screen.queryByText("Succeeded")).toBeNull();
+    if (!changed) {
+      expect(link).toHaveFocus();
+      expect(
+        screen.getByText("Returned to your previous run position."),
+      ).toBeVisible();
+      expect(cursors).toEqual([undefined, 90, 60, 60]);
+      fireEvent.click(screen.getByRole("button", { name: "Show latest runs" }));
+      await waitFor(() =>
+        expect(
+          screen
+            .getByRole("link", { name: "Inspect task" })
+            .getAttribute("href"),
+        ).toContain("task-90"),
+      );
+    } else if (changed === true) {
+      expect(
+        screen.getByText(/Your previous run position is unavailable/),
+      ).toBeVisible();
+      expect(cursors).toEqual([undefined, 90, 60, 60, undefined]);
+    } else expect(cursors).toEqual([undefined, 90, 60, undefined]);
+  },
+);
+
+async function scheduleObservationFixture(
+  reply: (
+    cursor: number | undefined,
+    read: number,
+    signal: AbortSignal,
+  ) => Response | Promise<Response>,
+) {
+  const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+  const reads: Array<{ cursor: number | undefined; signal: AbortSignal }> = [];
+  const active = {
+    ...savedSchedule,
+    status: "Active",
+    effectiveStatus: "Active",
+  };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (_url, init) => {
+      const { program } = JSON.parse(String(init?.body));
+      const query = program.arguments.occurrences;
+      if (query) {
+        expect(query.expectedStateToken).toBe(savedSchedule.stateToken);
+        reads.push({ cursor: query.afterSequence, signal: init.signal });
+        return reply(query.afterSequence, reads.length, init.signal);
+      }
+      return Response.json({
+        result:
+          program.function === "schedule.list"
+            ? { schedules: [active], nextAfterScheduleId: null }
+            : program.function === "application.rule.read"
+              ? savedRuleResponse()
+              : { defined: true, schedule: active },
+      });
+    }),
+  );
+  const view = render(<BuildSchedules app={app} catalog={catalog} />);
+  fireEvent.click(await screen.findByRole("button", { name: "Open" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Scheduled runs" }));
+  await screen.findByText(/visible occurrences loaded/);
+  return {
+    ...view,
+    reads,
+    start: () => {
+      vi.useFakeTimers();
+      hidden.mockReturnValue(false);
+      fireEvent(document, new Event("visibilitychange"));
+    },
+  };
+}
+function occurrenceReply(items = [occurrenceItem(90)], more = false) {
+  return Response.json({
+    result: {
+      defined: true,
+      schedule: {
+        ...savedSchedule,
+        status: "Active",
+        effectiveStatus: "Active",
+      },
+      occurrences: {
+        scheduleStateToken: savedSchedule.stateToken,
+        items,
+        hasMore: more,
+        nextAfterSequence: more ? items.at(-1)!.sequence : null,
+      },
+    },
+  });
+}
+async function waitForScheduleRender(assertion: () => void) {
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    assertion();
+  });
+}
+
+it("observes an empty active schedule and later outcomes without clearing rows or moving focus", async () => {
+  const { reads, start } = await scheduleObservationFixture((_cursor, read) =>
+    occurrenceReply(
+      read === 1
+        ? []
+        : [
+            {
+              ...occurrenceItem(90),
+              status: read === 2 ? "Running" : "Succeeded",
+            },
+          ],
+    ),
+  );
+  const tab = screen.getByRole("tab", { name: "Scheduled runs" });
+  tab.focus();
+  start();
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(reads).toHaveLength(2);
+  await waitForScheduleRender(() =>
+    expect(screen.getByRole("cell", { name: "Running" })).toBeVisible(),
+  );
+  const link = screen.getByRole("link", { name: "Inspect task" });
+  link.focus();
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  await waitForScheduleRender(() =>
+    expect(screen.getByRole("cell", { name: "Succeeded" })).toBeVisible(),
+  );
+  expect(link).toBeInTheDocument();
+  expect(link).toHaveFocus();
+  expect(
+    screen.queryByRole("button", { name: "Reading scheduled runs…" }),
+  ).toBeNull();
+});
+
+it.each([403, 503, "wrong-pin"] as const)(
+  "withdraws occurrence rows and stops on an automatic read failure (%s)",
+  async (failure) => {
+    const { reads, start } = await scheduleObservationFixture(
+      (_cursor, read) => {
+        if (read !== 2) return occurrenceReply();
+        return failure === "wrong-pin"
+          ? Response.json({
+              result: {
+                defined: true,
+                schedule: { ...savedSchedule, stateToken: "f".repeat(64) },
+              },
+            })
+          : Response.json(
+              { code: failure === 403 ? "FORBIDDEN" : "UNAVAILABLE" },
+              { status: failure },
+            );
+      },
+    );
+    start();
+    await act(() => vi.advanceTimersByTimeAsync(15000));
+    expect(reads).toHaveLength(2);
+    await waitForScheduleRender(() =>
+      expect(screen.getByRole("alert")).toBeVisible(),
+    );
+    expect(screen.queryByRole("link", { name: "Inspect task" })).toBeNull();
+    await act(() => vi.advanceTimersByTimeAsync(45000));
+    expect(reads).toHaveLength(2);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Retry scheduled runs" }),
+    );
+    await waitForScheduleRender(() =>
+      expect(screen.getByRole("cell", { name: "Succeeded" })).toBeVisible(),
+    );
+    expect(reads).toHaveLength(3);
+  },
+);
+
+it("keeps older history still and resumes latest-run observation only when requested", async () => {
+  const { reads, start } = await scheduleObservationFixture((cursor) =>
+    occurrenceReply(
+      [occurrenceItem(cursor === undefined ? 90 : 60)],
+      cursor === undefined,
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Show older runs" }));
+  await screen.findByText("2 visible occurrences loaded.");
+  const older = screen.getAllByRole("link", { name: "Inspect task" })[1];
+  older.focus();
+  start();
+  await act(() => vi.advanceTimersByTimeAsync(45000));
+  expect(reads.map((r) => r.cursor)).toEqual([undefined, 90]);
+  expect(older).toHaveFocus();
+  expect(screen.getByText(/Older runs stay in place/)).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Show latest runs" }));
+  await waitForScheduleRender(() =>
+    expect(screen.getByText(/1 visible occurrences loaded/)).toBeVisible(),
+  );
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(reads.map((r) => r.cursor)).toEqual([
+    undefined,
+    90,
+    undefined,
+    undefined,
+  ]);
+});
+
+it("aborts an in-flight occurrence observation before manual refresh and ignores its late result", async () => {
+  let finish!: (response: Response) => void;
+  const { reads, start } = await scheduleObservationFixture((_cursor, read) =>
+    read === 2
+      ? new Promise((resolve) => {
+          finish = resolve;
+        })
+      : occurrenceReply(),
+  );
+  start();
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(reads).toHaveLength(2);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Refresh scheduled runs" }),
+  );
+  expect(reads[1].signal.aborted).toBe(true);
+  await waitForScheduleRender(() => expect(reads).toHaveLength(3));
+  await act(async () => {
+    finish(occurrenceReply([{ ...occurrenceItem(90), status: "Running" }]));
+  });
+  await waitForScheduleRender(() =>
+    expect(screen.getByRole("cell", { name: "Succeeded" })).toBeVisible(),
+  );
+  expect(screen.queryByRole("cell", { name: "Running" })).toBeNull();
+});
+
+it("withdraws and aborts an observed page when current read authority changes", async () => {
+  let finish!: (response: Response) => void;
+  const { reads, start, rerender } = await scheduleObservationFixture(
+    (_cursor, read) =>
+      read === 2
+        ? new Promise((resolve) => {
+            finish = resolve;
+          })
+        : occurrenceReply(),
+  );
+  start();
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  expect(reads).toHaveLength(2);
+  rerender(
+    <BuildSchedules app={app} catalog={{ ...catalog, functions: {} }} />,
+  );
+  expect(reads[1].signal.aborted).toBe(true);
+  await act(async () => {
+    finish(occurrenceReply());
+  });
+  expect(screen.queryByRole("link", { name: "Inspect task" })).toBeNull();
+  await act(() => vi.advanceTimersByTimeAsync(45000));
+  expect(reads).toHaveLength(2);
+});
+
+it("keeps watching an active schedule beyond the former finite read budget", async () => {
+  let dispatched = false;
+  const { reads, start } = await scheduleObservationFixture(() =>
+    occurrenceReply(dispatched ? [occurrenceItem(90)] : []),
+  );
+  const tab = screen.getByRole("tab", { name: "Scheduled runs" });
+  tab.focus();
+  start();
+  for (let i = 0; i < 75; i++) {
+    await act(() => vi.advanceTimersByTimeAsync(15000));
+    await act(async () => {});
+  }
+  dispatched = true;
+  const beforeDispatch = reads.length;
+  await act(() => vi.advanceTimersByTimeAsync(15000));
+  await waitForScheduleRender(() =>
+    expect(reads.length).toBeGreaterThan(beforeDispatch),
+  );
+  expect(screen.queryByRole("button", { name: "Resume updates" })).toBeNull();
+  await waitForScheduleRender(() =>
+    expect(screen.getByRole("cell", { name: "Succeeded" })).toBeVisible(),
+  );
+  expect(tab).toHaveFocus();
 });

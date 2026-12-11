@@ -167,15 +167,15 @@ class HttpsMcpTransport:
     def _probe_protocol(self) -> str:
         try:
             response = self._rpc(_DISCOVER, {}, version=_MODERN_VERSION)
-        except McpTransportError as probe_error:
-            if probe_error.code == "MCP_LEGACY_DISCOVERY" or probe_error.rpc_code in (-32600, -32601):
+        except McpTransportError as error:
+            if error.code == "MCP_LEGACY_DISCOVERY" or error.rpc_code in (-32600, -32601):
                 return _LEGACY_VERSIONS[0]
             raise
         result = response.get("result")
         if "error" in response:
-            error = response["error"]
-            data = error.get("data") if isinstance(error, dict) else None
-            if (isinstance(data, dict) and error.get("code") == -32022
+            rpc_error = response["error"]
+            data = rpc_error.get("data") if isinstance(rpc_error, dict) else None
+            if (isinstance(data, dict) and rpc_error.get("code") == -32022
                     and data.get("requested") == _MODERN_VERSION
                     and isinstance(data.get("supported"), list)
                     and _MODERN_VERSION not in data["supported"]):
@@ -184,7 +184,7 @@ class HttpsMcpTransport:
                         return version
             raise McpTransportError("MCP endpoint refused the preferred protocol",
                                     code="MCP_PROTOCOL_UNSUPPORTED",
-                                    rpc_code=error.get("code") if isinstance(error, dict) else None)
+                                    rpc_code=rpc_error.get("code") if isinstance(rpc_error, dict) else None)
         if (isinstance(result, dict) and isinstance(result.get("supportedVersions"), list)
                 and _MODERN_VERSION in result["supportedVersions"]):
             return _MODERN_VERSION

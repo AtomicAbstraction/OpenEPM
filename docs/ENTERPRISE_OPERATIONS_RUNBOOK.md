@@ -31,6 +31,29 @@ credentials or business-data grants.
    snapshots during the build phase. Use disposable recovery copies and remove
    them after evidence capture.
 
+## Interpret worker outcomes
+
+`worker.tick` reports one scheduler iteration and its selected result. A tick
+can also advance sequence coordinators before rotating through one work family;
+it is not a count of all operations or business commits. Family labels come
+from the dispatched stage, so rule runs, Python runs, schedules, imports,
+exports and model replacement remain distinguishable. A failing stage is named
+when it raises; an idle tick uses `family=none`.
+
+Status labels preserve fixed native meanings. Capitalized lifecycle labels are
+normalized for diagnostics: `Completed` becomes `completed`, `Validated` becomes
+`validated`, and `ValidationFailed` becomes `validation_failed`. `sealed` means
+a technical build or query result is ready, not that business data was published.
+`partially_published`, `cancel_requested`, `needs_inspection`, `blocked` and
+`not_due` remain distinct. An unknown or malformed label is recorded as `error`;
+inspect the original authorized task or result before retrying work.
+
+The existing local worker log includes a valid durable technical work ID when
+one exists. Schedule names, business values and arbitrary exception text are
+excluded. Worker outcome fields in structured events, spans and metrics use bounded
+status/family values and duration; technical work IDs stay out of metric labels.
+The public lifecycle, receipts, admission, leases and execution order are unchanged.
+
 ## Read the component diagnosis
 
 The host operator can run this check with access to the installed release and

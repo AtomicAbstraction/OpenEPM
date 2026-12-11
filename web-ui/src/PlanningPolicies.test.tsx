@@ -1,4 +1,5 @@
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -21,6 +22,7 @@ import {
   resolveWorkspaceSection,
 } from "./workspace-navigation";
 import { setDraftIdentity } from "./unsaved-work";
+import { ViewMemoryProvider } from "./view-memory";
 
 const app = {
   workspaceId: "ws",
@@ -167,7 +169,10 @@ function fixture(
   );
   return calls;
 }
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 const button = (name: string) => screen.getByRole("button", { name });
 const click = (name: string) => fireEvent.click(button(name));
 const effects = (calls: Post[]) =>
@@ -176,6 +181,124 @@ async function open() {
   fireEvent.click(await screen.findByRole("button", { name: "budget" }));
   await screen.findByRole("region", { name: "Policy details" });
 }
+it("returns to the policy and search using a fresh read, without restoring a discarded edit", async () => {
+  const row = structuredClone(both);
+  const calls = fixture({ row });
+  const access = catalog([f.save]);
+  const tree = (visible: boolean) => (
+    <ViewMemoryProvider identity="policy-reader">
+      {visible && <PlanningPolicies app={app} catalog={access} />}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(tree(true));
+  fireEvent.change(await screen.findByLabelText("Find a policy on this page"), {
+    target: { value: "bud" },
+  });
+  await open();
+  click("Pending draft");
+  rendered.rerender(tree(false));
+  access.revisions.policy++;
+  row.pendingDraft!.definition.rules[0].workflowRoles = ["Forecast:current"];
+  rendered.rerender(tree(true));
+  await screen.findByRole("region", { name: "Policy details" });
+  expect(screen.getByLabelText("Find a policy on this page")).toHaveValue(
+    "bud",
+  );
+  expect(
+    within(screen.getByRole("region", { name: "Pending draft" })).getByText(
+      /Forecast:current/,
+      { selector: "li" },
+    ),
+  ).toBeVisible();
+  expect(calls.filter((call) => call.program.function === f.read)).toHaveLength(
+    2,
+  );
+  click("Edit draft");
+  click("Edit rule sales");
+  fireEvent.change(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+    { target: { value: "Forecast:unsaved" } },
+  );
+  // The parent navigation guard owns the user's discard decision; unmount models its accepted transition.
+  rendered.rerender(tree(false));
+  rendered.rerender(tree(true));
+  await screen.findByRole("region", { name: "Policy details" });
+  expect(
+    screen.queryByLabelText("Workflow duty IDs (comma-separated)"),
+  ).toBeNull();
+  expect(screen.queryByText(/Forecast:unsaved/)).toBeNull();
+  click("All policies");
+  expect(screen.getByLabelText("Find a policy on this page")).toHaveFocus();
+  expect(effects(calls)).toHaveLength(0);
+});
+
+it("restores a later policy page and returns to the first page once when its collection changes", async () => {
+  const next = structuredClone(both);
+  next.policyId = next.definition.policyId = "second-policy";
+  next.pendingDraft!.policyId = next.pendingDraft!.definition.policyId =
+    "second-policy";
+  const calls = fixture({
+    list: (body) =>
+      body.program.arguments.afterPolicyId
+        ? { policies: [next], collectionToken: token, nextAfterPolicyId: null }
+        : {
+            policies: [both],
+            collectionToken: token,
+            nextAfterPolicyId: "budget",
+          },
+  });
+  const original = vi.mocked(fetch).getMockImplementation()!;
+  let changed = false;
+  let refused = 0;
+  vi.mocked(fetch).mockImplementation((input, init) => {
+    const body = JSON.parse(String(init?.body));
+    if (
+      changed &&
+      body.program.function === f.list &&
+      body.program.arguments.afterPolicyId
+    ) {
+      refused++;
+      return Promise.resolve(
+        Response.json({ error: "PLANNING_POLICY_LIST_STALE" }, { status: 409 }),
+      );
+    }
+    return original(input, init);
+  });
+  const tree = (visible: boolean) => (
+    <ViewMemoryProvider identity="policy-reader">
+      {visible && <PlanningPolicies app={app} catalog={catalog([])} />}
+    </ViewMemoryProvider>
+  );
+  const rendered = render(tree(true));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Next policy page" }),
+  );
+  await screen.findByRole("button", { name: "second-policy" });
+  fireEvent.change(screen.getByLabelText("Find a policy on this page"), {
+    target: { value: "second" },
+  });
+  rendered.rerender(tree(false));
+  rendered.rerender(tree(true));
+  await screen.findByRole("button", { name: "second-policy" });
+  expect(screen.getByLabelText("Find a policy on this page")).toHaveValue(
+    "second",
+  );
+  expect(calls.at(-1)?.program.arguments).toEqual({
+    limit: 25,
+    afterPolicyId: "budget",
+    expectedCollectionToken: token,
+  });
+  rendered.rerender(tree(false));
+  changed = true;
+  rendered.rerender(tree(true));
+  await screen.findByRole("button", { name: "budget" });
+  expect(
+    screen.getByText("The policy list changed. Showing its first page."),
+  ).toBeVisible();
+  expect(screen.getByLabelText("Find a policy on this page")).toHaveValue("");
+  expect(refused).toBe(1);
+  expect(effects(calls)).toHaveLength(0);
+});
 it("discovers planning as the only Security section available through a governance role", () => {
   expect(
     firstSecuritySection({ [f.list]: {}, [f.read]: {}, [f.save]: {} }),
@@ -184,7 +307,7 @@ it("discovers planning as the only Security section available through a governan
     "planning-policies",
   );
 });
-it("edits the pending draft with its own state, invalidates review on edit and keeps active controls out of the editor", async () => {
+it("saves the latest pending draft directly with its own state and no earlier effect", async () => {
   const calls = fixture();
   render(
     <PlanningPolicies
@@ -199,6 +322,7 @@ it("edits the pending draft with its own state, invalidates review on edit and k
       { selector: "li" },
     ),
   ).toBeVisible();
+  click("Pending draft");
   expect(
     within(screen.getByRole("region", { name: "Pending draft" })).getByText(
       /Forecast:review/,
@@ -206,21 +330,23 @@ it("edits the pending draft with its own state, invalidates review on edit and k
     ),
   ).toBeVisible();
   click("Edit draft");
+  click("Edit rule sales");
   expect(
-    screen.queryByRole("button", { name: "Review deactivation" }),
+    screen.queryByRole("button", { name: "Deactivate policy…" }),
   ).toBeNull();
   const duties = screen.getByLabelText("Workflow duty IDs (comma-separated)");
   expect(duties).toHaveValue("Forecast:review");
-  click("Review draft");
-  fireEvent.change(duties, { target: { value: "Forecast:new" } });
+  expect(button("Save draft")).toBeEnabled();
+  expect(effects(calls)).toHaveLength(0);
+  fireEvent.change(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+    { target: { value: "Forecast:new" } },
+  );
   expect(
     screen.queryByRole("button", { name: "Save reviewed draft" }),
   ).toBeNull();
-  click("Review draft");
-  click("Save reviewed draft");
-  await screen.findByText(
-    "Draft saved. It is available for activation review.",
-  );
+  click("Save draft");
+  await screen.findByText("Draft saved. Activate it to apply its rules.");
   expect(effects(calls)[0].program).toMatchObject({
     function: f.save,
     arguments: {
@@ -235,29 +361,22 @@ it("lets a drafter stage from the active token while hiding activation and deact
   render(<PlanningPolicies app={app} catalog={catalog([f.save])} />);
   await open();
   expect(
-    screen.queryByRole("button", { name: "Review deactivation" }),
+    screen.queryByRole("button", { name: "Deactivate policy…" }),
   ).toBeNull();
   click("Draft a revision");
-  click("Review draft");
-  click("Save reviewed draft");
+  click("Save draft");
   await waitFor(() => expect(effects(calls)).toHaveLength(1));
   expect(effects(calls)[0].program.arguments.expectedStateToken).toBe(token);
 });
 it.each([
   [
-    "Review activation",
-    "Activate reviewed policy",
+    "Activate policy…",
+    "Activate policy",
     f.activate,
     candidateToken,
     candidateDigest,
   ],
-  [
-    "Review deactivation",
-    "Deactivate reviewed policy",
-    f.deactivate,
-    token,
-    digest,
-  ],
+  ["Deactivate policy…", "Deactivate policy", f.deactivate, token, digest],
 ])(
   "binds %s to the displayed version for activation-only authority",
   async (label, confirm, name, expectedStateToken, canonicalDigest) => {
@@ -295,10 +414,9 @@ it("protects an active legacy definition by requiring a different policy ID when
   click("Copy to a new policy draft");
   const id = screen.getByLabelText("Policy ID");
   fireEvent.change(id, { target: { value: "budget" } });
-  expect(button("Review draft")).toBeDisabled();
+  expect(button("Save draft")).toBeDisabled();
   fireEvent.change(id, { target: { value: "budget-next" } });
-  click("Review draft");
-  click("Save reviewed draft");
+  click("Save draft");
   await waitFor(() => expect(effects(calls)).toHaveLength(1));
   expect(
     effects(calls)[0].program.arguments.expectedStateToken,
@@ -318,7 +436,7 @@ it("creates a policy with named rules and effective dates from an empty listing"
   render(<PlanningPolicies app={app} catalog={catalog([f.save])} />);
   await screen.findByText("No policies were found.");
   click("New policy draft");
-  expect(button("Review draft")).toBeDisabled();
+  expect(button("Save draft")).toBeDisabled();
   for (const [name, value] of [
     ["Policy ID", "forecast"],
     ["Rule ID", "inputs"],
@@ -326,8 +444,7 @@ it("creates a policy with named rules and effective dates from an empty listing"
     ["Effective from", "2026-02-01"],
   ])
     fireEvent.change(screen.getByLabelText(name), { target: { value } });
-  click("Review draft");
-  click("Save reviewed draft");
+  click("Save draft");
   await waitFor(() => expect(effects(calls)).toHaveLength(1));
   expect(effects(calls)[0].program.arguments.definition).toMatchObject({
     policyId: "forecast",
@@ -338,8 +455,8 @@ it("uses receipt absence before retrying the same signed program and admission",
   const calls = fixture({ failFirst: true });
   render(<PlanningPolicies app={app} catalog={catalog([f.activate])} />);
   await open();
-  click("Review activation");
-  click("Activate reviewed policy");
+  click("Activate policy…");
+  click("Activate policy");
   await screen.findByRole("button", {
     name: "Check original planning policy receipt",
   });
@@ -389,8 +506,8 @@ it.each([true, false])(
     });
     render(<PlanningPolicies app={app} catalog={catalog([f.activate])} />);
     await open();
-    click("Review activation");
-    click("Activate reviewed policy");
+    click("Activate policy…");
+    click("Activate policy");
     fireEvent.click(
       await screen.findByRole("button", {
         name: "Check original planning policy receipt",
@@ -482,19 +599,22 @@ it("opens the policy workspace from the normal security navigation for a governa
   ).toHaveAttribute("aria-current", "page");
   expect(screen.queryByRole("button", { name: "Role assignments" })).toBeNull();
   await open();
+  click("Pending draft");
   expect(screen.getByRole("region", { name: "Pending draft" })).toBeVisible();
 });
 it("requires an exact reread following a stale activation", async () => {
   const calls = fixture({ stale: true });
   render(<PlanningPolicies app={app} catalog={catalog([f.activate])} />);
   await open();
-  click("Review activation");
-  click("Activate reviewed policy");
-  await screen.findByRole("region", { name: "Policy review expired" });
-  expect(button("Review activation")).toBeDisabled();
+  click("Activate policy…");
+  click("Activate policy");
+  await screen.findByRole("region", { name: "Policy changed" });
+  expect(button("Activate policy…")).toBeDisabled();
   click("Reread policy");
+  await screen.findByRole("region", { name: "Active policy" });
+  click("Pending draft");
   await screen.findByRole("region", { name: "Pending draft" });
-  expect(button("Review activation")).toBeEnabled();
+  expect(button("Activate policy…")).toBeEnabled();
   expect(calls.filter((c) => c.program?.function === f.read)).toHaveLength(2);
   expect(effects(calls)).toHaveLength(1);
 });
@@ -543,7 +663,7 @@ it("does not reveal previously reviewed policies after application access is wit
     />,
   );
   await open();
-  click("Review activation");
+  click("Activate policy…");
   view.rerender(
     <CapabilityArea
       area="security"
@@ -554,9 +674,180 @@ it("does not reveal previously reviewed policies after application access is wit
     />,
   );
   expect(screen.queryByRole("region", { name: "Policy details" })).toBeNull();
-  expect(
-    screen.queryByRole("button", { name: "Activate reviewed policy" }),
-  ).toBeNull();
+  expect(screen.queryByRole("button", { name: "Activate policy" })).toBeNull();
   expect(screen.queryByText("budget")).toBeNull();
   expect(effects(calls)).toHaveLength(0);
+});
+
+it("preserves a rule draft and blocks review after the model context changes", async () => {
+  const calls = fixture();
+  const current = catalog([f.save]);
+  const view = render(<PlanningPolicies app={app} catalog={current} />);
+  await open();
+  click("Edit draft");
+  click("Edit rule sales");
+  fireEvent.change(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+    { target: { value: "Forecast:correct" } },
+  );
+  view.rerender(
+    <PlanningPolicies
+      app={app}
+      catalog={{ ...current, revisions: { ...current.revisions, metadata: 2 } }}
+    />,
+  );
+  expect(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+  ).toHaveValue("Forecast:correct");
+  expect(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+  ).toBeDisabled();
+  expect(button("Save draft")).toBeDisabled();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Application context changed",
+  );
+  const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+  click("Refresh policies");
+  expect(confirm).toHaveBeenCalledWith(
+    "Discard the current policy draft and reload?",
+  );
+  expect(calls.filter((row) => row.program?.function === f.list)).toHaveLength(
+    1,
+  );
+  confirm.mockReturnValue(true);
+  click("Refresh policies");
+  await screen.findByRole("button", { name: "budget" });
+  expect(calls.filter((row) => row.program?.function === f.list)).toHaveLength(
+    2,
+  );
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(effects(calls)).toHaveLength(0);
+});
+
+it("does not restore a delayed first page after the application context changes", async () => {
+  fixture();
+  let finish!: (response: Response) => void;
+  vi.mocked(fetch).mockImplementationOnce(
+    () =>
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const current = catalog([f.save]);
+  const view = render(<PlanningPolicies app={app} catalog={current} />);
+  view.rerender(
+    <PlanningPolicies
+      app={app}
+      catalog={{ ...current, revisions: { ...current.revisions, security: 4 } }}
+    />,
+  );
+  await act(async () =>
+    finish(
+      new Response(
+        JSON.stringify({
+          result: {
+            policies: [both],
+            collectionToken: token,
+            nextAfterPolicyId: null,
+          },
+        }),
+      ),
+    ),
+  );
+  expect(screen.queryByRole("button", { name: "budget" })).toBeNull();
+  expect(button("Refresh policies")).toBeEnabled();
+  click("Refresh policies");
+  expect(await screen.findByRole("button", { name: "budget" })).toBeEnabled();
+});
+
+it("keeps separate rule edits across catalogue navigation with a bounded 500-rule display", async () => {
+  const many = {
+    ...active,
+    status: "Saved",
+    active: false,
+    definition: {
+      ...definition,
+      rules: Array.from({ length: 500 }, (_, index) => ({
+        ...rule,
+        ruleId: `rule-${index}`,
+      })),
+    },
+  };
+  const calls = fixture({ row: many });
+  render(<PlanningPolicies app={app} catalog={catalog([f.save])} />);
+  await open();
+  click("Edit draft");
+  expect(screen.getAllByRole("button", { name: /^Edit rule / })).toHaveLength(
+    25,
+  );
+  const search = screen.getByRole("searchbox", { name: "Find a rule" });
+  fireEvent.change(search, { target: { value: "rule-80" } });
+  const edit = button("Edit rule rule-80");
+  click("Edit rule rule-80");
+  fireEvent.change(screen.getByLabelText("Priority"), {
+    target: { value: "250" },
+  });
+  click("All rules");
+  expect(search).toHaveValue("rule-80");
+  expect(edit).toHaveFocus();
+  fireEvent.change(search, { target: { value: "rule-0" } });
+  click("Edit rule rule-0");
+  fireEvent.change(
+    screen.getByLabelText("Workflow duty IDs (comma-separated)"),
+    { target: { value: "Forecast:correct" } },
+  );
+  click("Save draft");
+  await waitFor(() => expect(effects(calls)).toHaveLength(1));
+  const saved = effects(calls)[0].program.arguments
+    .definition as typeof definition;
+  expect(saved.rules).toHaveLength(500);
+  expect(saved.rules[80]).toMatchObject({ ruleId: "rule-80", priority: 250 });
+  expect(saved.rules[0]).toMatchObject({
+    ruleId: "rule-0",
+    workflowRoles: ["Forecast:correct"],
+  });
+  expect(saved.rules[79]).toEqual({ ...rule, ruleId: "rule-79" });
+});
+
+it("returns to the policy catalogue with its search and keyboard focus intact", async () => {
+  fixture();
+  render(<PlanningPolicies app={app} catalog={catalog([f.read])} />);
+  const inspect = await screen.findByRole("button", { name: "budget" });
+  const search = screen.getByRole("searchbox", {
+    name: "Find a policy on this page",
+  });
+  fireEvent.change(search, { target: { value: "bud" } });
+  fireEvent.click(inspect);
+  await screen.findByRole("region", { name: "Policy details" });
+  click("All policies");
+  expect(search).toHaveValue("bud");
+  expect(inspect).toHaveFocus();
+});
+
+it("returns to the current rule table when full-definition editing removes the selected rule", async () => {
+  const row = {
+    ...pending,
+    definition: {
+      ...definition,
+      rules: [
+        rule,
+        { ...rule, ruleId: "second" },
+        { ...rule, ruleId: "third" },
+      ],
+    },
+  };
+  fixture({ row });
+  render(<PlanningPolicies app={app} catalog={catalog([f.save])} />);
+  await open();
+  click("Edit draft");
+  click("Edit rule third");
+  click("Edit full rule definitions");
+  fireEvent.change(screen.getByLabelText("Rules JSON"), {
+    target: { value: JSON.stringify([rule]) },
+  });
+  click("Use edited rules");
+  expect(button("Edit rule sales")).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Editing rule 3" })).toBeNull();
+  expect(screen.getByRole("searchbox", { name: "Find a rule" })).toHaveFocus();
+  expect(button("Save draft")).toBeEnabled();
 });

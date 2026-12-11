@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import {
   ApiError,
   readProgram,
@@ -9,6 +10,7 @@ import {
 } from "./api";
 import type { ApplicationCatalog, ApplicationSummary, Scope } from "./types";
 import { usePreservedDraft, type DraftRecoveryLease } from "./unsaved-work";
+import { useViewMemory } from "./view-memory";
 import { useStableMutationIntentKey } from "./mutation-intent";
 import { authoringContextKey } from "./python-authoring";
 import { referenceHandoffHash } from "./reference-handoff";
@@ -20,24 +22,26 @@ import {
   parameterObject,
 } from "./ParameterFields";
 import { ExactScopeSelector } from "./ExactScopeSelector";
+import {
+  collectApplicationRules,
+  type RuleSummary,
+  type RuleListPage,
+} from "./BuildRules";
+import {
+  exactApplicationSchedule,
+  scheduleReadBody,
+  type ScheduleSummary,
+  type ScheduleTarget,
+} from "./application-schedule";
+export {
+  exactApplicationSchedule,
+  scheduleReadBody,
+} from "./application-schedule";
+import { scheduleIntervalLabel } from "./schedule-display";
+import { taskStatusLabel } from "./task-list";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
 import "./rule-workspaces.css";
 
-type ScheduleSummary = {
-  scheduleId: string;
-  stateToken: string;
-  definition: Record<string, unknown>;
-  definitionDigest: string;
-  status: "Saved" | "Active";
-  targetStatus: "Current" | "Stale";
-  effectiveStatus: "Saved" | "Active" | "Blocked";
-  reasonCode: null | "APPLICATION_SCHEDULE_TARGET_STALE";
-  updatedAt: string;
-};
-type ScheduleTarget = {
-  scheduleId: string;
-  stateToken: string;
-  digest: string;
-};
 type RuleParameterDefinition = {
   name: string;
   type: string;
@@ -195,58 +199,6 @@ export function exactScheduleOccurrences(
     items: [...previous, ...(page.items as ScheduleOccurrence[])],
   };
 }
-
-export function exactApplicationSchedule(
-  value: unknown,
-  target: ScheduleTarget,
-  requirePublished = true,
-): ScheduleSummary {
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new Error("INVALID_APPLICATION_SCHEDULE_RESPONSE");
-  const envelope = value as Record<string, unknown>;
-  const schedule = envelope.schedule as Record<string, unknown> | null;
-  const definition = schedule?.definition as
-    | Record<string, unknown>
-    | undefined;
-  if (
-    envelope.defined !== true ||
-    !schedule ||
-    schedule.scheduleId !== target.scheduleId ||
-    schedule.stateToken !== target.stateToken ||
-    schedule.definitionDigest !== target.digest ||
-    !["Current", "Stale"].includes(String(schedule.targetStatus)) ||
-    !["Saved", "Active", "Blocked"].includes(
-      String(schedule.effectiveStatus),
-    ) ||
-    (schedule.targetStatus === "Current"
-      ? schedule.reasonCode !== null ||
-        schedule.effectiveStatus !== schedule.status
-      : schedule.reasonCode !== "APPLICATION_SCHEDULE_TARGET_STALE" ||
-        schedule.effectiveStatus !== "Blocked") ||
-    (requirePublished
-      ? schedule.status !== "Active" || schedule.effectiveStatus !== "Active"
-      : !["Saved", "Active"].includes(String(schedule.status))) ||
-    !SCHEDULE_ID.test(target.scheduleId) ||
-    !DIGEST.test(target.digest) ||
-    !definition ||
-    definition.format !== "openepm-application-schedule-v1" ||
-    definition.scheduleId !== target.scheduleId ||
-    !DIGEST.test(String(schedule.stateToken)) ||
-    typeof schedule.updatedAt !== "string" ||
-    !Number.isFinite(Date.parse(schedule.updatedAt))
-  )
-    throw new Error("INVALID_APPLICATION_SCHEDULE_RESPONSE");
-  return schedule as ScheduleSummary;
-}
-
-export const scheduleReadBody = (scope: Scope, scheduleId: string) => ({
-  ...scope,
-  program: {
-    languageVersion: 2,
-    function: "schedule.read",
-    arguments: { scheduleId },
-  },
-});
 
 export const scheduleListBody = (scope: Scope, afterScheduleId?: string) => ({
   ...scope,
@@ -421,11 +373,54 @@ function scheduleFrequency(definition: Record<string, unknown>) {
   const seconds = (recurrence as Record<string, unknown>).intervalSeconds;
   if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 60)
     return "Unavailable";
-  if (seconds % 86400 === 0)
-    return `Every ${seconds / 86400} ${seconds === 86400 ? "day" : "days"}`;
-  if (seconds % 3600 === 0)
-    return `Every ${seconds / 3600} ${seconds === 3600 ? "hour" : "hours"}`;
-  return `Every ${seconds / 60} minutes`;
+  return scheduleIntervalLabel(seconds);
+}
+
+async function readScheduledRule(
+  app: Scope,
+  ruleId: string,
+  signal?: AbortSignal,
+) {
+  const rule = await readProgram<{
+    defined: boolean;
+    ruleId: string;
+    stateToken: string;
+    programDigest: string;
+    status: string;
+    program?: { arguments?: Record<string, unknown> };
+  }>(app, "application.rule.read", { ruleId }, signal);
+  if (
+    !rule.defined ||
+    rule.ruleId !== ruleId ||
+    rule.status !== "Active" ||
+    !DIGEST.test(rule.stateToken) ||
+    !DIGEST.test(rule.programDigest)
+  )
+    throw new Error("The current published rule is unavailable.");
+  const arguments_ = parameterObject(rule.program?.arguments);
+  // The fixed rule contract defaults an omitted parameters field to [].
+  // An absent definition or an explicitly malformed field is still invalid.
+  const declarations =
+    arguments_ && arguments_.parameters === undefined
+      ? []
+      : arguments_?.parameters;
+  const schema = definitionParameterSchema(declarations);
+  if (!schema || !Array.isArray(declarations))
+    throw new Error("The current rule does not expose valid named parameters.");
+  const parameters = declarations.map((declaration) => {
+    const item = parameterObject(declaration)!;
+    return {
+      name: String(item.name),
+      type: String(item.type),
+      ...(typeof item.required === "boolean"
+        ? { required: item.required }
+        : {}),
+      ...(typeof item.dimensionId === "string"
+        ? { dimensionId: item.dimensionId }
+        : {}),
+    };
+  });
+  return { rule, schema, parameters };
 }
 
 export function BuildSchedules({
@@ -433,12 +428,19 @@ export function BuildSchedules({
   catalog,
   target,
   onRequestTransition = (action) => action(),
+  onRefreshCatalog,
+  headingActions,
+  onReturnToLibrary,
 }: {
   app?: ApplicationSummary;
   catalog: ApplicationCatalog | null;
   target?: ScheduleTarget;
   onRequestTransition?: (action: () => void) => void;
+  onRefreshCatalog?: (signal?: AbortSignal) => Promise<ApplicationCatalog>;
+  headingActions?: ReactNode;
+  onReturnToLibrary?: () => void;
 }) {
+  const Heading = headingActions ? "h1" : "h2";
   const activeRead = useRef<AbortController | null>(null);
   useEffect(
     () => () => activeRead.current?.abort(),
@@ -464,6 +466,13 @@ export function BuildSchedules({
   const [catalogueRead, setCatalogueRead] = useState(false);
   const [listReadError, setListReadError] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [scheduleQuery, setScheduleQuery] = useState("");
+  const [scheduleView, setScheduleView] = useState<"definition" | "runs">(
+    "definition",
+  );
+  const returnToLibrary = useRef<string | null>(null);
+  const openFocusOrigin = useRef<Element | null>(null);
+  const openFocusPending = useRef(false);
   const editorHeading = useRef<HTMLHeadingElement>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
   const [storedSelected, setSelected] = useState<ScheduleSummary | null>(null);
@@ -478,8 +487,13 @@ export function BuildSchedules({
   >([]);
   const [working, setWorking] = useState(false);
   const [settling, setSettling] = useState(false);
+  const [contextRefresh, setContextRefresh] = useState<{
+    identity: string;
+    pending: boolean;
+  } | null>(null);
+  const contextRefreshRequest = useRef<AbortController | null>(null);
   const settlementRequest = useRef<AbortController | null>(null);
-  const busy = working || settling;
+  const busy = working || settling || Boolean(contextRefresh?.pending);
   const [error, setError] = useState("");
   const [result, setResult] = useState("");
   const [authorityInspection, setAuthorityInspection] = useState<{
@@ -490,8 +504,17 @@ export function BuildSchedules({
   const [occurrencePage, setOccurrencePage] = useState<{
     context: string;
     page: ScheduleOccurrencePage;
+    history: boolean;
   } | null>(null);
   const [occurrenceError, setOccurrenceError] = useState("");
+  const [occurrenceBusy, setOccurrenceBusy] = useState(false);
+  const occurrenceRead = useRef<AbortController | null>(null);
+  const [ruleChoices, setRuleChoices] = useState<RuleSummary[]>([]);
+  const [ruleChoicesError, setRuleChoicesError] = useState("");
+  const [ruleChoicesBusy, setRuleChoicesBusy] = useState(false);
+  const [ruleInspectionError, setRuleInspectionError] = useState("");
+  const [ruleInspectionBusy, setRuleInspectionBusy] = useState(false);
+  const [ruleReadRetry, setRuleReadRetry] = useState(0);
   const [attempt, setAttempt] = useState<ScheduleAttempt | null>(null);
   const [inspectReceipt, setInspectReceipt] = useState(false);
   const scope = app
@@ -519,6 +542,15 @@ export function BuildSchedules({
       : null;
   const currentIdentity = useRef(identityKey);
   currentIdentity.current = identityKey;
+  const needsContextRefresh = contextRefresh?.identity === identityKey;
+  useEffect(() => {
+    setContextRefresh(null);
+    setResult("");
+    return () => {
+      contextRefreshRequest.current?.abort();
+      contextRefreshRequest.current = null;
+    };
+  }, [identityKey]);
   const currentAttempt = attempt?.identity === identityKey ? attempt : null;
   const draftIdentity = useRef(identityKey);
   const ownDraft =
@@ -534,11 +566,35 @@ export function BuildSchedules({
     setSelected(null);
     setDefinitionTouched(false);
   }, [identityKey]);
-  useEffect(() => {
-    if (editorOpen) editorHeading.current?.focus();
-  }, [editorOpen, selected?.scheduleId, selected?.stateToken]);
+  useLayoutEffect(() => {
+    if (returnToLibrary.current && returnToLibrary.current !== identityKey)
+      returnToLibrary.current = null;
+    if (editorOpen && openFocusPending.current) {
+      openFocusPending.current = false;
+      if (
+        document.activeElement === document.body ||
+        document.activeElement === openFocusOrigin.current
+      )
+        editorHeading.current?.focus();
+    } else if (!editorOpen && returnToLibrary.current) {
+      const target =
+        editorTrigger.current?.isConnected &&
+        !editorTrigger.current.matches(":disabled")
+          ? editorTrigger.current
+          : document.getElementById("generic-schedule-heading");
+      // A confirmed save may close the editor while the parent rechecks
+      // access. Keep this return until the library can actually receive focus.
+      if (!target || target.closest("[inert]")) return;
+      returnToLibrary.current = null;
+      if (
+        document.activeElement === document.body ||
+        document.activeElement === editorTrigger.current
+      )
+        target.focus();
+    }
+  });
 
-  const proposalLocked = busy || Boolean(currentAttempt);
+  const proposalLocked = busy || Boolean(currentAttempt) || needsContextRefresh;
   const canReconcile = Boolean(
     canRead && currentAttempt && functions[`schedule.${currentAttempt.action}`],
   );
@@ -606,8 +662,222 @@ export function BuildSchedules({
     selected?.stateToken,
     exactSelected,
   ]);
+  const [runPosition, setRunPosition] = useViewMemory(
+    scope && catalog ? outcomeAuthorityKey(scope, catalog) : "",
+    `schedule-runs:${selected?.scheduleId ?? ""}`,
+    { afterSequence: 0, taskId: "" },
+  );
+  const occurrenceCursors = useRef(new Map<string, number>());
+  const occurrenceLinks = useRef(new Map<string, HTMLAnchorElement>());
+  const restoreOccurrence = useRef<{
+    taskId: string;
+    origin: Element | null;
+  } | null>(null);
+  const [runPositionNotice, setRunPositionNotice] = useState("");
   const currentOccurrences =
     occurrencePage?.context === occurrenceContext ? occurrencePage.page : null;
+  const inspectingOccurrenceHistory = Boolean(
+    currentOccurrences && occurrencePage?.history,
+  );
+  const occurrenceOutcomes = Object.entries(
+    (currentOccurrences?.items ?? []).reduce<Record<string, number>>(
+      (counts, item) => {
+        const label = taskStatusLabel(item.status);
+        counts[label] = (counts[label] ?? 0) + 1;
+        return counts;
+      },
+      {},
+    ),
+  )
+    .map(([status, count]) => `${count} ${status}`)
+    .join(", ");
+  const currentOccurrenceContext = useRef(occurrenceContext);
+  currentOccurrenceContext.current = occurrenceContext;
+  const pendingOccurrences = (page: ScheduleOccurrencePage) =>
+    page.items.some((item) =>
+      [
+        "Accepted",
+        "Waiting",
+        "Queued",
+        "Claimed",
+        "Running",
+        "InterruptRequested",
+        "Cancelling",
+      ].includes(item.status),
+    );
+  const occurrenceObserver = useTransferStatusObserver({
+    intervalMs: 15_000,
+    contextKey: JSON.stringify([occurrenceContext, editorOpen, scheduleView]),
+    enabled: Boolean(
+      editorOpen &&
+        scheduleView === "runs" &&
+        exactSelected &&
+        canRead &&
+        currentOccurrences &&
+        !occurrenceError &&
+        !inspectingOccurrenceHistory &&
+        (selected?.effectiveStatus === "Active" ||
+          pendingOccurrences(currentOccurrences)),
+    ),
+    paused: busy || occurrenceBusy,
+    read: async (signal) => {
+      try {
+        const { schedule, page } = await readOccurrencePage(undefined, signal);
+        if (
+          signal.aborted ||
+          currentOccurrenceContext.current !== occurrenceContext
+        )
+          return false;
+        // Replacing a latest page is distinct from inspecting an older cursor.
+        // Exact task keys preserve existing row nodes while outcomes change.
+        occurrenceCursors.current.clear();
+        for (const item of page.items)
+          occurrenceCursors.current.set(item.taskId, 0);
+        setSelected(schedule);
+        setOccurrencePage({ context: occurrenceContext, page, history: false });
+        return (
+          schedule.effectiveStatus === "Active" || pendingOccurrences(page)
+        );
+      } catch (reason) {
+        if (
+          !signal.aborted &&
+          currentOccurrenceContext.current === occurrenceContext
+        ) {
+          restoreOccurrence.current = null;
+          setOccurrencePage(null);
+          setOccurrenceError(
+            reason instanceof Error
+              ? reason.message
+              : "Unable to read scheduled runs.",
+          );
+        }
+        return false;
+      }
+    },
+  });
+  useLayoutEffect(() => {
+    const restore = restoreOccurrence.current;
+    if (!currentOccurrences || !restore) return;
+    restoreOccurrence.current = null;
+    const link = occurrenceLinks.current.get(restore.taskId);
+    if (!link) return;
+    if (
+      document.activeElement === document.body ||
+      document.activeElement === editorHeading.current ||
+      document.activeElement === restore.origin
+    ) {
+      link.focus({ preventScroll: true });
+      link.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [currentOccurrences]);
+  const ruleInspectionContext = JSON.stringify([
+    authorityKey,
+    editorOpen,
+    targetDefinition.ruleId,
+    targetDefinition.stateToken,
+    targetDefinition.programDigest,
+    Boolean(functions["application.rule.read"]),
+  ]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setParameterSchema(undefined);
+    setRuleParameters([]);
+    setRuleInspectionError("");
+    setRuleInspectionBusy(false);
+    if (
+      !app ||
+      !editorOpen ||
+      !functions["application.rule.read"] ||
+      !DIGEST.test(String(targetDefinition.stateToken ?? "")) ||
+      !DIGEST.test(String(targetDefinition.programDigest ?? ""))
+    )
+      return;
+    setRuleInspectionBusy(true);
+    void readScheduledRule(
+      app,
+      String(targetDefinition.ruleId),
+      controller.signal,
+    )
+      .then(({ rule, schema, parameters }) => {
+        if (controller.signal.aborted) return;
+        if (
+          rule.stateToken !== targetDefinition.stateToken ||
+          rule.programDigest !== targetDefinition.programDigest
+        ) {
+          setRuleInspectionError(
+            "The published rule has changed. Saved inputs and the bound version are retained; review before using the latest rule version.",
+          );
+          return;
+        }
+        setParameterSchema(schema);
+        setRuleParameters(parameters);
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted)
+          setRuleInspectionError(
+            reason instanceof Error
+              ? reason.message
+              : "Rule parameters unavailable.",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRuleInspectionBusy(false);
+      });
+    return () => controller.abort();
+  }, [ruleInspectionContext, ruleReadRetry]);
+  useEffect(() => {
+    const controller = new AbortController();
+    setRuleChoices([]);
+    setRuleChoicesError("");
+    setRuleChoicesBusy(false);
+    if (!app || !editorOpen || !canSave || !functions["application.rule.list"])
+      return;
+    setRuleChoicesBusy(true);
+    void collectApplicationRules((args) =>
+      readProgram<RuleListPage>(
+        app,
+        "application.rule.list",
+        args,
+        controller.signal,
+      ),
+    )
+      .then((page) => {
+        if (!controller.signal.aborted)
+          setRuleChoices(
+            page.rows.filter(
+              (rule) => rule.status === "Active" && rule.executable,
+            ),
+          );
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted)
+          setRuleChoicesError(
+            reason instanceof Error ? reason.message : "Rule list unavailable.",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setRuleChoicesBusy(false);
+      });
+    return () => controller.abort();
+  }, [
+    authorityKey,
+    editorOpen,
+    canSave,
+    Boolean(functions["application.rule.list"]),
+  ]);
+  useEffect(() => {
+    setOccurrenceError("");
+    setOccurrenceBusy(false);
+    if (
+      editorOpen &&
+      scheduleView === "runs" &&
+      exactSelected &&
+      canRead &&
+      !currentOccurrences
+    )
+      void inspectOccurrences(false, true);
+    return () => occurrenceRead.current?.abort();
+  }, [occurrenceContext, editorOpen, scheduleView, canRead]);
   const bindingDefinition = parameterObject(parsed?.bindings) ?? {};
   const povDefinition = Array.isArray(parsed?.pov) ? parsed.pov : [];
   const povScope = Object.fromEntries(
@@ -708,7 +978,6 @@ export function BuildSchedules({
       setRuleParameters([]);
     }
     setError("");
-    setResult("");
     setAuthorityInspection(null);
     setOccurrencePage(null);
     setOccurrenceError("");
@@ -717,6 +986,7 @@ export function BuildSchedules({
   function changeContext(action: () => void) {
     if (proposalLocked) return;
     const trigger = document.activeElement;
+    openFocusOrigin.current = trigger;
     if (
       trigger instanceof HTMLElement &&
       !trigger.closest(".rule-editor-frame")
@@ -729,6 +999,7 @@ export function BuildSchedules({
       setParameterSchema(undefined);
       setRuleParameters([]);
       setEditorOpen(false);
+      setScheduleView("definition");
       setResult("");
       setError("");
       setOccurrenceError("");
@@ -764,42 +1035,8 @@ export function BuildSchedules({
     setError("");
     const relevant = beginEditorRequest();
     try {
-      const rule = await readProgram<{
-        defined: boolean;
-        ruleId: string;
-        stateToken: string;
-        programDigest: string;
-        status: string;
-        program?: { arguments?: Record<string, unknown> };
-      }>(app, "application.rule.read", { ruleId });
+      const { rule, schema, parameters } = await readScheduledRule(app, ruleId);
       if (!relevant()) return;
-      if (
-        !rule.defined ||
-        rule.ruleId !== ruleId ||
-        rule.status !== "Active" ||
-        !DIGEST.test(rule.stateToken) ||
-        !DIGEST.test(rule.programDigest)
-      )
-        throw new Error("The current published rule is unavailable.");
-      const declarations = rule.program?.arguments?.parameters;
-      const schema = definitionParameterSchema(declarations);
-      if (!schema || !Array.isArray(declarations))
-        throw new Error(
-          "The current rule does not expose valid named parameters.",
-        );
-      const parameters = declarations.map((declaration) => {
-        const item = parameterObject(declaration)!;
-        return {
-          name: String(item.name),
-          type: String(item.type),
-          ...(typeof item.required === "boolean"
-            ? { required: item.required }
-            : {}),
-          ...(typeof item.dimensionId === "string"
-            ? { dimensionId: item.dimensionId }
-            : {}),
-        };
-      });
       reviseDefinition((draft) => {
         draft.target = {
           kind: "ApplicationRule",
@@ -907,24 +1144,20 @@ export function BuildSchedules({
     }
   }
 
-  async function inspectOccurrences(append = false) {
-    if (!scope || !selected || !exactSelected || !canRead) return;
-    const relevant = beginEditorRequest();
-    const afterSequence = append
-      ? (currentOccurrences?.nextAfterSequence ?? undefined)
-      : undefined;
-    if (append && afterSequence === undefined) return;
-    setWorking(true);
-    setOccurrenceError("");
-    if (!append) setOccurrencePage(null);
-    try {
-      const response = await request<{
-        result: {
-          defined: boolean;
-          schedule: ScheduleSummary | null;
-          occurrences?: unknown;
-        };
-      }>("/api/application-schedule", {
+  async function readOccurrencePage(
+    cursor: number | undefined,
+    signal: AbortSignal,
+  ) {
+    if (!scope || !selected) throw new Error("Select a schedule first.");
+    const response = await request<{
+      result: {
+        defined: boolean;
+        schedule: ScheduleSummary | null;
+        occurrences?: unknown;
+      };
+    }>(
+      "/api/application-schedule",
+      {
         ...scheduleReadBody(scope, selected.scheduleId),
         program: {
           languageVersion: 2,
@@ -934,37 +1167,120 @@ export function BuildSchedules({
             occurrences: {
               expectedStateToken: selected.stateToken,
               limit: 25,
-              ...(afterSequence === undefined ? {} : { afterSequence }),
+              ...(cursor === undefined ? {} : { afterSequence: cursor }),
             },
           },
         },
-      });
-      if (!relevant()) return;
-      exactApplicationSchedule(
-        response.result,
-        {
-          scheduleId: selected.scheduleId,
-          stateToken: selected.stateToken,
-          digest: selected.definitionDigest,
-        },
-        false,
+      },
+      signal,
+    );
+    const schedule = exactApplicationSchedule(
+      response.result,
+      {
+        scheduleId: selected.scheduleId,
+        stateToken: selected.stateToken,
+        digest: selected.definitionDigest,
+      },
+      false,
+    );
+    const page = exactScheduleOccurrences(
+      response.result.occurrences,
+      selected.stateToken,
+      [],
+      cursor,
+    );
+    return { schedule, page };
+  }
+
+  async function inspectOccurrences(append = false, restore = false) {
+    if (!scope || !selected || !exactSelected || !canRead) return;
+    occurrenceObserver.stop();
+    occurrenceRead.current?.abort();
+    const controller = new AbortController();
+    occurrenceRead.current = controller;
+    const relevant = () =>
+      !controller.signal.aborted &&
+      currentOccurrenceContext.current === occurrenceContext;
+    let afterSequence = append
+      ? (currentOccurrences?.nextAfterSequence ?? undefined)
+      : restore &&
+          Number.isSafeInteger(runPosition.afterSequence) &&
+          runPosition.afterSequence > 0
+        ? runPosition.afterSequence
+        : undefined;
+    if (append && afterSequence === undefined) return;
+    setOccurrenceBusy(true);
+    setOccurrenceError("");
+    if (!append) {
+      setOccurrencePage(null);
+      occurrenceCursors.current.clear();
+      setRunPositionNotice(
+        afterSequence ? "Returned to your previous run position." : "",
       );
+      restoreOccurrence.current =
+        restore && runPosition.taskId
+          ? { taskId: runPosition.taskId, origin: document.activeElement }
+          : null;
+      if (!restore) setRunPosition({ afterSequence: 0, taskId: "" });
+    }
+    const readPage = async (cursor?: number) => {
+      const { schedule, page } = await readOccurrencePage(
+        cursor,
+        controller.signal,
+      );
+      if (!relevant()) return null;
+      setSelected(schedule);
+      return page;
+    };
+    try {
+      let incoming: ScheduleOccurrencePage | null;
+      try {
+        incoming = await readPage(afterSequence);
+      } catch (reason) {
+        if (!relevant()) return;
+        if (
+          !restore ||
+          afterSequence === undefined ||
+          !(reason instanceof ApiError) ||
+          reason.code !== "APPLICATION_SCHEDULE_OCCURRENCE_CURSOR_INVALID"
+        )
+          throw reason;
+        // A former visible boundary is no longer available. Start a current
+        // page; never invent a cursor or expose the remembered result rows.
+        afterSequence = undefined;
+        restoreOccurrence.current = null;
+        setRunPosition({ afterSequence: 0, taskId: "" });
+        setRunPositionNotice(
+          "Your previous run position is unavailable. Showing the latest runs.",
+        );
+        incoming = await readPage();
+      }
+      if (!incoming || !relevant()) return;
       const page = exactScheduleOccurrences(
-        response.result.occurrences,
+        incoming,
         selected.stateToken,
         append ? currentOccurrences?.items : [],
         afterSequence,
       );
-      setOccurrencePage({ context: occurrenceContext, page });
+      for (const item of incoming.items)
+        occurrenceCursors.current.set(item.taskId, afterSequence ?? 0);
+      setOccurrencePage({
+        context: occurrenceContext,
+        page,
+        history: append || afterSequence !== undefined,
+      });
+      if (!append && afterSequence === undefined) occurrenceObserver.resume();
     } catch (reason) {
       if (!relevant()) return;
+      restoreOccurrence.current = null;
+      setOccurrencePage(null);
       setOccurrenceError(
         reason instanceof Error
           ? reason.message
           : "Unable to inspect schedule occurrences.",
       );
     } finally {
-      if (relevant()) setWorking(false);
+      if (relevant()) setOccurrenceBusy(false);
     }
   }
 
@@ -1015,8 +1331,10 @@ export function BuildSchedules({
       "scheduleId" | "stateToken" | "definitionDigest"
     >,
     requirePublished = false,
+    view: "definition" | "runs" = "definition",
   ) {
     if (!scope || !canRead || currentAttempt) return;
+    openFocusOrigin.current = document.activeElement;
     const controller = beginRead();
     setWorking(true);
     setError("");
@@ -1038,6 +1356,8 @@ export function BuildSchedules({
         },
         requirePublished,
       );
+      openFocusPending.current = true;
+      setScheduleView(view);
       setEditorOpen(true);
       setSelected(exact);
       setDefinition(JSON.stringify(exact.definition, null, 2));
@@ -1063,7 +1383,8 @@ export function BuildSchedules({
           stateToken: target.stateToken,
           definitionDigest: target.digest,
         },
-        true,
+        target.view !== "runs",
+        target.view ?? "definition",
       );
   }, [
     app?.workspaceId,
@@ -1071,6 +1392,7 @@ export function BuildSchedules({
     target?.scheduleId,
     target?.stateToken,
     target?.digest,
+    target?.view,
     canRead,
     authorityKey,
   ]);
@@ -1232,7 +1554,10 @@ export function BuildSchedules({
       setResult(`Schedule ${response.result.status} recorded.`);
       setDefinitionTouched(false);
       setSelected(null);
-      await load(false);
+      setEditorOpen(false);
+      setScheduleView("definition");
+      returnToLibrary.current = identityKey;
+      await refreshConfirmedContext();
     } catch (reason) {
       if (!settlementIsCurrent()) return;
       if (
@@ -1264,6 +1589,31 @@ export function BuildSchedules({
     }
   }
 
+  async function refreshConfirmedContext() {
+    if (identityKey === null || contextRefreshRequest.current) return;
+    const identity = identityKey;
+    const controller = new AbortController();
+    contextRefreshRequest.current = controller;
+    const relevant = () =>
+      !controller.signal.aborted &&
+      mounted.current &&
+      currentIdentity.current === identity;
+    setContextRefresh({ identity, pending: true });
+    try {
+      // The effect is already confirmed and its recovery lease released.
+      // This read updates the shared pins; a failure must never replay the effect.
+      await onRefreshCatalog?.(controller.signal);
+      if (!relevant()) return;
+      setContextRefresh(null);
+      await load(false);
+    } catch {
+      if (relevant()) setContextRefresh({ identity, pending: false });
+    } finally {
+      if (contextRefreshRequest.current === controller)
+        contextRefreshRequest.current = null;
+    }
+  }
+
   if (!canRead)
     return target ? (
       <p role="alert">
@@ -1272,19 +1622,17 @@ export function BuildSchedules({
     ) : null;
   return (
     <section
-      className="panel capability-activity"
-      aria-labelledby="generic-schedule-heading"
+      className="panel capability-activity schedule-workspace"
+      aria-labelledby={
+        editorOpen ? "schedule-editor-title" : "generic-schedule-heading"
+      }
     >
-      <div className="section-heading-row">
+      <div className="section-heading-row" hidden={editorOpen}>
         <div>
-          <small>GENERIC AUTOMATION</small>
-          <h2 id="generic-schedule-heading" tabIndex={-1}>
+          <Heading id="generic-schedule-heading" tabIndex={-1}>
             Rule schedules
-          </h2>
-          <p>
-            Schedule a published rule with a defined recurrence and retry
-            policy. Save validates the current definition before activation.
-          </p>
+          </Heading>
+          <p>Published rules, their timing and scheduled runs.</p>
         </div>
         <div className="rule-workspace-actions">
           <button
@@ -1304,6 +1652,7 @@ export function BuildSchedules({
                   setDefinition(JSON.stringify(newScheduleDefinition()));
                   setParameterSchema(undefined);
                   setRuleParameters([]);
+                  openFocusPending.current = true;
                   setEditorOpen(true);
                 })
               }
@@ -1312,6 +1661,7 @@ export function BuildSchedules({
             </button>
           )}
         </div>
+        {headingActions}
       </div>
       {error && (
         <div className="inline-error" role="alert">
@@ -1368,678 +1718,549 @@ export function BuildSchedules({
           close={() => setInspectReceipt(false)}
         />
       )}
-      {result && <p role="status">{result}</p>}
-      {catalogueRead && schedules.length ? (
-        <div className="react-grid-scroll">
-          <table className="react-cube-grid">
-            <thead>
-              <tr>
-                <th>Schedule</th>
-                <th>Rule</th>
-                <th>Frequency</th>
-                <th>Status</th>
-                <th>Inspect</th>
-              </tr>
-            </thead>
-            <tbody>
-              {schedules.map((row) => (
-                <tr key={row.scheduleId}>
-                  <th>{row.scheduleId}</th>
-                  <td>{scheduleRuleName(row.definition)}</td>
-                  <td>{scheduleFrequency(row.definition)}</td>
-                  <td>
-                    {row.effectiveStatus}
-                    {row.targetStatus === "Stale" && (
-                      <small className="authority-note">
-                        Target changed; rebind this schedule to the current
-                        rule.
-                      </small>
-                    )}
-                  </td>
-                  <td>
-                    <button
-                      disabled={proposalLocked}
-                      onClick={() => changeContext(() => void open(row))}
-                    >
-                      Open
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="rule-workspace-empty" role="status">
-          <strong>
-            {listReadError
-              ? "Schedule list unavailable"
-              : !available
-                ? "Schedule listing is unavailable in the current application context"
-                : busy
-                  ? "Reading rule schedules…"
-                  : catalogueRead
-                    ? "No rule schedules yet"
-                    : "Loading rule schedules…"}
-          </strong>
+      {result && ownDraft && <p role="status">{result}</p>}
+      {needsContextRefresh && (
+        <div role={contextRefresh.pending ? "status" : "alert"}>
           <p>
-            {listReadError
-              ? "Refresh schedules to retry. An unavailable read is not a confirmed empty list."
-              : !available
-                ? "You can inspect only an explicitly authorized schedule reference."
-                : catalogueRead
-                  ? "Create a schedule to run a published rule on a defined recurrence."
-                  : "Current schedules will appear here automatically."}
+            {contextRefresh.pending
+              ? "Updating application context…"
+              : "The schedule change is recorded. Refresh the application context before making another change."}
           </p>
+          {!contextRefresh.pending && (
+            <button
+              type="button"
+              onClick={() => void refreshConfirmedContext()}
+            >
+              Retry application refresh
+            </button>
+          )}
         </div>
       )}
-      {after && (
-        <button disabled={proposalLocked} onClick={() => void load(true)}>
-          Read next schedules
-        </button>
-      )}
+      <div className="schedule-library" hidden={editorOpen}>
+        {catalogueRead && schedules.length > 0 && (
+          <div className="schedule-search">
+            <label htmlFor="schedule-search">Find schedule</label>
+            <input
+              id="schedule-search"
+              type="search"
+              value={scheduleQuery}
+              onChange={(event) => setScheduleQuery(event.target.value)}
+            />
+            <span>
+              {schedules.length} loaded{after ? "; more available" : ""}
+            </span>
+          </div>
+        )}
+        {catalogueRead && schedules.length ? (
+          <div className="react-grid-scroll">
+            <table className="react-cube-grid">
+              <thead>
+                <tr>
+                  <th>Schedule</th>
+                  <th>Rule</th>
+                  <th>Frequency</th>
+                  <th>Status</th>
+                  <th>Inspect</th>
+                </tr>
+              </thead>
+              <tbody>
+                {scheduleQuery.trim() &&
+                  !schedules.some((row) =>
+                    `${row.scheduleId} ${scheduleRuleName(row.definition)} ${row.effectiveStatus}`
+                      .toLocaleLowerCase()
+                      .includes(scheduleQuery.trim().toLocaleLowerCase()),
+                  ) && (
+                    <tr>
+                      <td colSpan={5}>
+                        No matching loaded schedules.
+                        {after
+                          ? " Load more schedules to continue searching."
+                          : ""}
+                      </td>
+                    </tr>
+                  )}
+                {schedules
+                  .filter((row) =>
+                    `${row.scheduleId} ${scheduleRuleName(row.definition)} ${row.effectiveStatus}`
+                      .toLocaleLowerCase()
+                      .includes(scheduleQuery.trim().toLocaleLowerCase()),
+                  )
+                  .map((row) => (
+                    <tr key={row.scheduleId}>
+                      <th scope="row">{row.scheduleId}</th>
+                      <td>{scheduleRuleName(row.definition)}</td>
+                      <td>{scheduleFrequency(row.definition)}</td>
+                      <td>
+                        {row.effectiveStatus}
+                        {row.targetStatus === "Stale" && (
+                          <small className="authority-note">
+                            Target changed; rebind this schedule to the current
+                            rule.
+                          </small>
+                        )}
+                      </td>
+                      <td>
+                        <button
+                          disabled={proposalLocked}
+                          onClick={() => changeContext(() => void open(row))}
+                        >
+                          Open
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="rule-workspace-empty" role="status">
+            <strong>
+              {listReadError
+                ? "Schedule list unavailable"
+                : !available
+                  ? "Schedule listing is unavailable in the current application context"
+                  : busy
+                    ? "Reading rule schedules…"
+                    : catalogueRead
+                      ? "No rule schedules yet"
+                      : "Loading rule schedules…"}
+            </strong>
+            <p>
+              {listReadError
+                ? "Refresh schedules to retry. An unavailable read is not a confirmed empty list."
+                : !available
+                  ? "You can inspect only an explicitly authorized schedule reference."
+                  : catalogueRead
+                    ? "Create a schedule to run a published rule on a defined recurrence."
+                    : "Current schedules will appear here automatically."}
+            </p>
+          </div>
+        )}
+        {after && (
+          <button disabled={proposalLocked} onClick={() => void load(true)}>
+            Load more schedules
+          </button>
+        )}
+      </div>
       {editorOpen && (
-        <fieldset
+        <section
           id="rule-schedule-editor"
-          className="rule-editor-frame rule-editor-single"
-          disabled={proposalLocked}
+          className="rule-editor-frame schedule-object"
           aria-labelledby="schedule-editor-title"
         >
           <div className="rule-editor-heading">
             <div>
-              <small>
-                {selected ? "CURRENT DEFINITION" : "NEW DEFINITION"}
-              </small>
-              <h3 id="schedule-editor-title" ref={editorHeading} tabIndex={-1}>
+              <Heading
+                id="schedule-editor-title"
+                ref={editorHeading}
+                tabIndex={-1}
+              >
                 {selected ? selected.scheduleId : "Create a rule schedule"}
-              </h3>
+              </Heading>
             </div>
             <button
               type="button"
+              disabled={proposalLocked}
               onClick={() =>
                 changeContext(() => {
-                  queueMicrotask(() =>
-                    (
-                      editorTrigger.current ||
-                      document.getElementById("generic-schedule-heading")
-                    )?.focus(),
-                  );
+                  returnToLibrary.current = identityKey;
+                  onReturnToLibrary?.();
+                  if (target || !catalogueRead) void load(false);
                 })
               }
             >
-              Close editor
+              All schedules
             </button>
+            {headingActions}
           </div>
-          <div className="governed-action-grid">
-            <article className="governed-action-card">
-              <small>BUSINESS SCHEDULE</small>
-              <h4>What should run, and when</h4>
-              <div className="parameter-field">
-                <label htmlFor="schedule-name">Schedule name</label>
-                <input
-                  id="schedule-name"
-                  readOnly={!canSave || Boolean(selected)}
-                  value={
-                    typeof parsed?.scheduleId === "string"
-                      ? parsed.scheduleId
-                      : ""
-                  }
-                  onChange={(event) =>
-                    reviseDefinition((draft) => {
-                      draft.scheduleId = event.target.value;
-                    })
-                  }
-                />
-                <small>
-                  A stable business name used to identify this schedule.
-                </small>
-              </div>
-              <fieldset className="parameter-fields">
-                <legend>Published rule</legend>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-rule">Rule name</label>
-                  <input
-                    id="schedule-rule"
-                    readOnly={!canSave}
-                    value={
-                      typeof targetDefinition.ruleId === "string"
-                        ? targetDefinition.ruleId
-                        : ""
-                    }
-                    onChange={(event) => {
-                      setParameterSchema(undefined);
-                      setRuleParameters([]);
-                      reviseDefinition((draft) => {
-                        draft.target = {
-                          kind: "ApplicationRule",
-                          ruleId: event.target.value,
-                          stateToken: "",
-                          programDigest: "",
-                        };
-                        draft.bindings = {};
-                        draft.pov = [];
-                      });
-                    }}
-                  />
-                </div>
-                <button
-                  type="button"
-                  disabled={
-                    !canSave ||
-                    !catalog?.functions["application.rule.read"] ||
-                    busy
-                  }
-                  onClick={() => void loadCurrentRule()}
-                >
-                  Load current rule
-                </button>
-                <p className="authority-note">
-                  This verifies the published rule and privately binds its exact
-                  current version to the schedule.
-                </p>
-              </fieldset>
-              {parameterSchema ? (
-                <ParameterFields
-                  label="Rule parameters"
-                  advancedLabel="Rule parameters"
-                  value={JSON.stringify(bindingDefinition)}
-                  schema={bindingParameterSchema}
-                  disabled={!canSave || busy}
-                  onChange={(value) => {
-                    const next = JSON.parse(value) as Record<string, unknown>;
-                    reviseDefinition((draft) => {
-                      draft.bindings = next;
-                    });
-                  }}
-                />
-              ) : (
-                <fieldset className="parameter-fields">
-                  <legend>Rule parameters</legend>
-                  <p>
-                    Load the current rule to display its named business
-                    parameters.
-                  </p>
-                  {Object.keys(bindingDefinition).length > 0 && (
-                    <small>
-                      {Object.keys(bindingDefinition).length} saved parameter
-                      {Object.keys(bindingDefinition).length === 1 ? "" : "s"}
-                      {" retained."}
-                    </small>
-                  )}
-                </fieldset>
-              )}
-              <fieldset className="parameter-fields">
-                <legend>Point of view</legend>
-                <p>
-                  Choose each member from the authorized hierarchy and bind it
-                  to a named rule parameter. Each dimension and parameter can
-                  appear once.
-                </p>
-                {app && catalog ? (
-                  <ExactScopeSelector
-                    app={app}
-                    catalog={catalog}
-                    value={povScope}
-                    disabled={!canSave || busy}
-                    onChange={(scope) =>
-                      reviseDefinition((draft) => {
-                        const existing = new Map(
-                          povDefinition.flatMap((entry) => {
-                            const row = parameterObject(entry);
-                            return typeof row?.dimensionId === "string"
-                              ? [[row.dimensionId, row] as const]
-                              : [];
-                          }),
-                        );
-                        draft.pov = Object.entries(scope).map(
-                          ([dimensionId, memberId]) => {
-                            const choices = memberParameters
-                              .filter(
-                                (parameter) =>
-                                  parameter.dimensionId === dimensionId,
-                              )
-                              .map((parameter) => parameter.name);
-                            const current = String(
-                              existing.get(dimensionId)?.parameter ?? "",
-                            );
-                            return {
-                              dimensionId,
-                              memberId,
-                              parameter: choices.includes(current)
-                                ? current
-                                : choices.length === 1
-                                  ? choices[0]
-                                  : "",
-                            };
-                          },
-                        );
-                      })
-                    }
-                  />
-                ) : (
-                  <p>Choose an application before selecting members.</p>
-                )}
-                {povDefinition.length === 0 ? (
-                  <p>No separate point-of-view members are required.</p>
-                ) : (
-                  <div className="react-grid-scroll">
-                    <table className="react-cube-grid">
-                      <thead>
-                        <tr>
-                          <th>Dimension</th>
-                          <th>Rule parameter</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {povDefinition.map((entry, index) => {
-                          const row = parameterObject(entry) ?? {};
-                          return (
-                            <tr key={String(row.dimensionId ?? index)}>
-                              <th>
-                                {String(row.dimensionId ?? "Unavailable")}
-                              </th>
-                              <td>
-                                {parameterSchema ? (
-                                  <select
-                                    aria-label={`Rule parameter for ${String(
-                                      row.dimensionId ?? `POV ${index + 1}`,
-                                    )}`}
-                                    disabled={!canSave}
-                                    value={String(row.parameter ?? "")}
-                                    onChange={(event) =>
-                                      reviseDefinition((draft) => {
-                                        const next = Array.isArray(draft.pov)
-                                          ? [...draft.pov]
-                                          : [];
-                                        next[index] = {
-                                          ...row,
-                                          parameter: event.target.value,
-                                        };
-                                        draft.pov = next;
-                                      })
-                                    }
-                                  >
-                                    <option value="">
-                                      Choose rule parameter
-                                    </option>
-                                    {memberParameters
-                                      .filter(
-                                        (parameter) =>
-                                          parameter.dimensionId ===
-                                            row.dimensionId &&
-                                          (!povDefinition.some(
-                                            (candidate, candidateIndex) =>
-                                              candidateIndex !== index &&
-                                              parameterObject(candidate)
-                                                ?.parameter === parameter.name,
-                                          ) ||
-                                            row.parameter === parameter.name),
-                                      )
-                                      .map((parameter) => (
-                                        <option
-                                          key={parameter.name}
-                                          value={parameter.name}
-                                        >
-                                          {parameter.name}
-                                        </option>
-                                      ))}
-                                  </select>
-                                ) : (
-                                  <span>
-                                    {String(row.parameter ?? "Unavailable")}
-                                  </span>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </fieldset>
-              <fieldset className="parameter-fields">
-                <legend>Recurrence</legend>
-                <p className="authority-note">
-                  All due times use UTC, independent of this browser’s time
-                  zone. The start time and interval define eligibility; they do
-                  not promise an exact dispatch time.
-                </p>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-first-run">First run (UTC)</label>
-                  <input
-                    id="schedule-first-run"
-                    type="datetime-local"
-                    readOnly={!canSave}
-                    value={
-                      typeof recurrenceDefinition.firstDueAt === "string"
-                        ? recurrenceDefinition.firstDueAt.replace(/:00Z$/, "")
-                        : ""
-                    }
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.recurrence = {
-                          ...recurrenceDefinition,
-                          kind: "FixedInterval",
-                          firstDueAt: event.target.value
-                            ? `${event.target.value}:00Z`
-                            : "",
-                        };
-                      })
-                    }
-                  />
-                </div>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-interval">
-                    Repeat every (minutes)
-                  </label>
-                  <input
-                    id="schedule-interval"
-                    type="number"
-                    min={1}
-                    max={44640}
-                    step={1}
-                    readOnly={!canSave}
-                    value={
-                      typeof recurrenceDefinition.intervalSeconds === "number"
-                        ? recurrenceDefinition.intervalSeconds / 60
-                        : ""
-                    }
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.recurrence = {
-                          ...recurrenceDefinition,
-                          kind: "FixedInterval",
-                          intervalSeconds: Number(event.target.value) * 60,
-                        };
-                      })
-                    }
-                  />
-                </div>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-catch-up">Missed runs</label>
-                  <select
-                    id="schedule-catch-up"
-                    disabled={!canSave}
-                    value={String(recurrenceDefinition.catchUpPolicy ?? "")}
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.recurrence = {
-                          ...recurrenceDefinition,
-                          kind: "FixedInterval",
-                          catchUpPolicy: event.target.value,
-                        };
-                      })
-                    }
-                  >
-                    <option value="skip">Skip missed runs</option>
-                    <option value="latest">
-                      Run the latest missed occurrence
-                    </option>
-                    <option value="all">
-                      Run each bounded missed occurrence
-                    </option>
-                  </select>
-                </div>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-max-catch-up">
-                    Maximum catch-up runs
-                  </label>
-                  <input
-                    id="schedule-max-catch-up"
-                    type="number"
-                    min={1}
-                    max={36}
-                    step={1}
-                    readOnly={!canSave}
-                    value={String(recurrenceDefinition.maxCatchUp ?? "")}
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.recurrence = {
-                          ...recurrenceDefinition,
-                          kind: "FixedInterval",
-                          maxCatchUp: Number(event.target.value),
-                        };
-                      })
-                    }
-                  />
-                </div>
-              </fieldset>
-              <fieldset className="parameter-fields">
-                <legend>Failure handling</legend>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-attempts">Maximum attempts</label>
-                  <input
-                    id="schedule-attempts"
-                    type="number"
-                    min={1}
-                    max={10}
-                    step={1}
-                    readOnly={!canSave}
-                    value={String(retryDefinition.maxAttempts ?? "")}
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.retryPolicy = {
-                          ...retryDefinition,
-                          maxAttempts: Number(event.target.value),
-                          needsInspectionAfter: true,
-                        };
-                      })
-                    }
-                  />
-                </div>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-retry-delay">
-                    Delay between attempts (seconds)
-                  </label>
-                  <input
-                    id="schedule-retry-delay"
-                    type="number"
-                    min={0}
-                    max={86400}
-                    step={1}
-                    readOnly={!canSave}
-                    value={String(retryDefinition.backoffSeconds ?? "")}
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.retryPolicy = {
-                          ...retryDefinition,
-                          backoffSeconds: Number(event.target.value),
-                          needsInspectionAfter: true,
-                        };
-                      })
-                    }
-                  />
-                </div>
-                <p className="authority-note">
-                  A failed final attempt is held for inspection. Deactivation
-                  stops future dispatch; committed work remains. Inspect each
-                  occurrence before deciding whether more work is needed.
-                </p>
-              </fieldset>
-              <fieldset className="parameter-fields">
-                <legend>Execution authority</legend>
-                <div className="parameter-field">
-                  <label htmlFor="schedule-authority">Authority name</label>
-                  <input
-                    id="schedule-authority"
-                    readOnly={!canSave}
-                    value={String(delegationDefinition.delegationId ?? "")}
-                    onChange={(event) =>
-                      reviseDefinition((draft) => {
-                        draft.delegation = {
-                          delegationId: event.target.value,
-                          stateToken: "",
-                        };
-                      })
-                    }
-                  />
-                </div>
-                <button
-                  type="button"
-                  disabled={!canSave || !canInspectAuthority || busy}
-                  onClick={() => void loadCurrentAuthority()}
-                >
-                  Load current authority
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    !canInspectAuthority ||
-                    busy ||
-                    !DIGEST.test(String(delegationDefinition.stateToken ?? ""))
-                  }
-                  onClick={() => void loadCurrentAuthority(false)}
-                >
-                  Inspect bound authority
-                </button>
-                <p className="authority-note">
-                  Load current authority changes this draft’s binding. Inspect
-                  bound authority reads its current actor and validity without
-                  rebinding or saving. The core rechecks authority at dispatch
-                  and at protected effects.
-                </p>
-                {!canInspectAuthority && (
-                  <p>
-                    Authority inspection is unavailable through the current
-                    application catalogue.
-                  </p>
-                )}
-                {inspectedAuthority && (
-                  <div role="region" aria-label="Inspected execution authority">
-                    <p>
-                      <strong>
-                        {scheduleAuthorityStatus(
-                          inspectedAuthority,
-                          String(parsed?.scheduleId ?? ""),
-                          String(delegationDefinition.stateToken ?? ""),
-                        )}
-                      </strong>
-                    </p>
-                    <dl>
-                      <dt>Execution actor</dt>
-                      <dd>{inspectedAuthority.subject_id}</dd>
-                      <dt>Identity issuer</dt>
-                      <dd>{inspectedAuthority.issuer}</dd>
-                      <dt>Valid from (UTC)</dt>
-                      <dd>
-                        {new Date(inspectedAuthority.valid_from).toISOString()}
-                      </dd>
-                      <dt>Valid until (UTC)</dt>
-                      <dd>
-                        {new Date(inspectedAuthority.valid_until).toISOString()}
-                      </dd>
-                      <dt>Schedule scope</dt>
-                      <dd>
-                        {inspectedAuthority.schedule_id ??
-                          "Any schedule within the delegated application scope"}
-                      </dd>
-                    </dl>
-                    <p>
-                      This inspection does not grant access or certify a future
-                      run. Current grants and the saved binding remain decisive.
-                    </p>
-                  </div>
-                )}
-              </fieldset>
-              <p className="authority-note">
-                Technical version keys are intentionally kept out of this
-                workspace. They are checked automatically when the schedule is
-                loaded and saved.
-              </p>
+          <fieldset
+            className="schedule-object-fields"
+            disabled={proposalLocked}
+          >
+            <div className="schedule-summary">
               {selected && (
-                <section aria-label="Schedule occurrences">
-                  <h4>Actual occurrences</h4>
-                  <p>
-                    Read native occurrence and task states for this saved
-                    schedule, newest first. Only tasks visible to your current
-                    identity appear; these are not a total of all executions.
+                <dl className="schedule-context">
+                  <div>
+                    <dt>Saved rule</dt>
+                    <dd>{scheduleRuleName(selected.definition)}</dd>
+                  </div>
+                  <div>
+                    <dt>Frequency</dt>
+                    <dd>{scheduleFrequency(selected.definition)}</dd>
+                  </div>
+                  <div>
+                    <dt>Status</dt>
+                    <dd>
+                      {selected.effectiveStatus}
+                      {definitionTouched ? " · Unsaved changes" : ""}
+                    </dd>
+                  </div>
+                </dl>
+              )}
+              <div className="schedule-lifecycle">
+                {definitionError && (definitionTouched || selected) && (
+                  <p className="inline-error">{definitionError}</p>
+                )}
+                {parameterError && (
+                  <p className="inline-error">{parameterError}</p>
+                )}
+                {povParameterError && (
+                  <p className="inline-error">{povParameterError}</p>
+                )}
+                {selected?.targetStatus === "Stale" && (
+                  <p className="inline-error" role="alert">
+                    This schedule is blocked because its target rule changed.
+                    Review the current rule and save the schedule again to
+                    rebind it.
                   </p>
+                )}
+                {(["save", "activate", "deactivate"] as const).map((action) => {
+                  if (action !== "save" && !selected) return null;
+                  const allowed =
+                    action === "save"
+                      ? canSave &&
+                        !definitionError &&
+                        !parameterError &&
+                        !povParameterError
+                      : action === "activate"
+                        ? canActivate &&
+                          exactSelected &&
+                          selected?.status !== "Active" &&
+                          selected?.targetStatus === "Current"
+                        : canDeactivate &&
+                          exactSelected &&
+                          selected?.status === "Active";
+                  return (
+                    <div key={action} className="review-row">
+                      <button
+                        disabled={!allowed || busy}
+                        onClick={() => void mutate(action)}
+                      >
+                        {action[0].toUpperCase() + action.slice(1)}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            {selected && (
+              <div
+                className="calculation-detail-tabs"
+                role="tablist"
+                aria-label="Schedule views"
+              >
+                {(["definition", "runs"] as const).map((view, index) => (
                   <button
+                    key={view}
+                    id={`schedule-view-${view}`}
                     type="button"
-                    disabled={busy || !exactSelected}
-                    onClick={() => void inspectOccurrences()}
+                    role="tab"
+                    aria-selected={scheduleView === view}
+                    aria-controls={`schedule-panel-${view}`}
+                    tabIndex={scheduleView === view ? 0 : -1}
+                    onClick={() => setScheduleView(view)}
+                    onKeyDown={(event) => {
+                      if (
+                        !["ArrowLeft", "ArrowRight", "Home", "End"].includes(
+                          event.key,
+                        )
+                      )
+                        return;
+                      event.preventDefault();
+                      const next =
+                        event.key === "Home"
+                          ? "definition"
+                          : event.key === "End"
+                            ? "runs"
+                            : index === 0
+                              ? "runs"
+                              : "definition";
+                      setScheduleView(next);
+                      document.getElementById(`schedule-view-${next}`)?.focus();
+                    }}
                   >
-                    {currentOccurrences
-                      ? "Refresh occurrences"
-                      : "Inspect occurrences"}
+                    {view === "definition" ? "Schedule" : "Scheduled runs"}
                   </button>
-                  {!exactSelected && (
-                    <p>
-                      Occurrence inspection uses the saved definition. Reopen it
-                      or save your reviewed changes first.
-                    </p>
-                  )}
-                  {occurrenceError && (
-                    <p role="alert">
-                      Occurrence inspection unavailable: {occurrenceError}
-                    </p>
-                  )}
-                  {currentOccurrences && (
-                    <>
+                ))}
+              </div>
+            )}
+            <div
+              id="schedule-panel-definition"
+              role={selected ? "tabpanel" : undefined}
+              aria-labelledby={
+                selected ? "schedule-view-definition" : undefined
+              }
+              hidden={scheduleView !== "definition"}
+            >
+              <div className="governed-action-grid">
+                <article className="governed-action-card">
+                  <h3>Rule and execution</h3>
+                  <div className="parameter-field" hidden={Boolean(selected)}>
+                    <label htmlFor="schedule-name">Schedule name</label>
+                    <input
+                      id="schedule-name"
+                      readOnly={!canSave || Boolean(selected)}
+                      value={
+                        typeof parsed?.scheduleId === "string"
+                          ? parsed.scheduleId
+                          : ""
+                      }
+                      onChange={(event) =>
+                        reviseDefinition((draft) => {
+                          draft.scheduleId = event.target.value;
+                        })
+                      }
+                    />
+                    <small>
+                      A stable business name used to identify this schedule.
+                    </small>
+                  </div>
+                  <fieldset className="parameter-fields">
+                    <legend>Published rule</legend>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-rule">Rule name</label>
+                      <input
+                        id="schedule-rule"
+                        list={
+                          ruleChoices.length
+                            ? "schedule-rule-choices"
+                            : undefined
+                        }
+                        readOnly={!canSave}
+                        value={
+                          typeof targetDefinition.ruleId === "string"
+                            ? targetDefinition.ruleId
+                            : ""
+                        }
+                        onChange={(event) => {
+                          setParameterSchema(undefined);
+                          setRuleParameters([]);
+                          reviseDefinition((draft) => {
+                            draft.target = {
+                              kind: "ApplicationRule",
+                              ruleId: event.target.value,
+                              stateToken: "",
+                              programDigest: "",
+                            };
+                            draft.bindings = {};
+                            draft.pov = [];
+                          });
+                        }}
+                      />
+                    </div>
+                    {ruleChoices.length > 0 && (
+                      <datalist id="schedule-rule-choices">
+                        {ruleChoices.map((rule) => (
+                          <option key={rule.ruleId} value={rule.ruleId} />
+                        ))}
+                      </datalist>
+                    )}
+                    {ruleChoicesBusy && (
+                      <p role="status">Loading published rule names…</p>
+                    )}
+                    {ruleChoicesError && (
                       <p>
-                        {currentOccurrences.items.length} visible occurrences
-                        loaded
-                        {currentOccurrences.hasMore
-                          ? "; more visible occurrences are available."
-                          : "."}
+                        Rule suggestions unavailable. Enter an exact rule name
+                        to continue.
                       </p>
-                      {!currentOccurrences.items.length && (
-                        <p>
-                          No visible occurrence was returned for this schedule.
-                        </p>
+                    )}
+                    <button
+                      type="button"
+                      disabled={
+                        !canSave ||
+                        !catalog?.functions["application.rule.read"] ||
+                        busy
+                      }
+                      onClick={() => void loadCurrentRule()}
+                    >
+                      Use latest rule version
+                    </button>
+                    <p className="authority-note">
+                      Binds the latest published version to this draft. Save to
+                      apply.
+                    </p>
+                  </fieldset>
+                  {parameterSchema ? (
+                    <ParameterFields
+                      label="Rule parameters"
+                      advancedLabel="Rule parameters"
+                      value={JSON.stringify(bindingDefinition)}
+                      schema={bindingParameterSchema}
+                      disabled={!canSave || busy}
+                      onChange={(value) => {
+                        const next = JSON.parse(value) as Record<
+                          string,
+                          unknown
+                        >;
+                        reviseDefinition((draft) => {
+                          draft.bindings = next;
+                        });
+                      }}
+                    />
+                  ) : (
+                    <fieldset className="parameter-fields">
+                      <legend>Rule parameters</legend>
+                      <p role={ruleInspectionBusy ? "status" : undefined}>
+                        {ruleInspectionBusy
+                          ? "Reading rule parameters…"
+                          : ruleInspectionError ||
+                            "Choose a rule version to display its named parameters."}
+                      </p>
+                      {ruleInspectionError && (
+                        <button
+                          type="button"
+                          onClick={() => setRuleReadRetry((value) => value + 1)}
+                        >
+                          Retry parameter read
+                        </button>
                       )}
-                      {!!currentOccurrences.items.length && (
+                      {Object.keys(bindingDefinition).length > 0 && (
+                        <small>
+                          {Object.keys(bindingDefinition).length} saved
+                          parameter
+                          {Object.keys(bindingDefinition).length === 1
+                            ? ""
+                            : "s"}
+                          {" retained."}
+                        </small>
+                      )}
+                    </fieldset>
+                  )}
+                  {(memberParameters.length > 0 ||
+                    povDefinition.length > 0) && (
+                    <fieldset className="parameter-fields">
+                      <legend>Point of view</legend>
+                      <p>
+                        Choose each member from the authorized hierarchy and
+                        bind it to a named rule parameter. Each dimension and
+                        parameter can appear once.
+                      </p>
+                      {app && catalog ? (
+                        <ExactScopeSelector
+                          app={app}
+                          catalog={catalog}
+                          value={povScope}
+                          emptyMessage={
+                            memberParameters.some(
+                              (parameter) => parameter.required !== false,
+                            )
+                              ? "Choose members for the required rule inputs."
+                              : "No member overrides selected. These rule inputs are optional."
+                          }
+                          disabled={!canSave || busy}
+                          onChange={(scope) =>
+                            reviseDefinition((draft) => {
+                              const existing = new Map(
+                                povDefinition.flatMap((entry) => {
+                                  const row = parameterObject(entry);
+                                  return typeof row?.dimensionId === "string"
+                                    ? [[row.dimensionId, row] as const]
+                                    : [];
+                                }),
+                              );
+                              draft.pov = Object.entries(scope).map(
+                                ([dimensionId, memberId]) => {
+                                  const choices = memberParameters
+                                    .filter(
+                                      (parameter) =>
+                                        parameter.dimensionId === dimensionId,
+                                    )
+                                    .map((parameter) => parameter.name);
+                                  const current = String(
+                                    existing.get(dimensionId)?.parameter ?? "",
+                                  );
+                                  return {
+                                    dimensionId,
+                                    memberId,
+                                    parameter: choices.includes(current)
+                                      ? current
+                                      : choices.length === 1
+                                        ? choices[0]
+                                        : "",
+                                  };
+                                },
+                              );
+                            })
+                          }
+                        />
+                      ) : (
+                        <p>Choose an application before selecting members.</p>
+                      )}
+                      {povDefinition.length > 0 && (
                         <div className="react-grid-scroll">
                           <table className="react-cube-grid">
                             <thead>
                               <tr>
-                                <th>Due (UTC)</th>
-                                <th>Task status</th>
-                                <th>Native occurrence status</th>
-                                <th>Schedule version</th>
-                                <th>Inspect</th>
+                                <th>Dimension</th>
+                                <th>Rule parameter</th>
                               </tr>
                             </thead>
                             <tbody>
-                              {currentOccurrences.items.map((item) => {
-                                const href = referenceHandoffHash({
-                                  format: "openepm.reference-handoff/v1",
-                                  scope: scope!,
-                                  origin: {
-                                    kind: "definition",
-                                    artifactKind: "ApplicationSchedule",
-                                    artifactId: selected.scheduleId,
-                                  },
-                                  target: { kind: "task", taskId: item.taskId },
-                                  returnTo: null,
-                                  observed: {},
-                                  pendingOperation: null,
-                                });
+                              {povDefinition.map((entry, index) => {
+                                const row = parameterObject(entry) ?? {};
                                 return (
-                                  <tr key={item.occurrenceId}>
+                                  <tr key={String(row.dimensionId ?? index)}>
+                                    <th>
+                                      {String(row.dimensionId ?? "Unavailable")}
+                                    </th>
                                     <td>
-                                      {new Date(item.dueAt).toISOString()}
-                                    </td>
-                                    <td>{item.status}</td>
-                                    <td>{item.nativeStatus}</td>
-                                    <td>
-                                      {item.currentPin
-                                        ? "Uses current saved version"
-                                        : "Uses an earlier saved version"}
-                                    </td>
-                                    <td>
-                                      <a
-                                        href={href}
-                                        onClick={(event) => {
-                                          event.preventDefault();
-                                          onRequestTransition(() => {
-                                            window.location.hash = href;
-                                          });
-                                        }}
-                                      >
-                                        Inspect task
-                                      </a>
+                                      {parameterSchema ? (
+                                        <select
+                                          aria-label={`Rule parameter for ${String(
+                                            row.dimensionId ??
+                                              `POV ${index + 1}`,
+                                          )}`}
+                                          disabled={!canSave}
+                                          value={String(row.parameter ?? "")}
+                                          onChange={(event) =>
+                                            reviseDefinition((draft) => {
+                                              const next = Array.isArray(
+                                                draft.pov,
+                                              )
+                                                ? [...draft.pov]
+                                                : [];
+                                              next[index] = {
+                                                ...row,
+                                                parameter: event.target.value,
+                                              };
+                                              draft.pov = next;
+                                            })
+                                          }
+                                        >
+                                          <option value="">
+                                            Choose rule parameter
+                                          </option>
+                                          {memberParameters
+                                            .filter(
+                                              (parameter) =>
+                                                parameter.dimensionId ===
+                                                  row.dimensionId &&
+                                                (!povDefinition.some(
+                                                  (candidate, candidateIndex) =>
+                                                    candidateIndex !== index &&
+                                                    parameterObject(candidate)
+                                                      ?.parameter ===
+                                                      parameter.name,
+                                                ) ||
+                                                  row.parameter ===
+                                                    parameter.name),
+                                            )
+                                            .map((parameter) => (
+                                              <option
+                                                key={parameter.name}
+                                                value={parameter.name}
+                                              >
+                                                {parameter.name}
+                                              </option>
+                                            ))}
+                                        </select>
+                                      ) : (
+                                        <span>
+                                          {String(
+                                            row.parameter ?? "Unavailable",
+                                          )}
+                                        </span>
+                                      )}
                                     </td>
                                   </tr>
                                 );
@@ -2048,70 +2269,460 @@ export function BuildSchedules({
                           </table>
                         </div>
                       )}
-                      {currentOccurrences.hasMore && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void inspectOccurrences(true)}
-                        >
-                          Read older occurrences
-                        </button>
-                      )}
-                      <p>
-                        A version match does not establish execution
-                        eligibility. Task inspection rechecks access; an earlier
-                        occurrence does not prove the current rule’s outcome.
-                      </p>
-                    </>
+                    </fieldset>
                   )}
-                </section>
-              )}
-              {definitionError && (
-                <p className="inline-error">{definitionError}</p>
-              )}
-              {parameterError && (
-                <p className="inline-error">{parameterError}</p>
-              )}
-              {povParameterError && (
-                <p className="inline-error">{povParameterError}</p>
-              )}
-              {selected?.targetStatus === "Stale" && (
-                <p className="inline-error" role="alert">
-                  This schedule is blocked because its target rule changed.
-                  Review the current rule and save the schedule again to rebind
-                  it.
-                </p>
-              )}
-              {(["save", "activate", "deactivate"] as const).map((action) => {
-                if (action !== "save" && !selected) return null;
-                const allowed =
-                  action === "save"
-                    ? canSave &&
-                      !definitionError &&
-                      !parameterError &&
-                      !povParameterError
-                    : action === "activate"
-                      ? canActivate &&
-                        exactSelected &&
-                        selected?.status !== "Active" &&
-                        selected?.targetStatus === "Current"
-                      : canDeactivate &&
-                        exactSelected &&
-                        selected?.status === "Active";
-                return (
-                  <div key={action} className="review-row">
+                  <fieldset className="parameter-fields">
+                    <legend>Execution authority</legend>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-authority">Authority name</label>
+                      <input
+                        id="schedule-authority"
+                        readOnly={!canSave}
+                        value={String(delegationDefinition.delegationId ?? "")}
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.delegation = {
+                              delegationId: event.target.value,
+                              stateToken: "",
+                            };
+                          })
+                        }
+                      />
+                    </div>
                     <button
-                      disabled={!allowed || busy}
-                      onClick={() => void mutate(action)}
+                      type="button"
+                      disabled={!canSave || !canInspectAuthority || busy}
+                      onClick={() => void loadCurrentAuthority()}
                     >
-                      {action[0].toUpperCase() + action.slice(1)}
+                      Use latest authority version
                     </button>
-                  </div>
-                );
-              })}
-            </article>
-          </div>
-        </fieldset>
+                    <button
+                      type="button"
+                      disabled={
+                        !canInspectAuthority ||
+                        busy ||
+                        !DIGEST.test(
+                          String(delegationDefinition.stateToken ?? ""),
+                        )
+                      }
+                      onClick={() => void loadCurrentAuthority(false)}
+                    >
+                      Inspect bound authority
+                    </button>
+                    <p className="authority-note">
+                      Use latest authority version changes the draft. Inspect
+                      bound authority reads its actor and validity without
+                      changing the binding.
+                    </p>
+                    {!canInspectAuthority && (
+                      <p>
+                        Authority inspection is unavailable through the current
+                        application catalogue.
+                      </p>
+                    )}
+                    {inspectedAuthority && (
+                      <div
+                        role="region"
+                        aria-label="Inspected execution authority"
+                      >
+                        <p>
+                          <strong>
+                            {scheduleAuthorityStatus(
+                              inspectedAuthority,
+                              String(parsed?.scheduleId ?? ""),
+                              String(delegationDefinition.stateToken ?? ""),
+                            )}
+                          </strong>
+                        </p>
+                        <dl>
+                          <dt>Execution actor</dt>
+                          <dd>{inspectedAuthority.subject_id}</dd>
+                          <dt>Identity issuer</dt>
+                          <dd>{inspectedAuthority.issuer}</dd>
+                          <dt>Valid from (UTC)</dt>
+                          <dd>
+                            {new Date(
+                              inspectedAuthority.valid_from,
+                            ).toISOString()}
+                          </dd>
+                          <dt>Valid until (UTC)</dt>
+                          <dd>
+                            {new Date(
+                              inspectedAuthority.valid_until,
+                            ).toISOString()}
+                          </dd>
+                          <dt>Schedule scope</dt>
+                          <dd>
+                            {inspectedAuthority.schedule_id ??
+                              "Any schedule within the delegated application scope"}
+                          </dd>
+                        </dl>
+                      </div>
+                    )}
+                  </fieldset>
+                </article>
+                <article className="governed-action-card schedule-timing">
+                  <h3>Timing and retries</h3>
+                  <fieldset className="parameter-fields schedule-recurrence">
+                    <legend>Recurrence</legend>
+                    <p className="authority-note">
+                      Times are in UTC. Dispatch may begin after the due time.
+                    </p>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-first-run">
+                        First run (UTC)
+                      </label>
+                      <input
+                        id="schedule-first-run"
+                        type="datetime-local"
+                        readOnly={!canSave}
+                        value={
+                          typeof recurrenceDefinition.firstDueAt === "string"
+                            ? recurrenceDefinition.firstDueAt.replace(
+                                /:00Z$/,
+                                "",
+                              )
+                            : ""
+                        }
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.recurrence = {
+                              ...recurrenceDefinition,
+                              kind: "FixedInterval",
+                              firstDueAt: event.target.value
+                                ? `${event.target.value}:00Z`
+                                : "",
+                            };
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-interval">
+                        Repeat every (minutes)
+                      </label>
+                      <input
+                        id="schedule-interval"
+                        type="number"
+                        min={1}
+                        max={44640}
+                        step={1}
+                        readOnly={!canSave}
+                        value={
+                          typeof recurrenceDefinition.intervalSeconds ===
+                          "number"
+                            ? recurrenceDefinition.intervalSeconds / 60
+                            : ""
+                        }
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.recurrence = {
+                              ...recurrenceDefinition,
+                              kind: "FixedInterval",
+                              intervalSeconds: Number(event.target.value) * 60,
+                            };
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-catch-up">Missed runs</label>
+                      <select
+                        id="schedule-catch-up"
+                        disabled={!canSave}
+                        value={String(recurrenceDefinition.catchUpPolicy ?? "")}
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.recurrence = {
+                              ...recurrenceDefinition,
+                              kind: "FixedInterval",
+                              catchUpPolicy: event.target.value,
+                            };
+                          })
+                        }
+                      >
+                        <option value="skip">Skip missed runs</option>
+                        <option value="latest">
+                          Run the latest missed occurrence
+                        </option>
+                        <option value="all">
+                          Run each bounded missed occurrence
+                        </option>
+                      </select>
+                    </div>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-max-catch-up">
+                        Maximum catch-up runs
+                      </label>
+                      <input
+                        id="schedule-max-catch-up"
+                        type="number"
+                        min={1}
+                        max={36}
+                        step={1}
+                        readOnly={!canSave}
+                        value={String(recurrenceDefinition.maxCatchUp ?? "")}
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.recurrence = {
+                              ...recurrenceDefinition,
+                              kind: "FixedInterval",
+                              maxCatchUp: Number(event.target.value),
+                            };
+                          })
+                        }
+                      />
+                    </div>
+                  </fieldset>
+                  <fieldset className="parameter-fields">
+                    <legend>Failure handling</legend>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-attempts">
+                        Maximum attempts
+                      </label>
+                      <input
+                        id="schedule-attempts"
+                        type="number"
+                        min={1}
+                        max={10}
+                        step={1}
+                        readOnly={!canSave}
+                        value={String(retryDefinition.maxAttempts ?? "")}
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.retryPolicy = {
+                              ...retryDefinition,
+                              maxAttempts: Number(event.target.value),
+                              needsInspectionAfter: true,
+                            };
+                          })
+                        }
+                      />
+                    </div>
+                    <div className="parameter-field">
+                      <label htmlFor="schedule-retry-delay">
+                        Delay between attempts (seconds)
+                      </label>
+                      <input
+                        id="schedule-retry-delay"
+                        type="number"
+                        min={0}
+                        max={86400}
+                        step={1}
+                        readOnly={!canSave}
+                        value={String(retryDefinition.backoffSeconds ?? "")}
+                        onChange={(event) =>
+                          reviseDefinition((draft) => {
+                            draft.retryPolicy = {
+                              ...retryDefinition,
+                              backoffSeconds: Number(event.target.value),
+                              needsInspectionAfter: true,
+                            };
+                          })
+                        }
+                      />
+                    </div>
+                    <p className="authority-note">
+                      A failed final attempt is held for inspection.
+                      Deactivation stops future dispatch; committed work
+                      remains. Inspect each occurrence before deciding whether
+                      more work is needed.
+                    </p>
+                  </fieldset>
+                </article>
+              </div>
+            </div>
+            {selected && (
+              <div
+                id="schedule-panel-runs"
+                role="tabpanel"
+                aria-labelledby="schedule-view-runs"
+                hidden={scheduleView !== "runs"}
+              >
+                {selected && (
+                  <section aria-label="Schedule occurrences">
+                    <div className="schedule-runs-toolbar">
+                      <p>Scheduled runs, newest first.</p>
+                      <button
+                        type="button"
+                        disabled={busy || occurrenceBusy || !exactSelected}
+                        onClick={() => void inspectOccurrences()}
+                      >
+                        {occurrenceBusy
+                          ? "Reading scheduled runs…"
+                          : occurrenceError
+                            ? "Retry scheduled runs"
+                            : runPositionNotice || inspectingOccurrenceHistory
+                              ? "Show latest runs"
+                              : "Refresh scheduled runs"}
+                      </button>
+                    </div>
+                    {runPositionNotice && (
+                      <p role="status">{runPositionNotice}</p>
+                    )}
+                    {inspectingOccurrenceHistory && (
+                      <p>
+                        Older runs stay in place. Show latest runs to resume
+                        automatic updates.
+                      </p>
+                    )}
+                    {!exactSelected && (
+                      <p>
+                        Occurrence inspection uses the saved definition. Reopen
+                        it or save your changes first.
+                      </p>
+                    )}
+                    {occurrenceError && (
+                      <p role="alert">
+                        Occurrence inspection unavailable: {occurrenceError}
+                      </p>
+                    )}
+                    {currentOccurrences && (
+                      <>
+                        <p role="status" aria-atomic="true">
+                          {currentOccurrences.items.length} visible occurrences
+                          loaded
+                          {currentOccurrences.hasMore
+                            ? "; more visible occurrences are available."
+                            : "."}
+                          <span className="sr-only">
+                            {occurrenceOutcomes
+                              ? ` ${occurrenceOutcomes}.`
+                              : ""}
+                          </span>
+                        </p>
+                        {!currentOccurrences.items.length && (
+                          <p>
+                            No visible occurrence was returned for this
+                            schedule.
+                          </p>
+                        )}
+                        {!!currentOccurrences.items.length && (
+                          <div className="react-grid-scroll">
+                            <table className="react-cube-grid">
+                              <thead>
+                                <tr>
+                                  <th>Due (UTC)</th>
+                                  <th>Outcome</th>
+                                  <th>Configuration</th>
+                                  <th>Inspect</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {currentOccurrences.items.map((item) => {
+                                  const href = referenceHandoffHash({
+                                    format: "openepm.reference-handoff/v1",
+                                    scope: scope!,
+                                    origin: {
+                                      kind: "definition",
+                                      artifactKind: "ApplicationSchedule",
+                                      artifactId: selected.scheduleId,
+                                    },
+                                    target: {
+                                      kind: "task",
+                                      taskId: item.taskId,
+                                    },
+                                    returnTo: null,
+                                    observed: {},
+                                    pendingOperation: null,
+                                  });
+                                  return (
+                                    <tr key={item.occurrenceId}>
+                                      <td>
+                                        <time dateTime={item.dueAt}>
+                                          {new Date(item.dueAt)
+                                            .toISOString()
+                                            .replace("T", " ")
+                                            .replace(/\.000Z$/, "")
+                                            .replace(/Z$/, "")}
+                                        </time>
+                                      </td>
+                                      <td>{taskStatusLabel(item.status)}</td>
+                                      <td>
+                                        {item.currentPin
+                                          ? "Current settings"
+                                          : "Earlier settings"}
+                                      </td>
+                                      <td>
+                                        <a
+                                          href={href}
+                                          ref={(element) => {
+                                            if (element)
+                                              occurrenceLinks.current.set(
+                                                item.taskId,
+                                                element,
+                                              );
+                                            else
+                                              occurrenceLinks.current.delete(
+                                                item.taskId,
+                                              );
+                                          }}
+                                          onClick={(event) => {
+                                            if (
+                                              event.button !== 0 ||
+                                              event.metaKey ||
+                                              event.ctrlKey ||
+                                              event.shiftKey ||
+                                              event.altKey
+                                            )
+                                              return;
+                                            event.preventDefault();
+                                            setRunPosition({
+                                              afterSequence:
+                                                occurrenceCursors.current.get(
+                                                  item.taskId,
+                                                ) ?? 0,
+                                              taskId: item.taskId,
+                                            });
+                                            onRequestTransition(() => {
+                                              window.location.hash = href;
+                                            });
+                                          }}
+                                        >
+                                          Inspect task
+                                        </a>
+                                      </td>
+                                    </tr>
+                                  );
+                                })}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                        {currentOccurrences.hasMore && (
+                          <button
+                            type="button"
+                            disabled={busy || occurrenceBusy}
+                            onClick={() => void inspectOccurrences(true)}
+                          >
+                            Show older runs
+                          </button>
+                        )}
+                        <details className="workspace-help">
+                          <summary>Run details</summary>
+                          <p>
+                            Each run keeps the settings it started with.
+                            Changing the schedule affects later runs. Technical
+                            execution status for the loaded runs is listed
+                            below.
+                          </p>
+                          <dl>
+                            {currentOccurrences.items.map((item) => (
+                              <div key={item.occurrenceId}>
+                                <dt>{new Date(item.dueAt).toISOString()}</dt>
+                                <dd>{item.nativeStatus}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </details>
+                      </>
+                    )}
+                  </section>
+                )}
+              </div>
+            )}
+          </fieldset>
+        </section>
       )}
     </section>
   );

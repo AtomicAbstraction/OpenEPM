@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import {
   exactRuleRunOutcome,
+  exactRuleRunRead,
   ruleValueDigest,
   type RuleRunPacket,
 } from "./application-rule-run";
@@ -40,6 +41,59 @@ const outcome = {
   remainingUnits: 1,
   checkpoints: [],
 };
+
+async function listOutcome() {
+  const original = structuredClone(packet);
+  original.body.program.arguments.bindings = {
+    Accounts: {
+      listId: "operating-accounts",
+      parameters: { Target: "Revenue" },
+    },
+  };
+  const pin = {
+    parameter: "Accounts",
+    dimensionId: "Account",
+    listId: "operating-accounts",
+    parameters: { Target: "Revenue" },
+    metadataRevision: 17,
+    memberCount: 2,
+    stateToken: "a".repeat(64),
+    canonicalDigest: "b".repeat(64),
+    memberIdsDigest: "c".repeat(64),
+    resolutionDigest: "d".repeat(64),
+  };
+  const value = {
+    ...outcome,
+    bindings: original.body.program.arguments.bindings,
+    bindingDigest: await ruleValueDigest(
+      original.body.program.arguments.bindings,
+    ),
+    argumentsDigest: await ruleValueDigest({
+      ruleId: "forecast",
+      bindings: original.body.program.arguments.bindings,
+    }),
+    memberListPins: [pin],
+  };
+  return { original, value };
+}
+it("accepts member-list resolution associations for the exact original selection", async () => {
+  const { original, value } = await listOutcome();
+  expect(await exactRuleRunOutcome(value, original)).toEqual(value);
+});
+it.each(["other-parameter", "other-list", "other-inputs", "duplicate"])(
+  "rejects conflicting member-list resolution associations: %s",
+  async (conflict) => {
+    const { original, value } = await listOutcome();
+    const pin = value.memberListPins[0];
+    if (conflict === "other-parameter") pin.parameter = "Other";
+    if (conflict === "other-list") pin.listId = "different-list";
+    if (conflict === "other-inputs") pin.parameters = { Target: "Costs" };
+    if (conflict === "duplicate") value.memberListPins.push({ ...pin });
+    await expect(exactRuleRunOutcome(value, original)).rejects.toThrow(
+      "member-list",
+    );
+  },
+);
 it("matches fixed Python hashlib/json oracles including Unicode code-point ordering", async () => {
   expect(await ruleValueDigest({})).toBe(outcome.bindingDigest);
   expect(await ruleValueDigest({ ruleId: "forecast", bindings: {} })).toBe(
@@ -97,6 +151,9 @@ it.each([
 });
 it.each([
   { ruleId: "different" },
+  { errorCode: {} },
+  { errorCode: "" },
+  { errorCode: "x".repeat(201) },
   { stateToken: "b".repeat(64) },
   { bindingDigest: "b".repeat(64) },
   { argumentsDigest: "b".repeat(64) },
@@ -173,4 +230,53 @@ it("cannot regress a committed receipt or replace the sealed plan under one work
       prior,
     ),
   ).toThrow();
+});
+
+it("reads an existing run by exact workflow without inventing the original parameter spelling", async () => {
+  const value = {
+    ...outcome,
+    bindings: { Amount: "100" },
+    bindingDigest: await ruleValueDigest({ Amount: "100" }),
+    argumentsDigest:
+      "396d4bb27d1a3cf93fd21bc48f6714f61688b2a075cdfea75d6fd008875db577",
+    sealedPlanDigest: outcome.planDigest,
+    publishedRule: {
+      ruleId: outcome.ruleId,
+      stateToken: outcome.stateToken,
+      programDigest: "a".repeat(64),
+    },
+    freshness: { current: false, staleReasons: ["publication"] },
+    lineageComplete: false,
+    lineage: [
+      {
+        ordinal: 1,
+        unitName: "Forecast",
+        function: "facts.numeric.batch",
+        jobId: null,
+        jobStatus: "not_admitted",
+        committed: false,
+        receiptId: null,
+        receiptRevision: null,
+      },
+    ],
+  };
+  expect(await exactRuleRunRead(value, outcome.workflowId)).toEqual(value);
+  await expect(exactRuleRunRead(value, "9".repeat(32))).rejects.toThrow(
+    "selected run",
+  );
+  await expect(
+    exactRuleRunRead(
+      { ...value, bindings: { Amount: "99" } },
+      outcome.workflowId,
+    ),
+  ).rejects.toThrow("parameter identity");
+  await expect(
+    exactRuleRunRead({ ...value, lineage: [] }, outcome.workflowId),
+  ).rejects.toThrow("receipt lineage");
+  await expect(
+    exactRuleRunRead(
+      { ...value, lineage: [{ ...value.lineage[0], committed: true }] },
+      outcome.workflowId,
+    ),
+  ).rejects.toThrow("receipt lineage");
 });

@@ -17,7 +17,9 @@ export type SessionIdentity = {
 
 export type ApplicationCatalog = {
   accessContext?: string;
-  ownedJobOperations?: ("read" | "events" | "cancel")[];
+  metadataReadContext?: string;
+  metadataViewContext?: string;
+  ownedJobOperations?: ("list" | "read" | "events" | "cancel")[];
   workspaceFunctions?: string[];
   applicationAccess: {
     role: string;

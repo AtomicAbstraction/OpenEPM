@@ -89,6 +89,7 @@ function authorizedGrain(
           dimensionId: dimension.dimension_id,
           name: dimension.name,
           referenceMode: "symbolic",
+          nameLookupAllowed: true,
         })),
       },
     },
@@ -313,7 +314,7 @@ it("browses a paged native axis and applies the exact member behind a duplicate 
       name: "Choose Shared label (Account-member)",
     }),
   );
-  fireEvent.click(dialog.getByRole("button", { name: "Add selected member" }));
+
   fireEvent.click(dialog.getByRole("button", { name: "Apply selection" }));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(opener).toHaveFocus();
@@ -755,11 +756,15 @@ it("reads the exact declared fiscal period without interpreting member labels as
     screen.getByRole("button", { name: "Inspect worked coordinate" }),
   );
   const read = await screen.findByRole("button", {
-    name: "Read declared calendar period",
+    name: "Refresh calendar period",
   });
-  expect(calendar).not.toHaveBeenCalled();
+  await waitFor(() =>
+    expect(calendar).toHaveBeenCalledExactlyOnceWith({
+      yearId: "FY26",
+      periodId: "P04",
+    }),
+  );
   read.focus();
-  fireEvent.click(read);
   expect(await screen.findByText("2025-04-01")).toHaveAttribute(
     "datetime",
     "2025-04-01",
@@ -900,7 +905,7 @@ it("defines an exact calendar period from the worked coordinate through signed r
   );
   fireEvent.click(
     await screen.findByRole("button", {
-      name: "Read declared calendar period",
+      name: "Refresh calendar period",
     }),
   );
   fireEvent.click(
@@ -909,7 +914,7 @@ it("defines an exact calendar period from the worked coordinate through signed r
   const ordinal = screen.getByLabelText("Period ordinal");
   expect(ordinal).toHaveFocus();
   expect(ordinal).toHaveValue(null);
-  const review = screen.getByRole("button", { name: "Review calendar change" });
+  const save = screen.getByRole("button", { name: "Save calendar period" });
   fireEvent.change(ordinal, { target: { value: "4" } });
   fireEvent.change(screen.getByLabelText("First date included"), {
     target: { value: "2026-04-01" },
@@ -917,13 +922,13 @@ it("defines an exact calendar period from the worked coordinate through signed r
   fireEvent.change(screen.getByLabelText("First date excluded"), {
     target: { value: "2026-03-31" },
   });
-  expect(review).toBeDisabled();
+  expect(save).toBeDisabled();
   fireEvent.change(screen.getByLabelText("First date excluded"), {
     target: { value: "2026-05-01" },
   });
-  fireEvent.click(review);
+  expect(save).toBeEnabled();
   expect(
-    screen.getByRole("region", { name: "Reviewed calendar change" }),
+    screen.getByRole("status", { name: "Calendar date range" }),
   ).toHaveTextContent("through the day before 2026-05-01");
   fireEvent.change(ordinal, { target: { value: "5" } });
   expect(
@@ -931,10 +936,7 @@ it("defines an exact calendar period from the worked coordinate through signed r
   ).toBeNull();
   expect(admission).not.toHaveBeenCalled();
   expect(effect).not.toHaveBeenCalled();
-  fireEvent.click(review);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Save reviewed calendar change" }),
-  );
+  fireEvent.click(save);
   expect(await screen.findByText(/Calendar change recorded/)).toBeVisible();
   const expected = {
     workspaceId: "w",
@@ -956,7 +958,7 @@ it("defines an exact calendar period from the worked coordinate through signed r
   expect(effect.mock.calls).toEqual([
     [{ ...expected, confirmed: true, idempotencyKey: admittedId }],
   ]);
-  await waitFor(() => expect(unsavedWorkSnapshot()).toEqual([]));
+  expect(unsavedWorkSnapshot()).toEqual([]);
   expect(
     screen.queryByRole("region", { name: "Worked coordinate evidence" }),
   ).toBeNull();
@@ -986,6 +988,48 @@ function calendarEditor(
     />
   );
 }
+
+it("automatically reads the chosen period and ignores a late response from the previous coordinate", async () => {
+  const pending: Array<{
+    resolve: (response: Response) => void;
+    signal?: AbortSignal | null;
+  }> = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_path, init) => {
+      const body = JSON.parse(String(init.body));
+      expect(body.program.function).toBe(periodRead);
+      return new Promise<Response>((resolve) =>
+        pending.push({ resolve, signal: init.signal }),
+      );
+    }),
+  );
+  const recorded = vi.fn();
+  const view = render(calendarEditor(recorded));
+  expect(pending).toHaveLength(1);
+  const selection = { ...calendarTarget, periodId: "June" };
+  view.rerender(calendarEditor(recorded, { selection }));
+  expect(pending[0].signal?.aborted).toBe(true);
+  expect(pending).toHaveLength(2);
+  await act(async () =>
+    pending[1].resolve(
+      response({
+        ...currentCalendar,
+        ...selection,
+        ordinal: 6,
+        startsOn: "2026-06-01",
+        endsBefore: "2026-07-01",
+      }),
+    ),
+  );
+  expect(screen.getByText("2026-06-01")).toBeVisible();
+  await act(async () => pending[0].resolve(response(currentCalendar)));
+  expect(screen.queryByText("2026-04-01")).not.toBeInTheDocument();
+  expect(screen.getByText("2026-06-01")).toBeVisible();
+  view.rerender(calendarEditor(recorded, { selection }));
+  expect(pending).toHaveLength(2);
+  expect(recorded).not.toHaveBeenCalled();
+});
 
 it("recovers an ambiguous calendar commit after leaving the coordinate without re-admission", async () => {
   setDraftIdentity("calendar-designer");
@@ -1044,7 +1088,7 @@ it("recovers an ambiguous calendar commit after leaving the coordinate without r
   );
   const first = render(calendarEditor(recorded));
   fireEvent.click(
-    screen.getByRole("button", { name: "Read declared calendar period" }),
+    screen.getByRole("button", { name: "Refresh calendar period" }),
   );
   fireEvent.click(
     await screen.findByRole("button", { name: "Edit calendar period" }),
@@ -1062,30 +1106,27 @@ it("recovers an ambiguous calendar commit after leaving the coordinate without r
     "2026-04-29",
   );
   expect(
-    screen.getByRole("button", { name: "Review calendar change" }),
+    screen.getByRole("button", { name: "Save calendar period" }),
   ).toBeDisabled();
   fireEvent.click(
-    screen.getByRole("button", { name: "Read declared calendar period" }),
+    screen.getByRole("button", { name: "Refresh calendar period" }),
   );
   await waitFor(() =>
     expect(
-      screen.getByRole("button", { name: "Review calendar change" }),
+      screen.getByRole("button", { name: "Save calendar period" }),
     ).toBeEnabled(),
   );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Review calendar change" }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Save reviewed calendar change" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Save calendar period" }));
   expect(await screen.findByText(/reply did not confirm/)).toBeVisible();
   expect(recorded).not.toHaveBeenCalled();
   expect(effect.mock.calls[0][0].program.arguments.expectedChangeId).toBe(
     currentCalendar.changeId,
   );
-  expect(unsavedWorkSnapshot().map((item) => item.label)).toEqual([
-    "Calendar change with an unconfirmed outcome",
-  ]);
+  await waitFor(() =>
+    expect(unsavedWorkSnapshot().map((item) => item.label)).toEqual([
+      "Calendar change with an unconfirmed outcome",
+    ]),
+  );
   restored.unmount();
 
   const pending = render(calendarEditor(recorded, { selection: null }));
@@ -1197,7 +1238,7 @@ it("requires a fresh period read and renewed review after a stale calendar write
     calendarEditor(recorded, { onReadFailure: invalidate }),
   );
   fireEvent.click(
-    screen.getByRole("button", { name: "Read declared calendar period" }),
+    screen.getByRole("button", { name: "Refresh calendar period" }),
   );
   fireEvent.click(
     await screen.findByRole("button", { name: "Edit calendar period" }),
@@ -1205,22 +1246,17 @@ it("requires a fresh period read and renewed review after a stale calendar write
   fireEvent.change(screen.getByLabelText("First date excluded"), {
     target: { value: "2026-04-28" },
   });
-  fireEvent.click(
-    screen.getByRole("button", { name: "Review calendar change" }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Save reviewed calendar change" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Save calendar period" }));
   expect(
-    await screen.findByText(/Read the current period before reviewing/),
+    await screen.findByText(/Read the current period before saving/),
   ).toBeVisible();
   expect(invalidate).toHaveBeenCalledWith(
     expect.objectContaining({ code: "STALE_CALENDAR_CHANGE_ID" }),
   );
   expect(recorded).not.toHaveBeenCalled();
   expect(
-    screen.queryByRole("button", { name: "Save reviewed calendar change" }),
-  ).toBeNull();
+    screen.getByRole("button", { name: "Save calendar period" }),
+  ).toBeDisabled();
   expect(screen.getByLabelText("First date excluded")).toHaveValue(
     "2026-04-28",
   );
@@ -1244,19 +1280,17 @@ it("requires a fresh period read and renewed review after a stale calendar write
     }),
   );
   fireEvent.click(
-    screen.getByRole("button", { name: "Read declared calendar period" }),
+    screen.getByRole("button", { name: "Refresh calendar period" }),
   );
   expect(await screen.findByText("2026-04-30")).toBeVisible();
   expect(
     screen.queryByRole("button", { name: "Save reviewed calendar change" }),
   ).toBeNull();
+  expect(
+    screen.getByRole("button", { name: "Save calendar period" }),
+  ).toBeEnabled();
   expect(admissions).toHaveLength(1);
-  fireEvent.click(
-    screen.getByRole("button", { name: "Review calendar change" }),
-  );
-  fireEvent.click(
-    screen.getByRole("button", { name: "Save reviewed calendar change" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Save calendar period" }));
   await waitFor(() => expect(recorded).toHaveBeenCalledOnce());
   expect(packets).toHaveLength(2);
   expect(packets[1].idempotencyKey).not.toBe(packets[0].idempotencyKey);

@@ -1,16 +1,17 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { request } from "./api";
 import type { Scope } from "./types";
 import { buildIsPending } from "./python-authoring";
 import type { PythonBuildStatus } from "./python-authoring";
+import { useTransferStatusObserver } from "./useTransferStatusObserver";
 
 export type PythonBuildObservation = {
   build: PythonBuildStatus;
   contextKey: string;
 };
 
-/** A bounded, cancellable observer. Validation and ImpactTest never become Plan authority. */
+/** Follow the exact visible build. Validation and ImpactTest never become Plan authority. */
 export function usePythonBuildObserver(
   scope: Scope | undefined,
   contextKey: string,
@@ -18,27 +19,42 @@ export function usePythonBuildObserver(
   purpose: "Validation" | "ImpactTest",
   onChange: Dispatch<SetStateAction<PythonBuildObservation | null>>,
   sourceProgramId?: string | null,
+  visible = true,
 ) {
-  const [error, setError] = useState("");
-  const [refresh, setRefresh] = useState(0);
+  const key = JSON.stringify([
+    scope?.workspaceId,
+    scope?.applicationId,
+    contextKey,
+    observation?.contextKey,
+    observation?.build.buildId,
+    purpose,
+    sourceProgramId,
+    sourceProgramId === null,
+  ]);
+  const [failure, setFailure] = useState<{
+    key: string;
+    message: string;
+  } | null>(null);
+  const error = failure?.key === key ? failure.message : "";
   const current =
     observation?.contextKey === contextKey &&
     observation.build.purpose === purpose &&
     observation.build.current !== false;
-  useEffect(() => {
-    setError("");
-    if (
-      !scope ||
-      sourceProgramId === null ||
-      !observation ||
-      !current ||
-      !buildIsPending(observation.build)
-    )
-      return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let reads = 0;
-    const poll = async () => {
+  const observer = useTransferStatusObserver({
+    contextKey: key,
+    enabled: Boolean(
+      visible &&
+        scope &&
+        sourceProgramId !== null &&
+        observation &&
+        current &&
+        buildIsPending(observation.build) &&
+        !error,
+    ),
+    paused: false,
+    immediate: true,
+    read: async (signal) => {
+      if (!scope || !observation) return false;
       try {
         const build = sourceProgramId
           ? (
@@ -55,7 +71,7 @@ export function usePythonBuildObserver(
                     arguments: { programId: sourceProgramId },
                   },
                 },
-                controller.signal,
+                signal,
               )
             ).result.validation
           : (
@@ -67,10 +83,10 @@ export function usePythonBuildObserver(
                   action: "read",
                   buildId: observation.build.buildId,
                 },
-                controller.signal,
+                signal,
               )
             ).result;
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return false;
         if (
           !build ||
           build.buildId !== observation.build.buildId ||
@@ -79,38 +95,36 @@ export function usePythonBuildObserver(
           throw new Error(
             "The worker returned a different build identity or purpose.",
           );
-        onChange({
-          build,
-          contextKey: observation.contextKey,
-        });
-        if (buildIsPending(build)) {
-          if (++reads < 60) timer = setTimeout(() => void poll(), 2000);
-          else
-            setError(
-              "Work is still queued or running. Refresh its status to continue checking.",
-            );
-        }
+        // Direct build reads omit the source projection's ownership hint.
+        // Preserve only a known hint for this exact build and authority context;
+        // an explicit server value always wins, and unknown stays unknown.
+        const observed =
+          build.ownedByCaller === undefined &&
+          observation.build.ownedByCaller !== undefined
+            ? { ...build, ownedByCaller: observation.build.ownedByCaller }
+            : build;
+        onChange({ build: observed, contextKey: observation.contextKey });
+        return build.current !== false && buildIsPending(build);
       } catch (reason) {
-        if (!controller.signal.aborted)
-          setError(
-            reason instanceof Error
-              ? reason.message
-              : "Unable to read build status.",
-          );
+        if (!signal.aborted)
+          setFailure({
+            key,
+            message:
+              reason instanceof Error
+                ? reason.message
+                : "Unable to read build status.",
+          });
+        return false;
       }
-    };
-    void poll();
-    return () => {
-      controller.abort();
-      if (timer) clearTimeout(timer);
-    };
-  }, [
-    contextKey,
-    observation?.build.buildId,
+    },
+  });
+  return {
     current,
-    purpose,
-    refresh,
-    sourceProgramId,
-  ]);
-  return { current, error, refresh: () => setRefresh((value) => value + 1) };
+    error,
+    refresh: () => {
+      observer.stop();
+      setFailure(null);
+      observer.resume();
+    },
+  };
 }
